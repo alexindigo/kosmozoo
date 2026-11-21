@@ -17,7 +17,7 @@ import { variationProblem, problemText } from "/shared/features/variations/probl
 import { scrollSample, lookaheadBand, lookaheadRange, demandOrder, demandRank, VELOCITY_IDLE_MS } from "./lookahead.js";
 import { pickerJudgments } from "./picker-judgments.js";
 
-const TILE_SIZE = 96, GAP = 6, ROW_HEIGHT = TILE_SIZE + GAP;
+const TILE_SIZE = 96, GAP = 6;
 
 // Presentation only: catalogue, selection, thumbnail addresses, thumbnail
 // display registration and popup scope registration are injected. The child owns focus, search and virtual geometry.
@@ -133,7 +133,12 @@ function InputOptions(props) {
     });
     onCleanup(() => { alive = false; });
   });
-  const [scroll, setScroll] = createSignal(null), [active, setActive] = createSignal(0), [columns, setColumns] = createSignal(3);
+  const [scroll, setScroll] = createSignal(null), [active, setActive] = createSignal(0);
+  const [gridWidth, setGridWidth] = createSignal(3 * (TILE_SIZE + GAP) - GAP);
+  // Allocation owns the grid, independently of the popup's intrinsic width floor.
+  // CSS divides this width into equal tracks; the virtualizer uses that same size.
+  const columns = createMemo(() => Math.max(1, Math.floor((gridWidth() + GAP) / (TILE_SIZE + GAP))));
+  const rowHeight = createMemo(() => (gridWidth() - (columns() - 1) * GAP) / columns() + GAP);
   const [placeholderRows, setPlaceholderRows] = createSignal(1);
   const [pendingFocus, setPendingFocus] = createSignal(null);
   const files = createMemo(() => props.files);
@@ -144,7 +149,7 @@ function InputOptions(props) {
     filtered().slice(row * columns(), (row + 1) * columns())));
   const [motion, setMotion] = createSignal(null);
   let sample = null, idle = null;
-  const band = createMemo(() => lookaheadBand(motion(), motion()?.at ?? 0, ROW_HEIGHT, columns()));
+  const band = createMemo(() => lookaheadBand(motion(), motion()?.at ?? 0, rowHeight(), columns()));
   onCleanup(() => clearTimeout(idle));
   const virtualizer = createVirtualizer({ get count() { return rows().length; }, getScrollElement: scroll,
     onChange(instance) {
@@ -154,14 +159,15 @@ function InputOptions(props) {
       setMotion(sample); clearTimeout(idle);
       idle = setTimeout(() => { sample = null; setMotion(null); }, VELOCITY_IDLE_MS);
     },
-    get getItemKey() { const groups = rows(), context = props.context; return index => JSON.stringify([context, groups[index][0]]); }, estimateSize: () => ROW_HEIGHT,
+    get getItemKey() { const groups = rows(), context = props.context; return index => JSON.stringify([context, groups[index][0]]); }, estimateSize: () => rowHeight(),
     // Keep preload and display on the SAME keyed native element: moving into
     // the mounted-ahead band must not abort/re-fetch a background image.
     get rangeExtractor() {
       const current = band(), width = columns();
       // Virtual geometry remains sorted/unique, separate from demand order.
       return range => lookaheadRange(range, current, width);
-    } });
+     } });
+  createEffect(() => { rowHeight(); virtualizer.measure(); });
   const thumbnailRows = createMemo(() => {
     const mounted = virtualizer.getVirtualItems(), range = virtualizer.range;
     if (!range) return mounted;
@@ -192,8 +198,8 @@ function InputOptions(props) {
   onMount(() => {
     panel.showPopover();
     const measure = () => {
-      setColumns(Number(getComputedStyle(panel).getPropertyValue("--vz-input-columns")));
-      setPlaceholderRows(Math.max(1, Math.ceil(scrollElement.clientHeight / ROW_HEIGHT)));
+      setGridWidth(Math.max(1, scrollElement.clientWidth));
+      setPlaceholderRows(Math.max(1, Math.ceil(scrollElement.clientHeight / rowHeight())));
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -203,10 +209,10 @@ function InputOptions(props) {
         if (!panel.isConnected || !panel.matches(":popover-open")) return null;
         const style = getComputedStyle(panel), list = getComputedStyle(scrollElement);
         const horizontalChrome = ["paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"].reduce((sum, key) => sum + (parseFloat(style[key]) || 0), 0);
-        const gridWidth = Number(style.getPropertyValue("--vz-input-columns")) * (TILE_SIZE + GAP) - GAP;
+        const preferredGridWidth = Number(style.getPropertyValue("--vz-input-preferred-columns")) * (TILE_SIZE + GAP) - GAP;
         // The footer owns an intrinsic count/feed track, independent of the
         // popup's allocation. Its scroll width also survives viewport clipping.
-        const width = Math.max(gridWidth + scrollElement.offsetWidth - scrollElement.clientWidth, summary.scrollWidth) + horizontalChrome, listHeight = parseFloat(list.maxHeight);
+        const width = Math.max(preferredGridWidth + scrollElement.offsetWidth - scrollElement.clientWidth, summary.scrollWidth) + horizontalChrome, listHeight = parseFloat(list.maxHeight);
         if (!Number.isFinite(width) || !Number.isFinite(listHeight)) return null;
         const chrome = search.getBoundingClientRect().height + summary.getBoundingClientRect().height + (tabs?.getBoundingClientRect().height ?? 0) + (parseFloat(style.rowGap) || 0) * (tabs ? 2 : 1) + ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth", "rowGap"]
           .reduce((sum, key) => sum + (parseFloat(style[key]) || 0), 0);
@@ -272,7 +278,7 @@ function InputOptions(props) {
       aria-labelledby={[props.sources.length > 1 ? `${props.id}-tab-${encodeURIComponent(props.source.source)}` : "", props.roots ? `${props.id}-feed-${props.resourceRoot}` : ""].filter(Boolean).join(" ") || undefined}
       aria-label={props.sources.length > 1 || props.roots ? undefined : `${sourceLabel()} ${props.noun}`}>
     <div class="vz-input-activity-bar" classList={{ "is-active": !!props.catalogue.pending }} aria-hidden="true" />
-    <div class="vz-input-list" classList={{ "is-stale": !!props.catalogue.stale }} id={`${props.id}-list`} ref={scrollElement} role="listbox" tabindex="0" {...focusMemory(rememberFocus)}
+    <div class="vz-input-list" style={{ "--vz-input-columns": columns() }} classList={{ "is-stale": !!props.catalogue.stale }} id={`${props.id}-list`} ref={scrollElement} role="listbox" tabindex="0" {...focusMemory(rememberFocus)}
       aria-label={`${sourceLabel()} ${props.noun}`} aria-multiselectable="true" aria-busy={props.catalogue.pending ? "true" : undefined}>
       <div class="vz-input-window" style={{ height: `${Math.max(0, virtualizer.getTotalSize() - GAP)}px` }}>
         <For each={placement() ? thumbnailRows() : []}>{virtual =>

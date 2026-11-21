@@ -93,7 +93,11 @@ async function acquisition(page, { engine, evidence, baseline }) {
     assert.equal(reads.clicks.length,20);
     assert(reads.clicks.every(c=>c.selected&&!c.pending&&c.firstFrameSelected&&c.ms<1000/60),'selection is immediate before the first frame, with no pending mark');
     assert.equal(summary.longTasks,0,'no main-thread tasks over 50ms while scrolling with selections');
-    assert(summary.painted>=summary.baseline.painted,'selection paints at least the no-selection baseline');
+    // The intrinsic selection count can widen the popup and its fractional
+    // tracks. Compare coverage, not how many differently-sized tiles fit the
+    // same pixel scroll distance; fully painted larger tiles are not a loss.
+    assert(summary.painted*summary.baseline.tiles>=summary.baseline.painted*summary.tiles,
+      'selection paint coverage is at least the no-selection baseline');
     assert(summary.droppedFrames<=summary.baseline.droppedFrames,'selection drops no more frames than baseline');
   }
   return summary;

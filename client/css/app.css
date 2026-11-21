@@ -1078,8 +1078,8 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-image-action:focus-visible, .vz-input-option:focus-visible { outline: 2px solid var(--secondary); outline-offset: 2px; }
 .vz-input-picker { position: relative; }
 .vz-input-popover { position: fixed; inset: auto; position-area: none;
-  --vz-input-columns: 3;
-  --vz-input-preferred-width: calc(var(--vz-input-columns) * (var(--vz-input-tile-size) + var(--vz-input-gap)) - var(--vz-input-gap) + 34px);
+  --vz-input-preferred-columns: 3;
+  --vz-input-preferred-width: calc(var(--vz-input-preferred-columns) * (var(--vz-input-tile-size) + var(--vz-input-gap)) - var(--vz-input-gap) + 34px);
   margin: 0; padding: 8px; width: var(--vz-input-preferred-width);
   background: var(--focused-background); color: var(--foreground);
   border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 8px 24px var(--backdrop); }
@@ -1091,10 +1091,10 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-input-window { position: relative; width: 100%; transition: opacity 120ms; }
 .vz-input-list.is-stale .vz-input-window { opacity: .45; }
 .vz-input-row { position: absolute; inset: 0 0 auto; display: grid;
-  grid-template-columns: repeat(var(--vz-input-columns), var(--vz-input-tile-size)); gap: var(--vz-input-gap); }
-.vz-input-placeholders { display: grid; grid-template-columns: repeat(var(--vz-input-columns), var(--vz-input-tile-size)); gap: var(--vz-input-gap); }
+  grid-template-columns: repeat(var(--vz-input-columns), minmax(0, 1fr)); gap: var(--vz-input-gap); }
+.vz-input-placeholders { display: grid; grid-template-columns: repeat(var(--vz-input-columns), minmax(0, 1fr)); gap: var(--vz-input-gap); }
 .vz-input-placeholders.is-appending { margin-block-start: var(--vz-input-gap); }
-.vz-input-placeholder { width: var(--vz-input-tile-size); height: var(--vz-input-tile-size); border-radius: 4px; }
+.vz-input-placeholder { width: 100%; aspect-ratio: 1; border-radius: 4px; }
 .vz-input-placeholder, .vz-thumbnail-pending:not(.vz-thumbnail-acquiring) { background: var(--lifted); opacity: .45;
   animation: vz-placeholder-pulse 1.6s ease-in-out infinite alternate; }
 @keyframes vz-placeholder-pulse { to { opacity: .85; } }
@@ -1109,7 +1109,7 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
   .vz-input-placeholder, .vz-thumbnail-pending:not(.vz-thumbnail-acquiring) { animation: none; }
   .vz-input-activity-bar.is-active::after { animation: none; width: 100%; opacity: .5; }
 }
-.vz-input-option { position: relative; width: var(--vz-input-tile-size); height: var(--vz-input-tile-size); display: grid;
+.vz-input-option { position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; display: grid;
   border: 2px solid transparent; border-radius: 4px; padding: 0; background: var(--background-stage); color: var(--foreground); font: inherit; cursor: pointer; }
 .vz-input-option img { grid-area: 1 / 1; width: 100%; height: 100%; min-height: 0; object-fit: contain; border-radius: 2px; }
 .vz-input-option:hover, .vz-input-option.vz-input-active { border-color: var(--foreground-dim); }
@@ -1136,11 +1136,11 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-input-filter circle { stroke: var(--picker-filter-color); stroke-width: 2; fill: none; }
 .vz-input-filter.on circle { fill: var(--picker-filter-color); }
 /* The picture/selection share one cell; Retry is a separate sibling action.
-   Fixed allocation is also the virtualizer's tile/row geometry contract. */
+   The grid track owns the square tile; virtual rows follow its measured width. */
 .vz-thumbnail { display: grid; min-width: 0; min-height: 0; width: 100%; height: 100%; }
 .vz-thumbnail-surface { display: grid; min-width: 0; min-height: 0; grid-area: 1 / 1; }
 .vz-thumbnail img { grid-area: 1 / 1; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
-.vz-input-tile { width: var(--vz-input-tile-size); height: var(--vz-input-tile-size); }
+.vz-input-tile { width: 100%; height: auto; aspect-ratio: 1; }
 .vz-input-tile .vz-input-option { grid-area: 1 / 1; }
 .vz-thumbnail-pending { grid-area: 1 / 1; align-self: center; justify-self: center;
   padding: 4px; text-align: center; font: 11px/14px system-ui; color: var(--foreground-mid); }
@@ -1169,8 +1169,8 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-peek-loading { grid-area: 1 / 1; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 .vz-peek-loading > .vz-submit-spinner { flex: none; }
 .vz-peek-failure { grid-area: 1 / 1; max-width: 100%; font: 13px/18px system-ui; color: var(--error); }
-@media (max-width: 380px) { .vz-input-popover { --vz-input-columns: 2; } }
-@media (max-width: 270px) { .vz-input-popover { --vz-input-columns: 1; } }
+@media (max-width: 380px) { .vz-input-popover { --vz-input-preferred-columns: 2; } }
+@media (max-width: 270px) { .vz-input-popover { --vz-input-preferred-columns: 1; } }
 @media (max-width: 620px) {
   .vz-panel { padding: 16px 12px; }
 }
