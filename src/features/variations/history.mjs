@@ -148,10 +148,15 @@ export function makeVariationHistory(app) {
       if (!summary.leftovers.some(target => target.index === index)) summary.leftovers.push({ index, problem: result?.data?.problem ?? result?.data?.errors?.[0]?.problem ?? { code: target.state,
         message: result?.data?.error ?? result?.data?.errors?.[0]?.error ?? "Submission was not fully confirmed; inspect the result before running again." } });
     }
-    summary.error = error ? typeof error === "string" ? error : error.message : summary.error;
     summary.problems = summary.leftovers.map(leftover => problemFrom(leftover.problem, { phase: "saved Run", target: {
       index: leftover.index, name: data(row.targets_json)[leftover.index]?.filename, source: data(row.targets_json)[leftover.index]?.host } }));
-    if (error) summary.problems.push(problemFrom(typeof error === "string" ? new Error(error) : error, { phase: "saved Run" }));
+    // finish() receives the editor's aggregate result text, which already embeds
+    // target causes. Those structured causes own their presentation; persisting
+    // the aggregate as another problem repeats the whole result and its recovery.
+    const failure = error ? typeof error === "string" ? error : error.message : summary.error;
+    const covered = failure && summary.problems.some(problem => failure.includes(problem.message));
+    summary.error = covered ? null : failure ?? null;
+    if (summary.error) summary.problems.push(problemFrom(error && typeof error !== "string" ? error : new Error(summary.error), { phase: "saved Run" }));
     const uncertain = effects.some(e => ["started", "uncertain"].includes(e.state));
     const rejected = effects.some(e => e.kind !== "admission" && ["rejected", "partial"].includes(e.state));
     const status = uncertain ? "uncertain" : expectedTargets > 0 && targets.length === expectedTargets && targets.every(e => e.state === "confirmed") ? "submitted"

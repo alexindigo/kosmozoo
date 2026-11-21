@@ -1,6 +1,7 @@
 // One readonly projection for summaries, targets, parameters and saved evidence.
 // Producers retain scoped problems; views render these records, not catch strings.
-import { problemFrom, problemText, effectMessage, variationProblem, backendProblem } from "/shared/features/variations/problems.mjs";
+import { problemFrom, problemText, variationProblem, backendProblem } from "/shared/features/variations/problems.mjs";
+import { historyOption, historyFull } from "./history-presentation.js";
 // The one summary precedence: blocking problems and conflicts, then zero-work and
 // over-limit explanations, then progress, then warnings, then ready guidance.
 // A lower tier never displaces a higher one; order within a tier is retained.
@@ -39,12 +40,19 @@ export function makeProblemOwner(changed = () => {}) {
     project: (extra = []) => problemPresentation([...problems.values(), ...extra]),
   };
 }
-export function historyPresentation(entry) {
+export function historyPresentation(entry, context) {
   const summary = entry.summary ?? {}, effects = summary.effects;
-  const issues = [...(summary.problems ?? []), ...(summary.leftovers ?? []).map(leftover => leftover.problem)];
-  if (summary.error && !issues.some(problem => problem.message?.includes(summary.error))) issues.push(problemFrom(new Error(summary.error), { phase: "saved Run" }));
-  return { counts: effects ? effectMessage(effects) : "Confirmed effect counts unavailable for this saved Run.",
-    state: `Archive: ${entry.captureState ?? "unknown"}; Run: ${entry.outcome ?? "unknown"}; ${(summary.leftovers ?? []).length} images left.`,
+  // The engine's problems projection already contains the structured leftovers.
+  // Joining the two representations can repeat an enriched target cause.
+  const recorded = summary.problems ?? (summary.leftovers ?? []).map(leftover => leftover.problem);
+  // Older saved records may already contain the aggregate that the engine no
+  // longer writes. Prefer its structured causes without rewriting the archive.
+  const coveredError = summary.error && recorded.some(problem => problem.detail !== summary.error && summary.error.includes(problem.message));
+  const issues = recorded.filter(problem => !coveredError || problem.detail !== summary.error);
+  if (summary.error && !coveredError && !issues.some(problem => problem.message?.includes(summary.error))) issues.push(problemFrom(new Error(summary.error), { phase: "saved Run" }));
+  return { option: historyOption(entry, context), full: historyFull(entry), counts: effects ? Object.entries({ queued: effects.confirmed, partial: effects.partial, unconfirmed: effects.unknown, unsent: effects.unsent, sent: effects.sent })
+      .filter(([, count]) => count > 0).map(([label, count]) => `${count} ${label}`).join(", ") || "No jobs queued." : "Confirmed effect counts unavailable for this saved Run.",
+    state: `Archive: ${entry.captureState ?? "unknown"}; Run: ${entry.outcome ?? "unknown"}; ${(summary.leftovers ?? []).length} ${(summary.leftovers ?? []).length === 1 ? "image" : "images"} left.`,
     details: (entry.effects ?? []).map(effect => ({ id: effect.id, caption: `${effect.kind} ${effect.id}: ${effect.state}${effect.result?.name ? ` (${effect.result.name})` : ""}`,
       problems: effect.result?.error || Object.keys(effect.result?.nodeErrors ?? {}).length ? [effect.result.problem ?? (effect.result.failure || effect.result.acceptance ? backendProblem(effect.result, { phase: effect.kind === "upload" ? "upload" : "submission", runId: entry.id, target: { name: summary.targets?.[Number(/^job-(\d+)-/.exec(effect.id)?.[1])] ?? effect.id }, destination: entry.destination?.source ?? "the saved destination", numbers: { index: Number(/^job-\d+-(\d+)/.exec(effect.id)?.[1] ?? 0) + 1, total: summary.total ?? "unknown" } }) : problemFrom(new Error(effect.result.error ?? JSON.stringify(effect.result.nodeErrors)), { phase: effect.kind,
         target: { name: summary.targets?.[Number(/^job-(\d+)-/.exec(effect.id)?.[1])] ?? effect.id } }))] : [] })),

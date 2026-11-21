@@ -34,7 +34,6 @@ import { CandidateEditor } from "./CandidateEditor.js";
 import { makeKeyboardReveal } from "./keyboard-reveal.js";
 import { UPLOAD_IMG_EXT } from "../../store/fields.js";
 import { HistoryDropdown } from "./HistoryDropdown.js";
-import { historyCount, historyDate } from "./HistoryEntry.js";
 import { BatchTargets } from "./BatchTargets.js";
 import { RunOn } from "./RunOn.js";
 import { RunStatus } from "./RunStatus.js";
@@ -96,7 +95,7 @@ function ModalBody(props) {
      try { editor.restoreHistory(original); }
      catch (error) { editor.reportProblem("restore", variationProblem("restore-failed", { phase: "recall", runId: original.id, detail: error.message })); }
    }
-  const [historyCaption, setHistoryCaption] = createSignal(original ? `${historyCount(original)} | ${historyDate(original.createdAt)} | ${image.filename}` : "");
+  const [historySelection, setHistorySelection] = createSignal(original);
   const [recallWarnings, setRecallWarnings] = createSignal([]);
   const [recallStatus, setRecallStatus] = createSignal(null);
   const [recallNotice, setRecallNotice] = createSignal(null);
@@ -246,7 +245,7 @@ function ModalBody(props) {
         const result = !plan.patch.length ? editor.applyRecall(plan) : await guard.request({ intent: { type: "apply-history", id, leaseId: saved.leaseId, revision, overlap: plan.overlap },
           cancel() {}, permit: () => editor.applyRecall(plan) });
         if (result.status === "applied") {
-          transferred = true; setHistoryCaption(`${historyCount(saved)} | ${historyDate(saved.createdAt)}`);
+           transferred = true; setHistorySelection(saved);
         }
         if (result.status === "applied" || result.status === "unchanged") {
           setRecallWarnings(plan.warnings);
@@ -416,7 +415,7 @@ function ModalBody(props) {
           <SingleLineText class="vz-title" value="Generate image variations" />
           <HistoryDropdown history={services.history} state={services.historyState} thumbnail={services.historyThumbnail} registerThumbnail={services.registerThumbnail}
             registerPopup={registerImagePopup} registerEditor={registerEditor} rememberFocus={rememberFocus} bulk={batch}
-            caption={historyCaption()} warnings={recallWarnings()} recallStatus={recallStatus()} notice={recallNotice()?.text ?? ""} onRecall={recall} />
+            selected={historySelection()} targetCount={targets().length} warnings={recallWarnings()} recallStatus={recallStatus()} notice={recallNotice()?.text ?? ""} onRecall={recall} />
            <RunOn destinations={services.runDestinations()} value={destination()?.source ?? ""} offline={host => !store.state.hosts[host]?.online}
              problem={destinationProblem()}
             fixed={running()} onChoose={chooseDestination} focus={focus} />

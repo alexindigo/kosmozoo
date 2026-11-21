@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
 import { historyProblemCases } from "./helpers/variation-history-problem-cases.mjs";
 import { variationProblem } from "../src/features/variations/problems.mjs";
-import { problemPresentation } from "../client-solid/features/variations/problem-presentation.js";
+import { problemPresentation, historyPresentation } from "../client-solid/features/variations/problem-presentation.js";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
 import { decodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
 import { makeLeaveGuard } from "../client-solid/features/variations/draft.js";
@@ -69,4 +69,24 @@ Deno.test("history HTTP guard errors are structured across JSON, pagination, byt
     const method = key.split(" ")[0], response = await routes.get(key)(new Request(`http://localhost/${query}`, { method, ...(body === null ? {} : { body, headers: { "Content-Type": "application/json" } }) }), { id: "saved-a", resourceId: "image-0" });
     const data = await response.json(); assertEquals(response.status, status); assertEquals(data.problem.code, code); assertEquals(data.error, data.problem.message);
   }
+});
+
+Deno.test("saved outcome retains one structured cause instead of the editor aggregate repeating it", () => {
+  const id = "12345678-1234-4123-8123-123456789abc";
+  const problem = variationProblem("history-resource", { phase: "preparation", resource: "picked.png", detail: "missing archive", target: { index: 0, name: "source.png" } });
+  const row = { id, targets_json: JSON.stringify([{ filename: "source.png", host: "fake" }]), summary_json: "{}", format: 1, deleted_at: null, recipe_json: "{}" };
+  const effects = [{ kind: "leftover", state: "confirmed", result_json: JSON.stringify({ index: 0, problem }) }];
+  const store = { variationGet: () => row, variationEffects: () => effects, variationOutcome: (_id, outcome, summary) => { row.summary_json = summary; row.outcome = outcome; } };
+  const owner = makeVariationHistory({ store });
+  const aggregate = `Captured Run result: 0 jobs confirmed. ${problem.message} Keep editing and inspect saved effects.`;
+  const result = owner.finish(id, aggregate);
+  assertEquals(result.error, null); assertEquals(result.problems.length, 1); assertEquals(result.problems[0].code, "history-resource");
+  const p = historyPresentation({ id, createdAt: Date.now(), summary: result });
+  assertEquals(p.problems.length, 1); assert(!p.text.includes("Captured Run result"));
+  const legacy = historyPresentation({ id, createdAt: Date.now(), summary: { ...result, error: aggregate,
+    problems: [...result.problems, variationProblem("operation", { phase: "saved Run", detail: aggregate })] } });
+  assertEquals(legacy.problems.length, 1); assert(!legacy.text.includes("Captured Run result"));
+  // An independent storage/Run failure still survives, even beside a leftover.
+  const independent = owner.finish(id, "disk full");
+  assertEquals(independent.error, "disk full"); assertEquals(independent.problems.length, 2);
 });

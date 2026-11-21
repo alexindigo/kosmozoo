@@ -20,8 +20,8 @@ module.exports = async ({ page, evaluate, invoke, list, write, panel, waitRun, E
     // top-layer chrome. Do not toggle it closed during that retained lifetime.
     if (!await page.evaluate('document.querySelector(".vh-trigger")?.getAttribute("aria-expanded")==="true"')) await page.clickAt('.vh-trigger');
     await page.poll('document.querySelector(".vh-menu")?.matches(":popover-open")&&!document.querySelector(".vh-menu").inert');
-    await page.poll(`!!document.querySelector('.vh-menu [data-history-id="${id}"] .vh-recall')`);
-    await page.clickAt(`.vh-menu [data-history-id="${id}"] .vh-recall`);
+    await page.poll(`!!document.querySelector('.vh-menu [data-history-id="${id}"][role="option"]')`);
+    await page.clickAt(`.vh-menu [data-history-id="${id}"][role="option"]`);
   };
   if (scenario === 'mismatch') {
     await close(); await open('flux-basic.png');
