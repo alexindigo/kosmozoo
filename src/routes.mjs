@@ -445,7 +445,7 @@ export function makeRouter(ctx) {
   });
 
   // One shown entry's metadata record, independent of the collection delta
-  // stream: an entry not yet ingested is ingested through the one single-flight
+  // stream: an entry with missing/stale metadata is ingested through the one single-flight
   // path (the high lane a human-visible image uses), for a bounded wait. The
   // reply is always the entry's current record; `extracted:false` means the
   // record is not available yet (unreachable source, or the wait elapsed).
@@ -454,7 +454,7 @@ export function makeRouter(ctx) {
     const originError = byteOriginError(req, id);
     if (originError) return originError;
     const token = ctx.inventory.capture?.(id);
-    if (!ctx.store.entryJoined(id, name)?.hash) {
+    if (!ctx.ingest.metadataFresh(id, name)) {
       const done = new AbortController();
       const signal = ctx.signal ? AbortSignal.any([ctx.signal, done.signal]) : done.signal;
       try {

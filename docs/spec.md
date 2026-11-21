@@ -42,7 +42,7 @@ the resources; a collection's `capabilities` answer what its backing can do.
 | `/api/events` | GET | one native SSE delivery connection per app tab; complete version1 authoritative cached source maps, no upstream probe/list/monitor creation |
 | `/api/collections/<id>/entries` | GET | the feed listing: size, hash, state, meta, judgment, and dims - content dimensions once hashed, provisional entry dimensions only before hashing. Gone entries are excluded. `?inventory=1` returns the coherent output envelope described below; default remains an array. `?kind=input` lists the input dir instead; any other `kind` is 400 (temp has no listing and never falls back to the output inventory). Add `catalogue=images-v1` with an expected origin for `{files, origin, root}`: image-only input or visible output inventory, fenced before/after IO; legacy shapes are unchanged. |
 | `/api/collections/<id>/entries/<name>` | GET | one entry |
-| `/api/collections/<id>/entries/<name>/meta` | GET | one shown entry's record `{name, hash, extracted, meta, width, height, generationTimeMs}`, independent of the delta stream; an entry without a hash is first ingested through the single-flight high lane for at most 8 s; `extracted:false` means not available yet (unreadable source or the wait elapsed); nullable generation timing is described below |
+| `/api/collections/<id>/entries/<name>/meta` | GET | one shown entry's record `{name, hash, extracted, meta, width, height, generationTimeMs}`, independent of the delta stream; missing or stale metadata first joins the single-flight high lane for at most 8 s, re-extracting exact cached bytes without a source read when available; `extracted:false` means not available yet (unreadable source or the wait elapsed); nullable generation timing is described below |
 | `/api/collections/<id>/entries` | POST | multipart upload into the input dir; **409 with the conflicting name, never an overwrite** |
 | `/api/collections/<id>/entries/<name>` | DELETE | per capability: folder → unlink; comfy + assets_plus → trash; otherwise → hide + history cleanup |
 | `/api/collections/<id>/delete-down-voted` | POST | `{preview:true}` returns `{count,names,capability}` for currently listed output entries in all folders with vote down, excluding favorite/bookmark/hidden/gone. `{names:[...]}` sequentially deletes only those names through the same entry delete owner, rechecking live eligibility immediately before effects; returns `{deleted:[name],skipped:[{name,reason}],failed:[{name,error}]}`. Optional expected source origin fences replacement; ordinary mutation/JSON/path admission applies. |
@@ -2332,6 +2332,14 @@ output when the row's `ext` is stale) → entry (`hash`, `stamp`,
 `state='ingested'`). The bytes routes are this path running on demand;
 revalidation is an `Ingest` method (stale-while-revalidate over every
 backing kind).
+
+Cache-hit output acquisition honors the same extractor-version obligation as
+new ingestion. Shown-entry metadata reads ask that owner about freshness rather
+than treating a known hash as proof. Concurrent callers/content aliases share
+parsing and publish once at the current version, fenced by source incarnation
+and exact content hash. Prefetch success therefore drains stale cached entries;
+later feeds/relists do not requeue them. Dimension-only and input/temp reads
+remain non-extracting, and bulk metadata/listing snapshots remain read-only.
 
 `src/backings/mime.mjs` is the shared extension → `{mime, kind}` registry;
 `mediaKind(name)` classifies images, videos (mp4/mov/webm) and audio
