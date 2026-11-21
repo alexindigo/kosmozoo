@@ -32,7 +32,10 @@ export function InputPicker(props) {
   const source = createMemo(() => props.sources.find(origin => origin.source === activeSource()) ?? props.sources[0]);
   const search = () => props.remoteSearch ? query().trim() : "";
   createEffect(() => { if (open()) props.onSource(source(), resourceRoot(), search()); });
-  const catalogue = () => props.sourceInputs(source(), resourceRoot(), search(), judgments());
+  // One live projection per browsing context, shared by membership, markers and
+  // status. Per-tile getters must not enumerate the whole remote catalogue.
+  // The memo still tracks editor and live judgment dependencies while open.
+  const catalogue = createMemo(() => open() ? props.sourceInputs(source(), resourceRoot(), search(), judgments()) : null);
   const [suspended, setSuspended] = createSignal(false);
   const id = `vz-image-input-${createUniqueId().replace(/[^\w-]/g, "")}`;
   let root, trigger, surface = null, requestPlacement = () => {};

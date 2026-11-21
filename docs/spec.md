@@ -1388,6 +1388,15 @@ Visible generated candidates show decorative up-voted, starred and bookmarked
 dots in that order with no gaps, using the feed colors and exact same-source optimistic
 judgments; other sources use their own catalogue facts. Their accessible names
 include the markers. Input-root candidates never inherit output markers.
+The open picker owns one reactive catalogue projection shared by membership,
+markers and status. Tile rendering and scrolling read that projection; they do
+not enumerate the source inventory again. Source/root/search/filter changes and
+live judgments still invalidate it through the same injected editor port.
+`tests/e2e/run-picker-thumbnail-performance.sh` runs the permanent 3,000-image
+generated-tab scroll check in a project VM, with release-measured paint/frame
+budgets, native cancellation and live-filter/root/reopen assertions. Set
+`E2E_PERF_RUN` to a fresh disk-backed guest evidence directory and `E2E_DENO_DIR`
+to the prepared guest cache. The script never uses a live ComfyUI source.
 
 Each Load Image row owns one ordered image set, seeded with its exact recorded
 current resource while the parameter stays off. Existing ComfyUI root-qualified
