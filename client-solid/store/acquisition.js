@@ -98,11 +98,11 @@ export function makeAcquisition({ now = () => performance.now(), scheduleIdle: i
       slots(job.resourceClass, lane) < RESOURCE_CAPACITY[job.resourceClass][lane] &&
       (!job.appTransfer || [...active].filter(active => active.appTransfer).length < APP_NATIVE_TRANSFERS));
   }
-  // Images retain their foreground-first coverage rule. Background control
-  // follows its own class: an active native image cannot strand a retained
-  // metadata flight (and hence later foreground demand) behind an idle job.
+  // Each class is foreground-first within its independent capacity. A retained
+  // metadata poll is not a foreground image: it must not starve predictive
+  // thumbnails any more than an image can strand background metadata.
   const backgroundReady = job => eligible(job, "background") &&
-    !foregroundPending(job.resourceClass === "control" ? "control" : undefined);
+    !foregroundPending(job.resourceClass);
 
   function pump(deadline) {
     if (disposed || pumping) return;

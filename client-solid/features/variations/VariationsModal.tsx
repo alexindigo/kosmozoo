@@ -81,6 +81,20 @@ function ModalBody(props) {
   // count shows the total across the whole selection.
   const batch = props.cohortMode === "bulk" || props.images.length > 1;
   const [version, setVersion] = createSignal(0);
+  const [catalogueVersion, setCatalogueVersion] = createSignal(0);
+  const [selectionVersion, setSelectionVersion] = createSignal(0);
+  // Membership is interactive; compilation, count planning and whole-editor
+  // presentation are background work. Coalesce settlements into one owned task.
+  let backgroundTask = null;
+  const deferEditor = callback => {
+    if (backgroundTask) return;
+    const controller = new AbortController();
+    backgroundTask = controller;
+    const run = () => { if (controller.signal.aborted) return; backgroundTask = null; callback(); };
+    if (globalThis.scheduler?.postTask) scheduler.postTask(run, { priority: "background", signal: controller.signal }).catch(error => { if (error.name !== "AbortError") throw error; });
+    else { const timer = setTimeout(run, 0); controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true }); }
+  };
+  onCleanup(() => backgroundTask?.abort());
   // The header's selected ComfyUI is the default Run destination; otherwise the image's own.
   const hostOrigin = host => sourceOrigin(host, store.state.hosts[host]);
   const selectedHost = hostOrigin(store.state.host());
@@ -88,6 +102,8 @@ function ModalBody(props) {
     destination: selectedHost?.kind === "comfy" ? selectedHost : image.origin ?? null,
     currentOrigin: host => sourceOrigin(host, store.state.hosts[host]),
     changed: () => setVersion(value => value + 1),
+    catalogueChanged: () => setCatalogueVersion(value => value + 1),
+    selectionChanged: () => setSelectionVersion(value => value + 1), defer: deferEditor,
     close: () => store.handles.invoke("variations.close", { automatic: true, session: props.session }) });
   onMount(() => { editor.loadGenerationTimes(); });
   const original = props.historyRef ? services.history.retained(props.historyRef.id, props.historyRef.leaseId) : null;
@@ -128,7 +144,7 @@ function ModalBody(props) {
     request: (service, query) => pexelsBrowse.request(service.source, query),
     more: (service, query) => pexelsBrowse.more(service.source, query),
     retry: (service, query) => pexelsBrowse.retry(service.source, query),
-    state: (service, photo) => read(() => editor.pexelsState(id, service.source, photo)),
+    state: (service, photo) => { selectionVersion(); return editor.pexelsState(id, service.source, photo, service.url); },
     label: (service, photo) => browse(() => pexelsLabel(pexelsBrowse.photo(service.source, photo), photo)),
     thumbnail: (service, photo) => services.pexelsApi.pexelsThumbnail(service.source, photo, service.url),
     image: (service, photo) => services.pexelsApi.pexelsImage(service.source, photo, service.url),
@@ -136,11 +152,13 @@ function ModalBody(props) {
   });
   const targets = () => read(editor.targets);
   const destination = () => read(editor.destination);
-  const rows = () => read(() => editor.rows("numeric"));
-  const imgRows = () => read(() => editor.rows("images"));
-  const enumRows = () => read(() => editor.rows("enums"));
-  const textRows = () => read(() => editor.rows("texts"));
-  const candidateRows = () => read(() => editor.rows("candidates"));
+  // One shared projection per editor publication. Tile/field readers must not
+  // rebuild the entire image set or validate the graph on every property read.
+  const rows = createMemo(() => read(() => editor.rows("numeric")));
+  const imgRows = createMemo(() => read(() => editor.rows("images")));
+  const enumRows = createMemo(() => read(() => editor.rows("enums")));
+  const textRows = createMemo(() => read(() => editor.rows("texts")));
+  const candidateRows = createMemo(() => read(() => editor.rows("candidates")));
   const catalogue = createMemo(() => read(editor.catalogue));
    const catalogueSections = createMemo(() => cataloguePresentation(catalogue()));
   const catalogueById = createMemo(() => new Map(catalogue().map(row => [row.id, row])));
@@ -449,16 +467,20 @@ function ModalBody(props) {
                   return (
                     <Show when={r()?.enabled}>
                       <ImageSetPanel id={id} row={r} onEnable={checked => onImgToggle(id, checked)} registerFocus={panelFocusPort(id)}
+                         totalSelected={(() => { selectionVersion(); return editor.imageCount(id); })()}
                          onInsert={onInsertPlaceholder}
                          onFiles={(resources, index) => editor.dropImages(id, resources, name => UPLOAD_IMG_EXT.test(name), index)}
                         onAdd={(items, index) => editor.addImages(id, items, index)} onRemove={item => editor.removeImage(id, item)}
                         onMove={(item, index) => editor.moveImage(id, item, index)} onRotate={(item, direction) => editor.rotateImage(id, item, direction)}
                         onToggleTarget={() => editor.toggleTargetImage(id)}
                         targetThumbnail={targetThumbnail} archiveThumbnail={services.historyThumbnail}
-                        thumbnail={(name, root = "input") => services.inputThumbnail(image.host, name, image.origin, root)}
-                        sources={inputSources()} sourceInputs={(origin, root, _query, filters) => read(() => editor.sourceInputs(origin, root, filters))}
+                         thumbnail={(name, root = "input", item) => item?.kind === "pexels" ? services.pexelsApi.pexelsThumbnail(item.service, item.photo, item.url)
+                           : services.inputThumbnail(item?.source ?? image.host, name, item?.origin ?? image.origin, root)}
+                         fullImage={item => item?.kind === "pexels" ? services.pexelsApi.pexelsImage(item.service, item.photo, item.url) : null}
+                         sources={inputSources()} sourceInputs={(origin, root, _query, filters) => { catalogueVersion(); return editor.sourceInputs(origin, root, filters); }}
+                         inputSelection={(origin, root) => { selectionVersion(); return editor.sourceInputSelection(id, origin, root); }}
                         onSource={(origin, root) => editor.loadSourceInputs(origin, false, root)} onRetrySource={(origin, root) => editor.loadSourceInputs(origin, true, root)}
-                        inputState={(origin, name, root) => read(() => editor.sourceInputState(id, origin, name, root))}
+                         inputState={(origin, name, root) => { selectionVersion(); return editor.sourceInputState(id, origin, name, root); }}
                         onToggleInput={(origin, name, root) => editor.toggleSourceInput(id, origin, name, root)}
                         inputThumbnail={(origin, name, root) => services.inputThumbnail(origin.source, name, origin, root)} registerTabKeys={registerTabKeys}
                         registerThumbnail={services.registerThumbnail}

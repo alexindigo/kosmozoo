@@ -415,5 +415,18 @@ export function registerPexels(app, { services: injected = null, client: injecte
     const { bytes, mime } = await client.bytes(service, photo, kind, req.signal);
     return new Response(bytes, { headers: mediaHeaders({ "Content-Type": mime, "Cache-Control": "private, max-age=3600" }) });
   });
-  return { services, client };
+  const referenceService = async reference => {
+      if (!services) throw problem("pexels-config", { detail: "Pexels services need an engine state directory" }, 503);
+      const service = await services.get(reference.service);
+      if (service.url !== reference.url) throw problem("pexels-binding", { source: service.name, photo: reference.photo, detail: "service URL changed since selection" }, 409);
+      return service;
+  };
+  return { services, client, validateReference: referenceService,
+    async readReference(reference) {
+      const service = await referenceService(reference);
+      const result = await client.bytes(service, reference.photo, "image", app.lifetime?.signal);
+      await referenceService(reference);
+      return result;
+    },
+  };
 }

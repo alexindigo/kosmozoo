@@ -192,8 +192,10 @@ const pexelsTrigger = '.vz-image-add .vz-image-external .vz-input-trigger';
     await c.poll(`!document.querySelector('.vz-input-search')`);
 
     const names = [...options.map(id => `pexels-${id}.png`), 'pexels-film-7-frame-200.png'];
-    // Each photo joins the set when its bytes arrive, so near-simultaneous picks may settle in either order.
-    await c.poll(`[...document.querySelectorAll('.vz-image-tile')].map(t=>t.dataset.imageName).sort().join()===${JSON.stringify([...names].sort().join())}`, 20000);
+    // Selection is an ordered engine reference; final upload filenames become
+    // known only when the engine acquires and archives the photos for Run.
+    await c.poll(`[...document.querySelectorAll('.vz-image-tile')].map(t=>t.dataset.imageName).join()===${JSON.stringify([...options.map(id=>`Photo ${id}`),'Photo film-7:frame-200'].join())}`, 20000);
+    assert.equal(await c.evaluate(`!!document.querySelector('.vz-thumbnail-acquiring,.vz-image-check')`),false);
     await waitForSelectedPreviews(c);
     await shot('image-set');
 

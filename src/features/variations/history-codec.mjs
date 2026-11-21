@@ -48,11 +48,13 @@ export function encodeHistoryRecipe(snapshot, runId) {
   const imageSet = (items, path) => {
     if (!validImageSet(items)) throw invalid(path, "image set", "Invalid history image set");
     return items.map(item => {
-      ownRecord(item, ["kind", "name", "file", "path", "value", "runId", "resourceId", "hash", "sourceKind", "root", "leaseId"]);
+      ownRecord(item, ["kind", "name", "file", "path", "value", "runId", "resourceId", "hash", "sourceKind", "root", "leaseId", "source", "origin", "service", "photo", "url"]);
       if (item.kind === "target") return { kind: "target" };
       const id = `image-${resources.length}`, reference = item.kind === "input" ? resourceReference(item.name) : item.kind === "reference" ? resourceReference(item.value) : null;
       const descriptor = { id, kind: item.kind, name: reference?.name ?? item.name,
-        ...(reference ? { root: reference.root, value: item.kind === "input" ? item.name : item.value } : {}),
+         ...(reference ? { root: reference.root, value: item.kind === "input" ? item.name : item.value } : {}),
+         ...(reference && item.origin ? { source: item.source, origin: cloneJsonValue(item.origin) } : {}),
+         ...(item.kind === "pexels" ? { service: item.service, photo: item.photo, url: item.url } : {}),
         ...(item.kind === "server-path" ? { path: item.path } : {}),
         ...(item.kind === "archive" ? { runId: item.runId, resourceId: item.resourceId, leaseId: item.leaseId ?? null, hash: item.hash ?? null, sourceKind: item.sourceKind } : {}) };
       resources.push(descriptor);

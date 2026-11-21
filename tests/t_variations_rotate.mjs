@@ -3,6 +3,7 @@ import { register } from "../src/features/variations/server.mjs";
 import { makeCollectionLifecycle } from "../src/backings/index.mjs";
 import { makeVariationEditor } from "../client-solid/features/variations/editor.js";
 import { composeRotation, rotatedName } from "../client-solid/features/variations/image-rotate.js";
+import { sourceImage } from "../src/features/variations/recipe-model.mjs";
 
 Deno.test("rotation: quarter turns compose to the original in both directions", () => {
   const turns = direction => { let degrees = 0; const seen = []; for (let i = 0; i < 4; i++) seen.push(degrees = composeRotation(degrees, direction)); return seen; };
@@ -34,13 +35,14 @@ async function rig(current = "same.png [input]") {
         sourceVersion: { epoch: "test", incarnation: token.incarnation } }; } },
     route: (method, path, handler) => routes.set(method + path, handler) });
   const id = "fake:source.png", response = await routes.get("GET/probe/<id>")(new Request("http://x/probe/" + encodeURIComponent(id)), { id });
-  const catalogue = await response.json(), origin = catalogue.context.origin;
+  const catalogue = await response.json(), origin = catalogue.context.origin, foreign = { ...origin, source: "foreign", address: "other:8188" };
   const rotations = [], reads = [];
   const control = { fail: null, hold: null };
-  const editor = makeVariationEditor({ targets: [{ id, host: "fake", filename: "source.png", origin }], currentOrigin: () => origin,
+  const editor = makeVariationEditor({ targets: [{ id, host: "fake", filename: "source.png", origin }], currentOrigin: source => source === "foreign" ? foreign : origin,
     setTimer: () => 0, clearTimer() {}, services: {
       inspectImage: async (_host, _file, _name, _kind, expected) => ({ hash: "b".repeat(64), currentHash: "a".repeat(64), origin: expected }),
       readInput: async (source, name, root) => { reads.push({ source, name, root }); return new File([`bytes of ${name}`], name.split("/").at(-1)); },
+      readPexelsPhoto: async (service, photo, url) => { reads.push({ service, photo, url }); return new File(["photo bytes"], "photo.png"); },
       rotateImage: async (blob, degrees, name) => {
         rotations.push({ blob, degrees, name });
         if (control.hold) await control.hold;
@@ -48,7 +50,7 @@ async function rig(current = "same.png [input]") {
         return new File([`${await blob.text()} @${degrees}`], name, { type: "image/png" });
       } } });
   editor.installCatalogue(catalogue);
-  return { editor, origin, rotations, reads, control };
+  return { editor, origin, foreign, rotations, reads, control };
 }
 const ID = "image.image";
 
@@ -108,6 +110,26 @@ Deno.test("rotation: a recorded reference reads its source bytes once and return
     assertEquals(editor.rows("images")[ID].items[0], reference);
     assertEquals(reads, [{ source: origin, name: "nested/a.png", root: "input" }]);
   } finally { editor.dispose(); }
+});
+
+Deno.test("rotation: source and Pexels references read only on explicit rotation and restore exact provenance", async () => {
+  for (const kind of ["source", "pexels"]) {
+    const { editor, foreign, reads } = await rig();
+    try {
+      editor.setEnabled(ID, true);
+      if (kind === "source") await editor.toggleSourceInput(ID, foreign, "nested/picture.png", "output");
+      else editor.togglePexels(ID, "photos", "42", "http://photos");
+      const original = editor.rows("images")[ID].items[1];
+      assertEquals(reads, []);
+      assert(await editor.rotateImage(ID, editor.rows("images")[ID].images[1], "cw"));
+      assert(editor.rows("images")[ID].items[1].file instanceof File);
+      assertEquals(reads, kind === "source" ? [{ source: foreign, name: "nested/picture.png", root: "output" }] : [{ service: "photos", photo: "42", url: "http://photos" }]);
+      assert(await editor.rotateImage(ID, editor.rows("images")[ID].images[1], "ccw"));
+      assertEquals(editor.rows("images")[ID].items[1], original);
+      if (kind === "source") assertEquals(original, sourceImage(foreign, "nested/picture.png", "output"));
+      assertEquals(reads.length, 1);
+    } finally { editor.dispose(); }
+  }
 });
 
 Deno.test("rotation: turns requested while encoding join; the Current image is not rotatable", async () => {

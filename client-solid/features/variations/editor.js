@@ -10,7 +10,7 @@ import { permutationPlan,
   resolveRelativeRanges, acknowledgedFields, targetRunPlan, catalogueParams, parameterIndex, parameterCurrent, parameterLabel, parameterAliases,
    variationOutputName, uploadFamily, reproducesOriginal } from "/shared/features/variations/shared.mjs";
 import { validOrigin, sameOrigin, validContext, sameContext } from "/shared/source-origin.mjs";
-import { validImageSet, mergeImages, sameImage, imageIdentity, imageReference, imageReferenceValue, uploadImage } from "./image-set.js";
+import { validImageSet, mergeImages, sameImage, imageIdentity, imageReference, imageReferenceValue, uploadImage, sourceImage, localImageReference } from "./image-set.js";
 import { classifyImageFiles } from "./image-drop.js";
 import { composeRotation, rotatedName } from "./image-rotate.js";
 import { connectionPresentation, connectionProblem } from "./field-filter.js";
@@ -53,7 +53,7 @@ const ROW_STRATEGIES = {
     defaults: { enabled: false, candidates: [stringifyExactJson(p.valueKind === "connection" ? { node: String(parameterCurrent(p)[0]), slot: String(parameterCurrent(p)[1]) } : parameterCurrent(p))] } }) },
 };
 
-export function makeVariationEditor({ targets, cohortMode, destination: initialDestination = null, services, currentOrigin, changed = () => {}, close = () => {},
+export function makeVariationEditor({ targets, cohortMode, destination: initialDestination = null, services, currentOrigin, changed = () => {}, catalogueChanged = changed, selectionChanged = () => {}, defer = callback => callback(), close = () => {},
   setTimer = setTimeout, clearTimer = clearTimeout }) {
   const recipe = makeVariationRecipe();
   const problems = makeProblemOwner(() => notify());
@@ -80,12 +80,12 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   // Rotations compose over each original's bytes: a rotated File records its
   // original item and quarter turns; each original caches one File per angle.
   const rotations = new Map(), rotationSources = new Map(), rotating = new Map();
-  const inputCatalogues = new Map(), sourceFiles = new Map(), pexelsFiles = new Map();
+  const inputCatalogues = new Map();
   const sourceLifetimes = new Map();
   const sourceRecord = (map, origin, create, root = "input") => {
     if (sameOrigin(origin, currentOrigin(origin.source)) && !sameOrigin(sourceLifetimes.get(origin.source), origin)) {
-      for (const records of [inputCatalogues, sourceFiles]) for (const [key, record] of records)
-        if (record.origin.source === origin.source) records.delete(key);
+      for (const [key, record] of inputCatalogues)
+        if (record.origin.source === origin.source) inputCatalogues.delete(key);
       sourceLifetimes.set(origin.source, freeze(snapshotDraft(origin)));
     }
     const key = JSON.stringify([origin.source, root]), previous = map.get(key);
@@ -93,107 +93,6 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     if (!create) return null;
     const record = { origin: freeze(snapshotDraft(origin)), ...create() };
     map.set(key, record); return record;
-  };
-  const cachedInput = (origin, name, root) => sourceRecord(sourceFiles, origin, null, root)?.files.get(name);
-  let acquisitionSerial = 0, acquiring = 0, drainingPicks = false;
-  const acquisitionQueue = [], orderedPicks = new Map();
-  const pumpAcquisitions = () => {
-    while (acquiring < 4 && acquisitionQueue.length) {
-      const task = acquisitionQueue.shift();
-      if (!alive || !task.owns()) { task.resolve(null); continue; }
-      acquiring++;
-      const run = async () => {
-        try { task.resolve(await task.read()); } catch (error) { task.reject(error); }
-        finally { acquiring--; pumpAcquisitions(); }
-      };
-      run();
-    }
-  };
-  const acquire = (read, owns) => new Promise((resolve, reject) => {
-    acquisitionQueue.push({ read, owns, resolve, reject }); pumpAcquisitions();
-  });
-  const fileRecord = (files, name) => {
-    if (!files.has(name)) files.set(name, { key: ++acquisitionSerial, file: null, pending: false, error: "", wanted: new Map() });
-    return files.get(name);
-  };
-  // Pending membership is editor-private intent, never a pretend File/recipe
-  // value. Both remote catalogues share bounded reads and one click-order lane
-  // per row. Cancellation retires only that choice; cached bytes remain reusable.
-  const livePick = pick => pick.cached.wanted.get(pick.id) === pick && admitsMembership(pick) && pick.owns();
-  const pendingPicks = (enabledOnly = false) => [...orderedPicks].flatMap(([id, picks]) =>
-    enabledOnly && !row("images", id)?.values.enabled ? [] : picks.filter(livePick));
-  const drainPicks = () => {
-    if (drainingPicks) return;
-    drainingPicks = true;
-    try {
-      for (const [id, picks] of orderedPicks) {
-        while (picks.length) {
-          const pick = picks[0], live = livePick(pick);
-          if (live && !pick.cached.file) break;
-          picks.shift();
-          if (pick.cached.wanted.get(id) === pick) pick.cached.wanted.delete(id);
-          if (live) {
-            const item = uploadImage(pick.cached.file), identity = imageIdentity(item);
-            const items = row("images", id).values.items;
-            const next = items.findIndex(other => !pick.before.has(imageIdentity(other)));
-            // Synchronous choices made after this click keep their later place,
-            // too. No unresolved placeholder enters the recipe or compiler.
-            for (const later of picks) later.before.add(identity);
-            pick.editor.addImages(id, [item], next < 0 ? items.length : next);
-          }
-        }
-        if (!picks.length) orderedPicks.delete(id);
-      }
-    } finally { drainingPicks = false; }
-  };
-  const cachedFileState = (id, cached) => {
-    const item = cached?.file ? uploadImage(cached.file) : null;
-    const pending = !!cached?.wanted.get(id) && livePick(cached.wanted.get(id));
-    return { selected: pending || !!item && row("images", id).values.items.some(other => sameImage(item, other)),
-      pending, error: cached?.error ?? "" };
-  };
-  const toggleCachedFile = async (editor, id, cached, label, read, owns, context = {}) => {
-    const problemKey = rowId => `acquire:${rowId}:${cached.key}`;
-    if (cachedFileState(id, cached).selected) {
-      cached.error = "";
-      problems.clear(problemKey(id));
-      if (cached.wanted.has(id)) {
-        cached.wanted.delete(id); recipe.edited(); invalidateClose(); drainPicks(); notify(); return true;
-      }
-      return editor.removeImage(id, uploadImage(cached.file));
-    }
-    const pick = { ...membershipTicket(id), cached, editor, owns,
-      before: new Set(row("images", id).values.items.map(imageIdentity)) };
-    cached.wanted.set(id, pick);
-    if (!orderedPicks.has(id)) orderedPicks.set(id, []);
-    orderedPicks.get(id).push(pick);
-    // Recorded intent is an edit in progress: a post-Run countdown cannot close over it.
-    recipe.edited(); invalidateClose(); cached.error = ""; problems.clear(problemKey(id));
-    drainPicks();
-    if (cached.file || cached.pending) { notify(); return; }
-    cached.pending = true; notify();
-    try {
-      const file = await acquire(read, () => owns() && [...cached.wanted.values()].some(livePick));
-      if (!owns()) {
-        if (alive) for (const [rowId] of cached.wanted) report(problemKey(rowId), "acquisition-retired", { phase: "acquisition", parameter: parameter(rowId), resource: label });
-        cached.wanted.clear(); return;
-      }
-      cached.file = file;
-      drainPicks();
-    } catch (error) {
-      if (owns()) {
-        for (const [rowId, pick] of cached.wanted) if (livePick(pick)) {
-          const problem = problemFrom(error, { code: "acquisition-read", phase: "acquisition", parameter: parameter(rowId), resource: label, ...context });
-          cached.error = problemText(problem); problems.report(problemKey(rowId), problem);
-        }
-        cached.wanted.clear();
-      }
-      else {
-        if (alive) for (const [rowId] of cached.wanted) report(problemKey(rowId), "acquisition-retired", { phase: "acquisition", parameter: parameter(rowId), resource: label });
-        cached.wanted.clear();
-      }
-    }
-    finally { cached.pending = false; drainPicks(); notify(); }
   };
   const reference = (name, root) => ({ kind: "reference", value: resourceReferenceValue(name, root) });
   const resourceName = name => typeof name === "string" && !resourceReferenceProblem(null, name);
@@ -209,14 +108,14 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const imageView = (id, item, metadata, lookup = evidence) => recipeImageView(item, metadata, lookup(id, item), capturedTargets[0], batch);
   // A count plan belongs to one cohort. Retire it before any synchronous
   // problem/status publication can expose changed membership, even during Run.
-  const replaceTargets = next => {
-    selectedTargets = freeze(next);
+  const retirePlan = () => {
     planGeneration++; planKey = null; planController?.abort();
     if (planTimer !== null) clearTimer(planTimer);
-    planTimer = null; enginePlan = next.length ? null : [];
-    enginePlanPending = !!services.plan && next.length > 0; enginePlanError = "";
+    planTimer = null; enginePlan = selectedTargets.length ? null : [];
+    enginePlanPending = !!services.plan && selectedTargets.length > 0; enginePlanError = "";
     validationCache = null;
   };
+  const replaceTargets = next => { selectedTargets = freeze(next); retirePlan(); };
   const restoreQueuedCohort = () => {
     if (selectedTargets.length || !queuedCohort) return;
     replaceTargets(queuedCohort.targets);
@@ -224,7 +123,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   };
   const notify = () => {
     if (!alive) return;
-    drainPicks();
+    selectionChanged();
     validationCache = null;
     // The successful close countdown is still an editable session. A new raw
     // revision must retain the last issued subjects, not become targetless work.
@@ -242,7 +141,16 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const value = numberText(values.rawIncrement);
     return value !== null && value >= entry.metadata.minIncrement ? value : null;
   };
-  const view = domain => Object.freeze(Object.fromEntries([...recipe.entries(domain)].map(([id, entry]) => [id,
+  // Pure row presentation depends on that row, not image acquisition/progress.
+  // In particular connection validation must not walk the graph for every File
+  // settlement while a user scrolls an unrelated image picker.
+  const rowViews = new WeakMap();
+  const viewEntry = (domain, id, entry) => {
+    const inputs = [entry.metadata, catalogues.get(capturedTargets[0].id)?.nodes, ...Object.values(entry.values)];
+    const previous = rowViews.get(entry);
+    if (domain !== "images" && previous && inputs.length === previous.inputs.length && inputs.every((value, i) => value === previous.inputs[i]))
+      return freeze({ ...previous.value, problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
+    const value =
      freeze({ ...entry.metadata, ...snapshotDraft(entry.values), ...(domain === "numeric" ? { increment: increment(entry),
         numbers: Object.fromEntries(["min", "max", "value"].map(name => [name, numberText(entry.values[name])])),
         sliderSafe: [...entry.metadata.clamp, entry.metadata.current, increment(entry), ...["min", "max", "value"].map(name => numberText(entry.values[name]))].filter(value => value !== null).every(sliderNumber) } : {}),
@@ -252,9 +160,13 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
           return { raw, index, error, label: raw,
             node: value?.node ?? "", slot: value?.slot ?? "" };
         }) } : {}),
-        ...(domain === "images" ? { acquiring: pendingPicks().filter(pick => pick.id === id).length, images: entry.values.items.map(item => ({ ...imageView(id, item, entry.metadata),
+         ...(domain === "images" ? { acquiring: 0, images: entry.values.items.map(item => ({ ...imageView(id, item, entry.metadata),
           rotatable: item.kind !== "target", rotating: !!rotating.get(id)?.has(imageIdentity(item)) })) } : {}),
-         problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) })])));
+          problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
+    if (domain !== "images") rowViews.set(entry, { inputs, value });
+    return value;
+  };
+  const view = domain => Object.freeze(Object.fromEntries([...recipe.entries(domain)].map(([id, entry]) => [id, viewEntry(domain, id, entry)])));
   const conflictFor = id => {
     const conflict = conflicts[id];
     if (!conflict) return null;
@@ -270,7 +182,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const catalogueProblem = () => catalogueError;
   const conflictMessage = count => problemText(variationProblem("destination-conflicts", { phase: "destination", target: targetIdentity(capturedTargets[0]), destination: destination?.source, numbers: { conflicts: count }, names: locations.filter(entry => conflictFor(entry.id)).map(entry => parameter(entry.id).label) }));
   const destinationMessage = () => unchecked.length ? problemText(variationProblem("destination-unchecked", { severity: "warning", phase: "destination", target: targetIdentity(capturedTargets[0]), destination: destination?.source, names: unchecked.map(id => parameter(id).label) })) : "";
-  const dirty = () => pendingPicks().length > 0 || (acceptedRevision === null ? restoredWork || selectedTargets.length !== capturedTargets.length || recipe.dirty() : recipe.revision() !== acceptedRevision);
+  const dirty = () => acceptedRevision === null ? restoredWork || selectedTargets.length !== capturedTargets.length || recipe.dirty() : recipe.revision() !== acceptedRevision;
   const parseCandidate = (parameter, raw) => parseRecipeCandidate(parameter, raw, catalogues.get(capturedTargets[0].id)?.nodes);
   const candidateChoices = entry => (entry.metadata.options ?? []).map(value => ({ text: stringifyExactJson(value),
     label: stringifyExactJson(value),
@@ -299,7 +211,12 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     if (item.kind === "upload") return item.file;
     const target = capturedTargets[0], reference = imageReference(item);
     if (!originCurrent(target)) throw new Error(staleSource(target.host));
-    if (reference) return services.readInput(target.origin, reference.name, reference.root);
+    if (reference) {
+      const origin = item.origin ?? target.origin;
+      if (!sameOrigin(origin, currentOrigin(origin.source))) throw new Error(staleSource(origin.source));
+      return services.readInput(origin, reference.name, reference.root);
+    }
+    if (item.kind === "pexels") return services.readPexelsPhoto(item.service, item.photo, item.url);
     if (item.kind === "server-path") return services.readPath(item.path);
     if (item.kind === "archive") return services.readArchive(item);
     throw new Error("this image cannot be rotated");
@@ -329,7 +246,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     if (!imageChecks.has(id)) imageChecks.set(id, new Map());
     const checks = imageChecks.get(id);
     for (const item of entry.values.items) {
-      if (item.kind === "target" || item.kind === "archive" || imageReference(item) || checks.has(imageIdentity(item))) continue;
+      if (item.kind === "target" || item.kind === "archive" || item.kind === "pexels" || imageReference(item) || checks.has(imageIdentity(item))) continue;
       const check = { pending: true }, identity = imageIdentity(item); checks.set(identity, check);
       let finish;
       const pending = new Promise(resolve => { finish = resolve; }); pendingInspections.add(pending);
@@ -344,7 +261,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
            if (!Array.isArray(existing) || existing.some(item => !filename(item?.name) || !/^[a-f0-9]{64}$/.test(item.hash))) throw problemError(variationProblem("comparison-reply", { phase: "comparison", resource: item.name, parameter: parameter(id), field: "collision list" }));
           Object.assign(check, { hash: result.hash, currentHash: result.currentHash, existing });
          } catch (error) { const problem = problemFrom(error, { code: "comparison-request", phase: "comparison", target: targetIdentity(target), parameter: parameter(id), resource: item.name, field: "source/reference or comparison response" }); check.error = problemText(problem); check.problem = problem; }
-        finally { check.pending = false; pendingInspections.delete(pending); finish(); notify(); }
+       finally { check.pending = false; pendingInspections.delete(pending); finish(); defer(notify); }
       });
     }
     pumpInspections();
@@ -396,7 +313,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     if (!selectedTargets.length) { enginePlan = []; enginePlanPending = false; return; }
     const selectedImages = [...recipe.entries("images")].filter(([, entry]) => entry.values.enabled)
       .flatMap(([id, entry]) => entry.values.items.map(item => imageView(id, item, entry.metadata)));
-    if (pendingPicks(true).length || selectedImages.some(item => item.pending || item.error)) {
+    if (selectedImages.some(item => item.pending || item.error)) {
       planGeneration++; planKey = null; planController?.abort(); if (planTimer !== null) clearTimer(planTimer);
       planTimer = null; enginePlan = null; enginePlanError = selectedImages.find(item => item.error)?.error ?? ""; enginePlanPending = !enginePlanError;
       return;
@@ -442,16 +359,19 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const missingTimes = presentation.admitted.filter((_, index) => !knownGenerationTime(times[index]));
     if (missingTimes.length && !enginePlanPending && !problems.read().some(problem => problem.code === "time-unavailable")) presentation.notices.push(variationProblem("time-unavailable", { severity: "warning", phase: "metadata",
       names: missingTimes.map(target => selectedTargets[target.index]?.filename), numbers: { missing: missingTimes.length, total: presentation.admitted.length }, detail: "missing metadata or unsupported computed duration" }));
-    // The shown count is settled unless the debounced engine plan is still due.
-    return { ...preview, ...presentation, exact: n !== null, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
+    const remoteReferences = [...recipe.entries("images")].some(([, entry]) => entry.values.enabled && entry.values.items.some(item => item.kind === "pexels" || imageReference(item) && !localImageReference(item, { origin: destination ?? capturedTargets[0].origin })));
+    if (remoteReferences && !presentation.message && n !== null) presentation.message = "Image count is an estimate until Run archives and compares the referenced bytes.";
+    // Reference discovery is address-only; byte dedupe becomes exact at sealing.
+    return { ...preview, ...presentation, exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
       timeEstimate: estimateGenerationTime(n > 0 ? 1 : null, times) };
   };
-  const canRun = () => !pendingPicks(true).length && (!services.plan || catalogueReady && catalogueError === null && !destinationPending && !enginePlanPending && !enginePlanError && enginePlan?.some(target => !target.problem && target.count > 0)) &&
+  const canRun = () => (!services.plan || catalogueReady && catalogueError === null && !destinationPending && !enginePlanPending && !enginePlanError && enginePlan?.some(target => !target.problem && target.count > 0)) &&
     !["invalid", "failed", "conflict"].includes(editor.preview().status);
 
   seed("naming", "root", {}, { prefix: "", suffix: "" });
   const editor = {
     rows: view,
+    imageCount: id => row("images", id)?.values.items.length ?? 0,
     revision: recipe.revision,
     targets: () => selectedTargets,
     targetProblem(id) {
@@ -615,7 +535,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       const record = sourceRecord(inputCatalogues, origin, () => ({ files: [], entries: [], pending: false, error: "", loaded: false }), root);
       const ownsRecord = () => alive && sameOrigin(origin, currentOrigin(origin.source)) && sourceRecord(inputCatalogues, origin, null, root) === record;
       if (record.pending || record.loaded && !retry) return;
-      record.pending = true; record.error = ""; notify();
+      record.pending = true; record.error = ""; catalogueChanged(); notify();
       try {
         const data = await services.inputList(origin.source, origin, root);
         if (!ownsRecord()) return;
@@ -630,53 +550,40 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       } catch (error) { if (ownsRecord()) record.error = problemText(problemFrom(error, { code: "source-list", phase: "acquisition", source: origin.source, root })); }
       finally {
         if (!ownsRecord()) return;
-        record.pending = false;
+        record.pending = false; catalogueChanged();
         if (root === "input" && sameOrigin(origin, capturedTargets[0].origin))
           for (const [id] of recipe.entries("images")) seed("images", id, { filesReady: true }, {});
         notify();
       }
     },
     sourceInputState(id, origin, name, root = "input") {
-      const cached = cachedInput(origin, name, root);
-      if (!sameOrigin(origin, capturedTargets[0].origin)) return cachedFileState(id, cached);
-      const item = reference(name, root);
-      return { selected: row("images", id).values.items.some(other => sameImage(item, other)), pending: false, error: cached?.error ?? "" };
+      const item = sourceImage(origin, name, root);
+      return { selected: row("images", id).values.items.some(other => sameImage(item, other) || localImageReference(other, capturedTargets[0]) && sameOrigin(origin, capturedTargets[0].origin) && sameImage(reference(name, root), other)), pending: false, error: "" };
+    },
+    sourceInputSelection(id, origin, root = "input") {
+      const selected = new Set(), items = row("images", id)?.values.items ?? [];
+      for (const item of items) { const ref = imageReference(item); if (ref?.root === root && sameOrigin(item.origin ?? capturedTargets[0].origin, origin)) selected.add(ref.name); }
+      return selected;
     },
     async toggleSourceInput(id, origin, name, root = "input") {
       if (!alive || deciding || !["input", "output"].includes(root) || !resourceName(name) || !validOrigin(origin) || !originCurrent(capturedTargets[0]) ||
         !sameOrigin(origin, currentOrigin(origin.source))) return false;
-      if (sameOrigin(origin, capturedTargets[0].origin)) {
-        const item = reference(name, root);
-        return this.sourceInputState(id, origin, name, root).selected ? this.removeImage(id, item) : this.addImages(id, [item]);
-      }
-      const source = sourceRecord(sourceFiles, origin, () => ({ files: new Map() }), root);
-      const ownsRead = () => alive && sourceRecord(sourceFiles, origin, null, root) === source && sameOrigin(origin, currentOrigin(origin.source));
-      return toggleCachedFile(this, id, fileRecord(source.files, name), name, async () => {
-        const resource = await services.readInput(origin, name, root);
-        if (!(resource instanceof File) || resource.name !== name) throw new Error("Invalid input image");
-        // The resource port retains its full raw name. Uploads have their own
-        // flat namespace; the editor owns that leaf-named File, not the API.
-        return name.includes("/") ? new File([resource], name.split("/").at(-1), { type: resource.type, lastModified: resource.lastModified }) : resource;
-      }, ownsRead, { source: origin.source, root });
+      const item = sourceImage(origin, name, root);
+      const selected = row("images", id).values.items.find(other => sameImage(item, other) || sameOrigin(origin, capturedTargets[0].origin) && localImageReference(other, capturedTargets[0]) && sameImage(reference(name, root), other));
+      return selected ? this.removeImage(id, selected) : this.addImages(id, [item]);
     },
-    // A service whose configuration changed retires its cached Files and any
-    // read still in flight; images already in a set keep their own File.
+    // Service changes do not edit already captured reference membership.
     retirePexelsService(service, name = service) {
-      for (const [photo, cached] of pexelsFiles.get(service) ?? []) for (const [id] of cached.wanted)
-        report(`acquire:${id}`, "acquisition-retired", { phase: "acquisition", parameter: parameter(id), resource: `Photo ${photo}`, source: name });
-      if (pexelsFiles.delete(service)) notify();
+      // Existing selections retain their captured URL; prepare rejects a changed
+      // service instead of silently retargeting or removing the user's choice.
     },
-    pexelsState(id, service, photo) { return cachedFileState(id, pexelsFiles.get(service)?.get(photo)); },
-    // A chosen Pexels photo is an ordinary uploaded image once its bytes arrive.
+    pexelsState(id, service, photo, url) { return { selected: row("images", id).values.items.some(item => item.kind === "pexels" && item.service === service && item.photo === photo && (!url || item.url === url)), pending: false, error: "" }; },
+    // The engine already owns this service's trusted photo records and bytes.
     togglePexels(id, service, photo, url, name = service) {
       if (!alive || deciding || typeof service !== "string" || typeof photo !== "string" || typeof url !== "string" || !row("images", id) || !originCurrent(capturedTargets[0])) return false;
-      if (!pexelsFiles.has(service)) pexelsFiles.set(service, new Map());
-      const files = pexelsFiles.get(service);
-      return toggleCachedFile(this, id, fileRecord(files, photo), `Photo ${photo}`, async () => {
-        const file = await services.readPexelsPhoto(service, photo, url);
-        if (!(file instanceof File) || !file.size) throw new Error("Invalid photo");
-        return file;
-      }, () => alive && pexelsFiles.get(service) === files, { source: name, root: "photo" });
+      const item = { kind: "pexels", service, photo, url, name: `Photo ${photo}` };
+      const selected = row("images", id).values.items.find(other => sameImage(item, other));
+      return selected ? this.removeImage(id, selected) : this.addImages(id, [item]);
     },
     // The server's own reason when it gave one; never the request path.
     catalogueFailure(error) {
@@ -701,7 +608,10 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       write(domain, id, name, value);
       problems.clear(`edit:${id}`); problems.clear(`acquire:${id}`); problems.clear(`rotate:${id}`); problems.clear("last-target");
       if (domain === "images" && name === "items") inspectItems(id);
-      recipe.edited(); invalidateClose(); notify(); return true;
+      recipe.edited(); invalidateClose();
+      if (domain === "images" && name === "items") { retirePlan(); selectionChanged(); defer(notify); }
+      else notify();
+      return true;
     },
     addImages(id, items, index) {
       const entry = row("images", id);
@@ -857,7 +767,6 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (catalogueError !== null) return unavailable("failed", catalogueProblem());
       if (!catalogueReady) return unavailable("reading", problemText(variationProblem("workflow-pending", { phase: "catalogue", target: targetIdentity(capturedTargets[0]) })));
       if (destinationPending) return unavailable("reading", problemText(variationProblem("destination-pending", { phase: "destination", destination: destination.source, numbers: { images: selectedTargets.length } })));
-      if (pendingPicks(true).length) return unavailable("reading", `Loading ${pendingPicks(true).length} selected images. Nothing will be sent until they are ready.`);
       const snapshot = captureRows(), first = catalogues.get(capturedTargets[0].id);
       for (const [id, entry] of Object.entries(snapshot.numeric)) if (entry.values.enabled && entry.values.mode === "range" && increment(entry) === null) {
         return unavailable("invalid", problemText(variationProblem("numeric-step", { phase: "compile", target: targetIdentity(capturedTargets[0]), parameter: parameter(id), field: "Step", value: entry.values.rawIncrement, numbers: { minimum: entry.metadata.minIncrement } })));
@@ -937,7 +846,6 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (!alive) return { status: "stale" };
       if (running || deciding) { report("busy", "busy", { phase: "run", detail: running ? "submission" : "confirmation" }); return { status: "busy" }; }
       problems.clear("busy");
-      if (pendingPicks(true).length) { publish({ text: "Selected images are still loading. Nothing was sent.", ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (catalogueError !== null) { publish({ text: `${catalogueProblem()} Nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (!catalogueReady) { publish({ text: "Inspecting source context; your edits have been kept.", ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (destinationPending) { publish({ text: `Still checking ${destination.source}; nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
@@ -991,7 +899,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         // Explicit narrow legacy service rigs retain their old wire contract.
         // Application installation always supplies history and rejects unbound
         // Run requests; capture failures never enter this compatibility branch.
-        operation.compiled = compile(ticket.snapshot, null, false, runEvidence);
+         operation.compiled = compile(ticket.snapshot, null, false, runEvidence);
+         if (operation.compiled.uploads.some(item => imageReference(item) || item.kind === "pexels")) throw new Error("Engine history preparation is required for remote image references; nothing was sent.");
          if (operation.compiled.uploads.length && new Set(ticket.targets.map(target => target.origin?.address)).size > 1) throw problemError(variationProblem("legacy-backends", { phase: "upload", numbers: { images: ticket.targets.length, backends: new Set(ticket.targets.map(target => target.origin?.address)).size, files: operation.compiled.uploads.length } }));
         for (const target of ticket.targets) check(ticket, target);
         const prepared = new Map();
@@ -1145,8 +1054,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
        }
     },
     dispose() {
-      alive = false; invalidateClose(); active = null; rotations.clear(); rotationSources.clear(); rotating.clear(); sourceFiles.clear(); pexelsFiles.clear(); inputCatalogues.clear(); sourceLifetimes.clear();
-      orderedPicks.clear(); pumpAcquisitions();
+      alive = false; invalidateClose(); active = null; rotations.clear(); rotationSources.clear(); rotating.clear(); inputCatalogues.clear(); sourceLifetimes.clear();
       stopProgress?.(); stopProgress = null;
       planGeneration++; planController?.abort(); if (planTimer !== null) clearTimer(planTimer);
       timingController.abort(); generationTimes.clear();

@@ -164,12 +164,12 @@ export function lineageTag(source, params) {
 export function register(app) {
   app = problemRoutes(app);
   const backingFor = app.backings?.backingFor ?? defaultBackingFor;
-  const history = registerHistory(app);
+  const pexels = registerPexels(app);
+  const history = registerHistory(app, { pexels });
   app.route("POST", "/plan", async req => {
     try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }))); }
     catch (error) { return exactResponse({ error: error.message, ...(error.problem ? { problem: error.problem } : {}) }, { status: error.status ?? 400 }); }
   });
-  registerPexels(app);
   app.route("GET", "/folder-chooser", async () => Response.json(await app.desktop.capability()));
   app.route("POST", "/choose-folder", async req => {
     let body;

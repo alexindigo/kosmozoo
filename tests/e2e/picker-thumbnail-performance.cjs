@@ -61,36 +61,7 @@ const percentile = (values, p) => values.length ? [...values].sort((a, b) => a -
     fs.writeFileSync(`${E}/picker-initial.png`, Buffer.from((await page.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     await page.send('Profiler.enable');
     await page.send('Profiler.start');
-    const result = await page.evaluate(`(async()=>{
-      const list=document.querySelector('.vz-input-list'), seen=new Map(), tasks=[], frames=[];
-      const longTasks=new PerformanceObserver(entries=>tasks.push(...entries.getEntries().map(e=>({start:e.startTime,duration:e.duration}))));
-      longTasks.observe({type:'longtask'});
-      let previous=null, maxMounted=0;
-      const sample=now=>{
-        if(previous!=null)frames.push(now-previous);previous=now;
-        const viewport=list.getBoundingClientRect();
-        const options=list.querySelectorAll('.vz-input-option'); maxMounted=Math.max(maxMounted,options.length);
-        for(const tile of options){const r=tile.getBoundingClientRect(),img=tile.querySelector('img'),name=tile.dataset.inputName;
-          const visible=r.bottom>viewport.top&&r.top<viewport.bottom;
-          if(!visible)continue;
-          let record=seen.get(name);if(!record){record={name,visible:now,paint:null};seen.set(name,record)}
-          // Next rendering-frame readiness: decoded native pixels and visible CSS,
-          // not just a completed HTTP response or a src attribute.
-          if(record.paint==null&&img?.complete&&img.naturalWidth>0&&Number(getComputedStyle(img).opacity)>0)record.paint=now;
-        }
-      };
-      const height=list.clientHeight,start=performance.now();
-      await new Promise(resolve=>{const frame=now=>{
-        const elapsed=now-start;
-        // Four viewport heights/sec for 3 seconds, then a full reverse pass.
-        list.scrollTop=elapsed<3000?elapsed/1000*height*4:Math.max(0,(6-elapsed/1000)*height*4);
-        sample(now);if(elapsed<6000)requestAnimationFrame(frame);else resolve();
-      };requestAnimationFrame(frame)});
-      const stop=performance.now();
-      await new Promise(resolve=>{const frame=now=>{sample(now);if(now-stop<1500)requestAnimationFrame(frame);else resolve()};requestAnimationFrame(frame)});
-      longTasks.disconnect();
-      return{tiles:[...seen.values()],frames,tasks,maxMounted,height,scrollMs:stop-start};
-    })()`);
+    const result = await require('./picker-acquisition-performance.cjs').scroll(page);
     const { profile } = await page.send('Profiler.stop');
     fs.writeFileSync(`${E}/picker-thumbnail-performance.cpuprofile`, JSON.stringify(profile));
     const images = [...requests.values()].map(r => ({ ...r }));
@@ -154,6 +125,9 @@ const percentile = (values, p) => values.length ? [...values].sort((a, b) => a -
     };
     fs.writeFileSync(`${E}/picker-thumbnail-performance.json`, JSON.stringify({ summary, ...result, requests: images }, null, 2));
     console.log('PICKER_THUMBNAIL_PERFORMANCE ' + JSON.stringify(summary));
+    await require('./picker-acquisition-performance.cjs').acquisition(page, { engine: ENGINE, evidence: E, baseline: result });
+    await require('./picker-acquisition-performance.cjs').predictive(page, E);
+    await require('./picker-acquisition-performance.cjs').runReferences(page, E);
     assert.deepEqual(errors, []);
     // v0.5.1: 114/117 painted, p95 117ms, frame p95 17ms, 12 dropped
     // frames, 0 long tasks. Tolerances cover shared-VM jitter, not seconds of work.

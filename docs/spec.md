@@ -1392,6 +1392,11 @@ The open picker owns one reactive catalogue projection shared by membership,
 markers and status. Tile rendering and scrolling read that projection; they do
 not enumerate the source inventory again. Source/root/search/filter changes and
 live judgments still invalidate it through the same injected editor port.
+Catalogue invalidation is independent of recipe/progress publication. One memo
+per editor row domain supplies all property readers; pure row validation is cached
+by its actual metadata/values. Reference membership publishes synchronously, while
+count compilation and whole-editor presentation coalesce into an owner-cancelled
+background task. Stale count admission retires synchronously with the edit.
 `tests/e2e/run-picker-thumbnail-performance.sh` runs the permanent 3,000-image
 generated-tab scroll check in a project VM, with release-measured paint/frame
 budgets, native cancellation and live-filter/root/reopen assertions. Set
@@ -1401,20 +1406,32 @@ to the prepared guest cache. The script never uses a live ComfyUI source.
 Each Load Image row owns one ordered image set, seeded with its exact recorded
 current resource while the parameter stays off. Existing ComfyUI root-qualified
 references, native browser Files and engine-host image paths can be added over multiple turns and mixed;
-identity deduplication uses root/name, exact File identity or absolute engine path, never filename-only
+explicit source references retain `{kind:"reference",value,source,origin,root}`.
+The captured origin includes source/address/kind/incarnation. Selection is immediate
+without an acquisition spinner, browser byte GET, File conversion or image PUT.
+Native thumbnail and explicit peek displays remain independent shared-policy work.
+History preparation reads source references cache-first through Ingest, checks their
+origins before/after reads and before sealing, and archives exact bytes. Existing
+receipt-backed materialization uploads them to the chosen destination. Legacy raw
+references bind to the first captured target; format-1 File archives still recall.
+Foreign-reference counts are estimates until archive byte deduplication; no unknown
+reference name can become a destination graph assignment without a receipt.
+Identity deduplication uses captured source/root/name, exact File identity or absolute engine path, never filename-only
 deduplication of Files. Removal changes that same set. Each chosen tile reserves
 one comparison-status line, so pending/current/ready/error settlement cannot move
 the acquisition controls. Single-line statuses retain full native tooltips. The chosen thumbnail grid
 is above persistent acquisition controls inside the explicitly added card. Turning
 the axis off hides its card without discarding the ordered set. "ComfyUI
 inputs" opens a searchable, virtualized, multi-select list; arrows/Enter select
-and Escape closes its owned popup before the modal. The input grid mounts 15
+and Escape closes its owned popup before the modal. The input grid mounts 45
 lookahead tiles on each side, rounded up to whole rows. Smoothed travel velocity
 extends only the travel side by half a second of rows, capped at 90 tiles; stopped
 motion returns to the base band within 300 ms. Search, close and range changes
 retire obsolete demand. Visible thumbnails and the chosen grid register foreground
 displays of the Store's one acquisition policy; lookahead uses its existing
 two-slot background image lane and low browser priority,
+with foreground priority enforced within each resource class. A retained metadata
+control read cannot starve background image preload (or vice versa).
 retaining their native lifetime as they move into view. Both share its image
 and app-origin capacity, preserving the reserved metadata connection, and decode
 asynchronously. A source change does not retire them, their owner's
@@ -1530,10 +1547,12 @@ reason under its URL. In the image set's add
 menu, "Pexels photos" appears only when a service exists. It is the same picker
 as "ComfyUI images" with one tab per service and server-side search (typing waits
 300 ms; superseded searches abort; pages load as the grid nears its end). Tile
-names are the photo description and photographer. A chosen photo is read once
-per modal into a File named `pexels-<slug of id>.<ext>` and joins the set as an ordinary
-upload through the same membership tickets, comparison, collision naming,
-receipts and history archive as other Files.
+names are the photo description and photographer. A chosen photo retains
+`{kind:"pexels",service,url,photo,name}` without browser acquisition. History
+preparation resolves its trusted photo record through the existing engine client,
+fences the listed service URL before/after IO and archives bytes under
+`pexels-<slug of id>.<ext>`. Existing receipt-backed uploads supply final names.
+Explicit rotation alone reads referenced bytes into a browser-created PNG File.
 The native popup joins the modal's owned suspend/resume seam: a blocking leave
 decision hides its top-layer surface without replacing search DOM or losing
 query/caret. Both Keep editing and Escape restore it before focus restoration.

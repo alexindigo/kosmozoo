@@ -4,7 +4,7 @@ import { parseExactJson, parameterCurrent, sameJsonValue } from "../../parameter
 import { compileDiscreteAxes, validateEditorValue, admitResourceTransfer } from "./compile.mjs";
 import { catalogueParams, templateValue, templateLabels, parseSemicolonList, expandTextAxes, uploadCandidate } from "./shared.mjs";
 import { recipeField, recipeDispositions, snapshotDraft, freezeRecipe,
-  numericText, imageIdentity, imageReference, imageReferenceValue } from "./recipe-model.mjs";
+  numericText, imageIdentity, imageReference, imageReferenceValue, localImageReference } from "./recipe-model.mjs";
 import { variationProblem, problemError, problemFrom } from "./problems.mjs";
 const fail = (code, metadata, context) => problemError(variationProblem(code, { phase: "compile", parameter: { id: metadata.id, label: metadata.label ?? metadata.id }, ...context }));
 
@@ -28,9 +28,9 @@ export function compileNumericOperation(values, metadata, { batch = false, previ
 }
 export function recipeImageView(item, metadata, check, target, batch) {
   if (item.kind === "target") return { ...item, name: target.filename, each: batch, pending: false, error: "", sameCurrent: false };
-  if (item.kind === "archive") return { ...item, pending: false, error: "", sameCurrent: false };
+  if (item.kind === "archive" || item.kind === "pexels") return { ...item, pending: false, error: "", sameCurrent: false };
   const reference = imageReference(item);
-  return { ...item, ...(reference ?? {}), sameCurrent: reference ? currentRoot(metadata) === reference.root && reference.name === metadata.current
+  return { ...item, ...(reference ?? {}), sameCurrent: reference ? localImageReference(item, target) && currentRoot(metadata) === reference.root && reference.name === metadata.current
     : !!check?.hash && check.hash === check.currentHash, pending: !reference && (!check || !!check.pending), error: check?.error ?? "", ...(check?.problem ? { problem: check.problem } : {}) };
 }
 export function parseRecipeCandidate(parameter, raw, nodes, index) {
@@ -54,7 +54,7 @@ export function previewRecipeUploads(snapshot, lookup, confirmedUploads, target,
     if (!entry.values.enabled) continue;
     for (const item of entry.values.items) {
       const identity = imageIdentity(item);
-      if (item.kind === "target" || imageReference(item) || recipeImageView(item, entry.metadata, lookup(id, item), target, batch).sameCurrent || names.has(identity)) continue;
+      if (item.kind === "target" || localImageReference(item, target) || recipeImageView(item, entry.metadata, lookup(id, item), target, batch).sameCurrent || names.has(identity)) continue;
       const hash = lookup(id, item)?.hash;
       if (!hash) { names.set(identity, `\0pending-${names.size}`); continue; }
       let name = item.name, index = 0;
@@ -116,7 +116,7 @@ export function compileRecipe(snapshot, { catalogue, target, batch = false, look
         if (resolved) value = resolved.value;
         else if (item.kind === "target") value = `${target.filename} [output]`;
         else if (state.sameCurrent) value = parameterCurrent(entry.metadata);
-        else if (imageReference(item)) value = imageReferenceValue(item);
+        else if (localImageReference(item, target)) value = imageReferenceValue(item);
         else {
           const identity = imageIdentity(item);
           admitResourceTransfer(entry.metadata);

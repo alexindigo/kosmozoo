@@ -75,38 +75,29 @@ module.exports = async ({ cdp, check }) => {
     await cdp.poll("document.querySelectorAll('.vz-input-option').length===1");
     await cdp.clickAt('.vz-search-clear');
     await cdp.poll("document.querySelectorAll('.vz-input-option').length===4");
-    await cdp.evaluate(`window.__inputReads=0;window.__failImage=true;window.fetch=(...args)=>{
+    await cdp.evaluate(`window.__inputReads=0;window.fetch=(...args)=>{
       const url=String(args[0]);
       if(url.includes('/another/entries/remote-only.png/bytes')&&!url.includes('intent=')) {
-        window.__inputReads++;return new Promise(resolve=>window.__releaseImage=()=>resolve(window.__tabsFetch(...args)));
-      }
-      if(url.includes('/another/entries/retry-image.png/bytes')&&!url.includes('intent=')&&window.__failImage) {
-        window.__failImage=false;return Promise.resolve(new Response('Controlled failure',{status:502}));
+        window.__inputReads++;return Promise.resolve(new Response('Browser acquisition is forbidden',{status:502}));
       }
       return window.__tabsFetch(...args);
     }`);
     await cdp.clickAt('[data-input-name="retry-image.png"]');
-    await cdp.poll("!!document.querySelector('[aria-label=" + JSON.stringify('Retry image for retry-image.png') + "]')&&document.querySelectorAll('.vz-image-tile').length===0");
-    assert.match(await cdp.evaluate("document.querySelector('[data-input-name=\"retry-image.png\"]').closest('.vz-thumbnail').querySelector('.vz-thumbnail-failed [role=status]').textContent"), /Cannot add retry-image.png from another\/input:.*502/);
-    assert(await cdp.evaluate("document.querySelector('[data-input-name=\"retry-image.png\"]').closest('.vz-thumbnail').querySelector('.vz-thumbnail-failed [role=status]').title.includes('502')"));
-    await cdp.evaluate("document.querySelector('[aria-label=" + JSON.stringify('Retry image for retry-image.png') + "]').focus()");
-    await capture('source-tabs-image-failed');
-    await cdp.clickAt('[aria-label="Retry image for retry-image.png"]');
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')");
+    assert.equal(await cdp.evaluate("document.querySelector('.vz-image-tile').dataset.imageKind"), 'reference');
     await cdp.clickAt('[data-input-name="retry-image.png"]');
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===0");
     const tile = '[data-input-name="remote-only.png"]';
     await cdp.clickAt(tile);
-    await cdp.poll("[...document.querySelectorAll('.vz-thumbnail-acquiring')].some(el=>el.textContent==='Loading image…')");
-    await capture('source-tabs-image-pending');
-    await cdp.evaluate('window.__releaseImage()');
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')");
+    assert.equal(await cdp.evaluate("!!document.querySelector('.vz-thumbnail-acquiring')"), false);
+    await capture('source-tabs-reference-selected');
     await cdp.poll(`document.querySelector(${JSON.stringify(tile)}).getAttribute('aria-selected')==='true'`);
     assert.equal(await cdp.evaluate("document.querySelector('.vz-input-summary [role=status]').textContent"), '1 selected in listing; 1 in image set.');
     assert.equal(await settledCount(cdp), '1');
     await cdp.clickAt(tile); await cdp.poll("document.querySelectorAll('.vz-image-tile').length===0");
     await cdp.clickAt(tile); await cdp.poll("document.querySelectorAll('.vz-image-tile').length===1");
-    assert.equal(await cdp.evaluate('window.__inputReads'), 1);
+    assert.equal(await cdp.evaluate('window.__inputReads'), 0);
     await cdp.evaluate("document.querySelector('[role=tab][data-value=another]').focus()");
     await cdp.keyTrusted('ArrowLeft', { vk: 37 });
     await cdp.poll("document.activeElement.dataset.value==='fake'&&document.activeElement.getAttribute('aria-selected')==='true'");
@@ -135,7 +126,7 @@ module.exports = async ({ cdp, check }) => {
     assert(jobs.some(job => job.prompt['43'].inputs.image === 'remote-only.png'));
     assert((await (await fetch(FAKE + '/internal/files/input')).json()).some(name => name.startsWith('remote-only.png')));
     await cdp.poll("!document.querySelector('.vz-panel')", 6000);
-    check('source tabs: target first, foreign listing, editor-owned File toggle/reuse, dispatcher arrows, one row, upload and Run receipt', true);
+    check('source tabs: target first, foreign listing, zero-byte reference toggle, dispatcher arrows, one row, engine upload and Run receipt', true);
     for (const name of extraSources) assert((await invoke('source.add', { name, address: new URL(OTHER).host })).ok);
     await open();
     const overflow = await cdp.evaluate("(()=>{const strip=document.querySelector('.tabs'),tabs=[...strip.querySelectorAll('[role=tab]')];return {overflow:strip.scrollWidth>strip.clientWidth,sameRow:tabs.every(el=>Math.abs(el.getBoundingClientRect().top-tabs[0].getBoundingClientRect().top)<1),labels:tabs.every(el=>getComputedStyle(el.querySelector('.single-line-text')).whiteSpace==='nowrap')}})()");

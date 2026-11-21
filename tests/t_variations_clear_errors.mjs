@@ -127,8 +127,8 @@ Deno.test("silent rows 179,249,263: failed timing, retired photo choice and reti
     history: { capture: async () => { began(); return new Promise(resolve => { release = resolve; }); }, finish() {}, notice: (id, problem) => notices.push(problem) } });
   await rig.editor.loadGenerationTimes(); assertEquals(rig.editor.problems().at(-1).code, "time-unavailable");
   const photo = rig.editor.togglePexels("image.image", "photos", "12", "http://photos");
-  rig.editor.retirePexelsService("photos"); release(new File(["x"], "photo.png")); await photo;
-  assertEquals(rig.editor.problems().find(problem => problem.code === "acquisition-retired").resource, "Photo 12");
+  rig.editor.retirePexelsService("photos"); await photo;
+  assertEquals(rig.editor.rows("images")["image.image"].items.at(-1).url, "http://photos");
   const running = rig.editor.run(); await entered; rig.editor.dispose(); release({}); await running;
   assertEquals(notices.at(-1).code, "run-retired");
 });
@@ -208,17 +208,18 @@ Deno.test("silent rows 187,205,216,219,254: unavailable acquisition and opening 
   assertEquals(reports[0].message, "Could not open Variations: 1 of 1 selected images are unavailable (fake:missing.png).");
 });
 
-Deno.test("silent row 207: a retired foreign read rejection reports once without adding an image", async () => {
+Deno.test("foreign selection preserves its captured origin across replacement without browser IO", async () => {
   const rig = editorRig(), origins = { fake: rig.context.origin, foreign: { ...rig.context.origin, source: "foreign", address: "foreign:8188" } };
   let reject;
   const editor = makeVariationEditor({ targets: rig.editor.targets(), services: { ...rig.services, readInput: () => new Promise((_, no) => { reject = no; }) }, currentOrigin: source => origins[source] });
   editor.installCatalogue(rig.catalogue);
   const before = editor.rows("images")["image.image"].items;
   const pending = editor.toggleSourceInput("image.image", origins.foreign, "foreign.png", "output");
-  origins.foreign = { ...origins.foreign, incarnation: "replacement" }; reject(new Error("retired connection")); await pending;
-  assertEquals(editor.rows("images")["image.image"].items, before);
-  assertEquals(editor.problems().filter(p => p.code === "acquisition-retired").length, 1);
-  assertEquals(editor.problems()[0].resource, "foreign.png"); editor.dispose(); rig.editor.dispose();
+  origins.foreign = { ...origins.foreign, incarnation: "replacement" }; await pending;
+  const items = editor.rows("images")["image.image"].items;
+  assertEquals(items.length, before.length + 1);
+  assert(items.at(-1).origin.incarnation !== origins.foreign.incarnation);
+  assertEquals(reject, undefined, "no foreign read was started"); editor.dispose(); rig.editor.dispose();
 });
 
 Deno.test("silent row 242: photo producer combines server exclusions and duplicate IDs across pages", async () => {

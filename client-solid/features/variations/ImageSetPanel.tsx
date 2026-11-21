@@ -46,8 +46,8 @@ export function ImageSetPanel(props) {
       <div class="vz-image-add">
         <ProblemFeedback problems={acquisitionProblems({ sources: props.sources, pexels: props.pexels.status?.(), chooserError: props.folderError?.() })} />
         <Show when={props.pexels.status?.().error}><button type="button" class="vz-thumbnail-retry" onClick={props.pexels.retryServices}>Retry Pexels services</button></Show>
-        <Show when={props.sources.length}><InputPicker label="ComfyUI images" totalSelected={row().items.length + row().acquiring} parameterLabel={row().label} roots={COMFY_ROOTS} noun={root => `${root === "output" ? "generated" : "imported"} images`}
-          sources={props.sources} sourceInputs={props.sourceInputs} inputState={props.inputState}
+        <Show when={props.sources.length}><InputPicker label="ComfyUI images" totalSelected={props.totalSelected ?? row().items.length + row().acquiring} parameterLabel={row().label} roots={COMFY_ROOTS} noun={root => `${root === "output" ? "generated" : "imported"} images`}
+          sources={props.sources} sourceInputs={props.sourceInputs} inputState={props.inputState} inputSelection={props.inputSelection}
           onSource={props.onSource} onRetrySource={props.onRetrySource} registerTabKeys={props.registerTabKeys}
           current={row().current} currentRoot={row().currentRoot ?? (row().fromOutput ? "output" : "input")} positionRevision={row().images} thumbnail={props.inputThumbnail} registerThumbnail={props.registerThumbnail}
           onToggle={props.onToggleInput} peekTarget={props.peekTarget}
@@ -63,7 +63,7 @@ export function ImageSetPanel(props) {
         </ImageAction>
         {/* External catalogues sit apart from the engine's own (trusted) sources. */}
         <Show when={props.pexels.sources().length}><div class="vz-image-external">
-          <InputPicker label="Pexels photos" totalSelected={row().items.length + row().acquiring} parameterLabel={row().label} noun={() => "photos"} remoteSearch
+          <InputPicker label="Pexels photos" totalSelected={props.totalSelected ?? row().items.length + row().acquiring} parameterLabel={row().label} noun={() => "photos"} remoteSearch
             sources={props.pexels.sources()} sourceInputs={(service, _root, query) => props.pexels.results(service, query)}
             inputState={(service, photo) => props.pexels.state(service, photo)} itemLabel={props.pexels.label}
             onSource={(service, _root, query) => props.pexels.request(service, query)} onMore={(service, _root, query) => props.pexels.more(service, query)}
@@ -82,7 +82,7 @@ export function ImageSetPanel(props) {
         <Show when={!row().items.length}><p class="vz-image-empty">Add images to vary this input.</p></Show>
         <ImageGrid images={row().images} onMove={props.onMove} registerEditor={props.registerEditor}
           dropping={dropping()} onFiles={(resources, index) => { clearDrop(); addFiles(resources, index, true); }}
-          thumbnail={props.thumbnail} archiveThumbnail={props.archiveThumbnail} targetThumbnail={props.targetThumbnail} pathThumbnail={props.pathThumbnail} registerThumbnail={props.registerThumbnail}
+          thumbnail={props.thumbnail} fullImage={props.fullImage} archiveThumbnail={props.archiveThumbnail} targetThumbnail={props.targetThumbnail} pathThumbnail={props.pathThumbnail} registerThumbnail={props.registerThumbnail}
           rememberFocus={props.rememberFocus} onRemove={props.onRemove} onRotate={props.onRotate} peekTarget={props.peekTarget} />
       </div>
     </div>
@@ -204,7 +204,7 @@ function ImageGrid(props) {
             props.onMove(item(), index); event.currentTarget.focus({ preventScroll: true });
           } else if (['Delete', 'Backspace'].includes(event.key)) { event.preventDefault(); props.onRemove(item()); }
         }}>
-        <ImageTile item={item} thumbnail={props.thumbnail} archiveThumbnail={props.archiveThumbnail} targetThumbnail={props.targetThumbnail} pathThumbnail={props.pathThumbnail} registerThumbnail={props.registerThumbnail}
+        <ImageTile item={item} thumbnail={props.thumbnail} fullImage={props.fullImage} archiveThumbnail={props.archiveThumbnail} targetThumbnail={props.targetThumbnail} pathThumbnail={props.pathThumbnail} registerThumbnail={props.registerThumbnail}
           rememberFocus={props.rememberFocus} onRemove={() => props.onRemove(item())} alt={alt} onRotate={() => rotate(item(), tile)} peekTarget={props.peekTarget} />
       </div>;
     }}</For>
@@ -216,13 +216,13 @@ function ImageTile(props) {
   const file = createMemo(() => props.item()?.file), name = createMemo(() => props.item()?.name), path = createMemo(() => props.item()?.path);
   createEffect(() => {
     if (!name()) return;
-    if (!file()) { setUrl(props.item()?.kind === "target" ? props.targetThumbnail() : props.item()?.kind === "archive" ? props.archiveThumbnail(props.item()) : path() ? props.pathThumbnail(path()) : props.thumbnail(name(), props.item()?.root)); return; }
+    if (!file()) { setUrl(props.item()?.kind === "target" ? props.targetThumbnail() : props.item()?.kind === "archive" ? props.archiveThumbnail(props.item()) : path() ? props.pathThumbnail(path()) : props.thumbnail(name(), props.item()?.root, props.item())); return; }
     const src = URL.createObjectURL(file()); setUrl(src); onCleanup(() => URL.revokeObjectURL(src));
   });
   // Local File previews are object URLs; engine thumbnails are admitted
   // displays, registered only while the tile is near the viewport. The
   // preview is this tile's peek surface: it peeks its own current picture.
-  const peek = props.peekTarget?.(() => ({ src: url(), local: !!file(), name: name() })) ?? {};
+  const peek = props.peekTarget?.(() => ({ src: url(), full: props.fullImage?.(props.item()) ?? url(), local: !!file(), name: name() })) ?? {};
   return <>
     <div class="vz-image-preview" {...peek}><Thumbnail src={url()} name={name()} local={!!file()} lazy register={props.registerThumbnail} rememberFocus={props.rememberFocus} /></div>
     <Show when={props.item()?.sameCurrent}><span class="vz-image-same" aria-hidden="true" /></Show>

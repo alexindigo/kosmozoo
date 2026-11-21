@@ -1,0 +1,137 @@
+// Real pointer selection followed by the shared scroll workload. Reference
+// membership must not acquire browser bytes or wait for background editor work.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { sleep } = require('./cdp.cjs');
+
+const scroll = page => page.evaluate(`(async()=>{
+  const list=document.querySelector('.vz-input-list'), seen=new Map(), tasks=[], frames=[];
+  const observer=new PerformanceObserver(entries=>tasks.push(...entries.getEntries().map(e=>({start:e.startTime,duration:e.duration}))));
+  observer.observe({type:'longtask'});
+  let previous=null,maxMounted=0,maxAbove=0,maxBelow=0,landing=null;
+  const sample=now=>{
+    if(previous!==null)frames.push(now-previous);previous=now;
+    const viewport=list.getBoundingClientRect(),options=list.querySelectorAll('.vz-input-option');
+    maxMounted=Math.max(maxMounted,options.length);
+    let above=0,below=0;
+    for(const tile of options){const r=tile.getBoundingClientRect(),img=tile.querySelector('img');
+      if(r.bottom<=viewport.top){above++;continue}if(r.top>=viewport.bottom){below++;continue}
+      const name=tile.dataset.inputName;
+      if(!seen.has(name))seen.set(name,{name,visible:now,paint:null});
+      const item=seen.get(name);
+      if(item.paint===null&&img?.complete&&img.naturalWidth>0&&Number(getComputedStyle(img).opacity)>0)item.paint=now;
+    }
+    maxAbove=Math.max(maxAbove,above);maxBelow=Math.max(maxBelow,below);
+  };
+  const height=list.clientHeight,start=performance.now(),origin=list.scrollTop;
+  await new Promise(resolve=>{const frame=now=>{
+    const elapsed=now-start;
+    list.scrollTop=origin+(elapsed<3000?elapsed/1000*height*4:Math.max(0,(6-elapsed/1000)*height*4));
+    if(elapsed>=3000&&!landing){const v=list.getBoundingClientRect(),tiles=[...list.querySelectorAll('.vz-input-option')].filter(t=>{const r=t.getBoundingClientRect();return r.bottom>v.top&&r.top<v.bottom});landing={visible:tiles.length,painted:tiles.filter(t=>{const i=t.querySelector('img');return i?.complete&&i.naturalWidth>0&&Number(getComputedStyle(i).opacity)>0}).length};}
+    sample(now);if(elapsed<6000)requestAnimationFrame(frame);else resolve();
+  };requestAnimationFrame(frame)});
+  const stop=performance.now();
+  await new Promise(resolve=>{const frame=now=>{sample(now);if(now-stop<1500)requestAnimationFrame(frame);else resolve()};requestAnimationFrame(frame)});
+  await new Promise(resolve=>setTimeout(resolve,0));observer.disconnect();
+  const resources=performance.getEntriesByType('resource');
+  const ahead=[...seen.values()].map(tile=>({...tile,request:resources.find(r=>r.name.includes('/'+encodeURIComponent(tile.name)+'/bytes'))?.startTime??null}));
+  return {tiles:[...seen.values()],frames,tasks,maxMounted,maxAbove,maxBelow,landing,ahead,height,scrollMs:stop-start};
+})()`);
+
+const stats = result => ({ tiles: result.tiles.length, painted: result.tiles.filter(t=>t.paint!==null).length,
+  droppedFrames: result.frames.reduce((n,ms)=>n+Math.max(0,Math.round(ms/(1000/60))-1),0),
+  longTasks: result.tasks.length, longTaskMs: result.tasks.reduce((n,t)=>n+t.duration,0),
+  maxTaskMs: Math.max(0,...result.tasks.map(t=>t.duration)), maxFrameMs: Math.max(...result.frames) });
+
+async function acquisition(page, { engine, evidence, baseline }) {
+  const KZ = `(await import('/store/instance.js')).appStore`;
+  // Another logical source has a separate origin, even on this same fake backend.
+  assert((await page.evaluate(`(async()=>${KZ}.handles.invoke('source.add',{name:'another',address:${JSON.stringify(new URL(process.env.E2E_FAKE).host)}}))()`)).ok);
+  await page.keyTrusted('Escape', { vk: 27 });
+  await page.evaluate(`(async()=>{${KZ}.handles.invoke('variations.close');return true})()`);
+  if (await page.evaluate(`!!document.querySelector('.vz-discard-confirm')`)) await page.clickAt('.vz-discard-confirm');
+  await page.poll(`!document.querySelector('.vz-panel')`);
+  await page.evaluate(`(async()=>${KZ}.handles.invoke('variations.open',{id:'fake:flux-controlnet.png'}))()`);
+  await require('./variation-add-helpers.cjs').addParameter(page, '43.image');
+  await page.clickAt('.vz-input-trigger');
+  await page.clickAt('.vz-input-tabs [data-value="another"]');
+  await page.clickAt('.vz-input-feeds [data-value="output"]');
+  await page.poll(`document.querySelectorAll('.vz-input-option').length>=12`);
+  await page.poll(`[...document.querySelectorAll('.vz-input-option img')].slice(0,9).every(img=>img.complete&&img.naturalWidth>0)`);
+  await page.evaluate(`window.__acquisition={reads:0,puts:0,inspections:0,clicks:[]};
+    window.__originalFetch=window.fetch;window.fetch=(...args)=>{
+      const url=String(args[0]),s=window.__acquisition;
+      if(url.includes('/bytes'))s.reads++;
+      if(args[1]?.method==='PUT')s.puts++;
+      if(url.includes('/inspect-image/'))s.inspections++;
+      return window.__originalFetch(...args);
+    };
+    document.addEventListener('click',event=>{
+      const option=event.target.closest('.vz-input-option');if(!option)return;
+      const start=performance.now();
+      const record={name:option.dataset.inputName,ms:null,selected:false,pending:false};window.__acquisition.clicks.push(record);
+      const observer=new MutationObserver(()=>{if(option.getAttribute('aria-selected')==='true'&&record.ms===null){record.ms=performance.now()-start;record.selected=true;record.pending=!!option.closest('.vz-thumbnail').querySelector('.vz-thumbnail-acquiring')}});
+      observer.observe(option,{attributes:true,attributeFilter:['aria-selected']});
+      requestAnimationFrame(()=>{record.firstFrameSelected=option.getAttribute('aria-selected')==='true'&&!option.closest('.vz-thumbnail').querySelector('.vz-thumbnail-acquiring');observer.disconnect()});
+    },true)`);
+  await page.send('Performance.enable');await page.send('Profiler.start');
+  const before = await page.send('Performance.getMetrics');
+  const names=Array.from({length:20},(_,i)=>`bulk-${String(i).padStart(5,'0')}.png`);
+  for(const name of names)await page.clickAt(`[data-input-name="${name}"]`);
+  await page.evaluate(`document.querySelector('.vz-input-list').scrollTop=0`);
+  const result=await scroll(page);
+  const {profile}=await page.send('Profiler.stop');
+  const after=await page.send('Performance.getMetrics');
+  await page.poll(`document.querySelectorAll('.vz-image-tile').length===21&&!document.querySelector('.vz-image-check')`,30000);
+  const reads=await page.evaluate(`({...window.__acquisition})`);
+  const summary={...stats(result),selected:names.length,reads,baseline:stats(baseline)};
+  fs.writeFileSync(`${evidence}/picker-acquisition.cpuprofile`,JSON.stringify(profile));
+  fs.writeFileSync(`${evidence}/picker-acquisition-performance.json`,JSON.stringify({summary,...result,before,after},null,2));
+  console.log('PICKER_ACQUISITION_PERFORMANCE '+JSON.stringify(summary));
+  if(process.env.E2E_PERF_MEASURE_ONLY!=='1'){
+    assert.equal(reads.reads+reads.puts+reads.inspections,0,'reference selection acquires no browser bytes, PUTs or multipart inspection');
+    assert.equal(reads.clicks.length,20);
+    assert(reads.clicks.every(c=>c.selected&&!c.pending&&c.firstFrameSelected&&c.ms<1000/60),'selection is immediate before the first frame, with no pending mark');
+    assert.equal(summary.longTasks,0,'no main-thread tasks over 50ms while scrolling with selections');
+    assert(summary.painted>=summary.baseline.painted,'selection paints at least the no-selection baseline');
+    assert(summary.droppedFrames<=summary.baseline.droppedFrames,'selection drops no more frames than baseline');
+  }
+  return summary;
+}
+
+async function predictive(page,evidence){
+  await page.evaluate(`performance.setResourceTimingBufferSize(10000);performance.clearResourceTimings();document.querySelector('.vz-input-list').scrollTop=10200`);
+  await sleep(400);
+  await page.poll(`[...document.querySelectorAll('.vz-input-option img')].every(i=>i.complete&&i.naturalWidth>0)`,30000);
+  const initial=await page.evaluate(`(()=>{const l=document.querySelector('.vz-input-list'),v=l.getBoundingClientRect(),t=[...l.querySelectorAll('.vz-input-option')];return{above:t.filter(t=>t.getBoundingClientRect().bottom<=v.top).length,below:t.filter(t=>t.getBoundingClientRect().top>=v.bottom).length}})()`);
+  const result=await scroll(page);
+  const summary={...stats(result),initial,maxAbove:result.maxAbove,maxBelow:result.maxBelow,landing:result.landing,
+    requestedBeforeVisible:result.ahead.filter(t=>t.request!==null&&t.request<t.visible).length};
+  fs.writeFileSync(`${evidence}/picker-predictive-performance.json`,JSON.stringify({summary,...result},null,2));
+  console.log('PICKER_PREDICTIVE_PERFORMANCE '+JSON.stringify(summary));
+  if(process.env.E2E_PERF_MEASURE_ONLY!=='1'){
+    assert(initial.above>=45&&initial.below>=45,'generous decoded base windows above and below');
+    assert(result.maxAbove>initial.above&&result.maxBelow>initial.below,'velocity expands the travel side in both directions');
+    assert.equal(result.landing.painted,result.landing.visible,'fast-scroll landing is painted at stop');
+    assert(summary.requestedBeforeVisible>=summary.tiles*.9,'ahead requests precede visibility');
+    assert.equal(summary.longTasks,0);
+  }
+  return summary;
+}
+async function runReferences(page,evidence){
+  const KZ=`(await import('/store/instance.js')).appStore`;
+  const fake=process.env.E2E_FAKE;
+  assert((await fetch(fake+'/__test/activity',{method:'POST',body:JSON.stringify({captureEnqueue:true})})).ok);
+  await page.keyTrusted('Escape',{vk:27});
+  await page.poll(`(()=>{const b=document.querySelector('.vz-run');return b&&!b.disabled})()`,30000);
+  const result=await page.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
+  fs.writeFileSync(`${evidence}/picker-reference-run.json`,JSON.stringify(result,null,2));
+  assert.equal(result.adopted,true,JSON.stringify(result));
+  const jobs=await(await fetch(fake+'/__test/enqueues')).json();
+  assert(jobs.length>0,'browser reference Run enqueues actual fixture jobs');
+  const reads=await page.evaluate(`({...window.__acquisition})`);
+  assert.equal(reads.puts,0,'reference Run does not PUT image bytes from the browser');
+  await page.evaluate(`window.fetch=window.__originalFetch`);
+  console.log('PICKER_REFERENCE_RUN '+JSON.stringify({adopted:result.adopted,jobs:jobs.length,browserPuts:reads.puts}));
+}
+module.exports={scroll,stats,acquisition,predictive,runReferences};

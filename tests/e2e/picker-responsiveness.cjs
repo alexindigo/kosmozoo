@@ -54,31 +54,25 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     for (const name of names) await page.clickAt(option(name));
     await page.poll(`window.pickFrames.length===10`);
     proof.firstFrame = await evaluate('window.pickFrames');
-    assert(proof.firstFrame.every(row => row.selected === 'true' && row.pending && !row.search), JSON.stringify(proof.firstFrame));
-    assert.equal(await evaluate('window.pickReads.length'), 4);
-    proof.indicators = await evaluate(`(()=>{const tile=document.querySelector('.vz-input-option[aria-selected=true]'),check=tile.querySelector('.vz-input-selected svg path'),spinner=tile.closest('.vz-thumbnail').querySelector('.vz-submit-spinner'),r=spinner.getBoundingClientRect();return{check:check?.getAttribute('d'),spinner:[r.width,r.height],display:getComputedStyle(spinner.parentElement).display}})()`);
+    assert(proof.firstFrame.every(row => row.selected === 'true' && !row.pending && !row.search), JSON.stringify(proof.firstFrame));
+    assert.equal(await evaluate('window.pickReads.length'), 0);
+    proof.indicators = await evaluate(`(()=>{const tile=document.querySelector('.vz-input-option[aria-selected=true]'),check=tile.querySelector('.vz-input-selected svg path');return{check:check?.getAttribute('d'),pending:!!tile.closest('.vz-thumbnail').querySelector('.vz-thumbnail-acquiring')}})()`);
     assert(proof.indicators.check, 'selected check must contain icon geometry');
-    assert(proof.indicators.spinner.every(value=>value>=16), JSON.stringify(proof.indicators));
+    assert.equal(proof.indicators.pending,false);
     await hover(option('rapid-9.png')); await capture('picker-responsiveness');
     await space('keyDown');
     await page.poll(`document.querySelector('.vz-peek-image.is-shown')?.naturalWidth>0`);
-    assert.equal(await evaluate(`document.querySelectorAll('.vz-image-tile').length`), 0, 'pending acquisition can peek without adding its File');
+    assert.equal(await evaluate(`document.querySelectorAll('.vz-image-tile').length`), 10, 'selected references peek without downloading Files');
     await space('keyUp'); await page.poll(`!document.querySelector('.vz-peek:popover-open')`);
-    for (const group of [[3, 2, 1], [6, 5, 4], [9, 8, 7]]) {
-      await page.poll(`window.pickReads.length>=${Math.max(...group) + 1}`);
-      await evaluate(`Promise.all(${JSON.stringify(group)}.map(i=>window.pickReads.find(row=>row.name==='rapid-'+i+'.png').release()))`);
-    }
-    assert.equal(await evaluate(`document.querySelectorAll('.vz-image-tile').length`), 0, 'later completions wait for the first click');
-    await evaluate(`window.pickReads.find(row=>row.name==='rapid-0.png').release()`);
     await page.poll(`document.querySelectorAll('.vz-image-tile').length===10&&!document.querySelector('.vz-image-check')`, 30000);
     proof.order = await evaluate(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName)`);
-    assert.deepEqual(proof.order, names); assert.equal(await evaluate('window.pickMax'), 4);
+    assert.deepEqual(proof.order, names); assert.equal(await evaluate('window.pickMax'), 0);
     await page.clickAt(option('fail.png')); await page.clickAt(option('cancel.png')); await page.clickAt(option('cancel.png'));
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option('cancel.png'))}).getAttribute('aria-selected')`), 'false');
-    await evaluate(`Promise.all([window.pickReads.find(row=>row.name==='cancel.png').release(),window.pickReads.find(row=>row.name==='fail.png').release(true)])`);
-    await page.poll(`document.querySelector(${JSON.stringify(option('fail.png'))}).getAttribute('aria-selected')==='false'`);
-    proof.failure = await evaluate(`document.querySelector(${JSON.stringify(option('fail.png'))}).closest('.vz-thumbnail').textContent`);
-    assert(proof.failure.includes('fail.png') && proof.failure.includes('controlled byte failure'), proof.failure);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option('fail.png'))}).getAttribute('aria-selected')`),'true');
+    assert.equal(await evaluate('window.pickReads.length'),0,'selection never enters the failing/held byte transport');
+    await page.clickAt(option('fail.png'));
+    await page.poll(`document.querySelectorAll('.vz-image-tile').length===10`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName)`), names);
     // Hover geometry is unchanged for picker and picked tiles, with the same
     // high-contrast outline. The input remains ordinary text when clicked.
@@ -136,6 +130,6 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     assert(!await evaluate(`document.activeElement.matches('.vz-input-search')`));
     assert.deepEqual(errors, []);
     fs.writeFileSync(`${E}/picker-responsiveness-proof.json`, JSON.stringify({ ...proof, pageErrors: errors }, null, 2));
-    console.log('PASS picker responsiveness: first-frame optimistic 10/10, four concurrent reads, click order, cancel/failure isolation, no search autofocus, text Space, hover geometry, pending/unloaded/failed-thumbnail peek -> decoded image');
+    console.log('PASS picker responsiveness: first-frame references 10/10, zero acquisition reads, click order, cancellation, no search autofocus, text Space, hover geometry, unloaded/failed-thumbnail peek -> decoded image');
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

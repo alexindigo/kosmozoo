@@ -5,6 +5,8 @@ import { req as request, postRaw, collectionEntriesUrl, entryUrl, entryBytesUrl 
 import { sourceFailure } from "./source-message.js";
 import { parseExactJson, stringifyExactJson } from "/shared/parameters.mjs";
 import { variationProblem, problemError, problemFrom } from "/shared/features/variations/problems.mjs";
+import { pexelsFileName } from "/shared/features/variations/recipe-model.mjs";
+export { pexelsFileName } from "/shared/features/variations/recipe-model.mjs";
 const json = { parse: parseExactJson, stringify: stringifyExactJson };
 export const readRunResult = parseExactJson;
 const req = (method, path, body, options, host = body?.targets?.[0]?.host ?? body?.origin?.source ?? "Source", destination = body?.destination?.source) =>
@@ -141,8 +143,6 @@ export const pexelsThumbnail = (id, photo, url) => pexelsPhotoPath(id, photo, ur
 export const pexelsImage = (id, photo, url) => pexelsPhotoPath(id, photo, url, "image");
 const PEXELS_EXTENSIONS = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/avif": "avif" };
 // Photo IDs are opaque service data; the upload name is a portable slug of it.
-export const pexelsFileName = (photo, extension) =>
-  `pexels-${String(photo).replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(-80) || "photo"}.${extension}`;
 export async function readPexelsPhoto(id, photo, url) {
   const response = await fetch(pexelsPhotoPath(id, photo, url, "image"));
   if (!response.ok) {

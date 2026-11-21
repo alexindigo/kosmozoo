@@ -1,0 +1,117 @@
+import { assert, assertEquals } from "jsr:@std/assert";
+import { buildContext } from "../src/context.mjs";
+import { testPng } from "./helpers/png.mjs";
+import { makeVariationRecipe } from "../client-solid/features/variations/recipe.js";
+import { encodeHistoryRecipe, decodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
+import { sourceImage, imageIdentity, validImageSet } from "../src/features/variations/recipe-model.mjs";
+import { sourceOrigin } from "../src/source-origin.mjs";
+import { parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
+
+Deno.test("engine references: 20 source/root resources archive cache-first, upload by destination receipt, Run and old File recall", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-engine-refs-" });
+  const graph = { load: { class_type: "LoadImage", inputs: { image: "original.png" } },
+    save: { class_type: "SaveImage", inputs: { images: ["load", 0], filename_prefix: "source" } } };
+  const original = testPng(12, 12, [1, 2, 3, 255]), targetBytes = testPng(12, 12, [9, 8, 7, 255], graph);
+  const hosts = Array.from({ length: 3 }, () => ({ inputs: new Map([["original.png", original]]), outputs: new Map([["target.png", targetBytes]]), reads: [], uploads: [], jobs: [] }));
+  const servers = hosts.map(host => Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
+    const url = new URL(req.url);
+    if (url.pathname === "/v1/photos/42") return Response.json({ id: 42, src: { original: `${url.origin}/api/view?type=input&filename=original.png` } });
+    if (url.pathname === "/api/object_info") return Response.json({ LoadImage: { input: { required: { image: [["original.png"], { image_upload: true }] } } }, SaveImage: { output_node: true, input: {} } });
+    if (url.pathname === "/api/view") {
+      const name = [url.searchParams.get("subfolder"), url.searchParams.get("filename")].filter(Boolean).join("/"), root = url.searchParams.get("type");
+      const bytes = (root === "input" ? host.inputs : host.outputs).get(name);
+      if (req.method !== "HEAD") host.reads.push([root, name]);
+      return bytes ? new Response(req.method === "HEAD" ? null : bytes, { headers: { ETag: `"${root}/${name}"`, "Content-Length": String(bytes.length) } }) : new Response(null, { status: 404 });
+    }
+    if (url.pathname === "/api/upload/image") {
+      const file = (await req.formData()).get("image"), bytes = new Uint8Array(await file.arrayBuffer());
+      const name = `delivered-${host.uploads.length}-${file.name}`;
+      host.inputs.set(name, bytes); host.uploads.push({ name, bytes }); return Response.json({ name, type: "input", subfolder: "" });
+    }
+    if (url.pathname === "/api/prompt") { host.jobs.push(parseExactJson(await req.text())); return Response.json({ prompt_id: `job-${host.jobs.length}`, node_errors: {} }); }
+    return new Response(null, { status: 404 });
+  }));
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`,
+    KOZMOZOO_HOSTS: servers.map((server, i) => `${["source", "foreign", "destination"][i]}=127.0.0.1:${server.addr.port}`).join(","), KOZMOZOO_PLUGINS: `${dir}/plugins` } });
+  const call = async (method, path, body) => {
+    const response = await engine.router.handle(new Request(`http://local/api/features/variations${path}`, { method,
+      ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body) }) }));
+    const data = parseExactJson(await response.text()); assert(response.ok, stringifyExactJson(data)); return data;
+  };
+  try {
+    await engine.ctx.ingest.ensure("source", "target.png");
+    const probe = await call("GET", "/probe/source%3Atarget.png");
+    const foreign = sourceOrigin("foreign", engine.ctx.sourceActivity.source("foreign"));
+    const destination = sourceOrigin("destination", engine.ctx.sourceActivity.source("destination"));
+    const selected = [];
+    for (let i = 0; i < 20; i++) {
+      const root = i % 2 ? "output" : "input", name = `dir/pick-${i}.png`;
+      (root === "input" ? hosts[1].inputs : hosts[1].outputs).set(name, testPng(12, 12, [i * 11, 10, 20, 255]));
+      selected.push(sourceImage(foreign, name, root));
+    }
+    assert(validImageSet(selected)); assertEquals(new Set(selected.map(imageIdentity)).size, 20);
+    const recipe = makeVariationRecipe(), parameter = probe.parameters.find(p => p.id === "load.image");
+    recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+    recipe.seed("images", "load.image", parameter, { enabled: true, items: [] }); recipe.write("images", "load.image", "items", selected);
+    const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
+    assertEquals(encoded.files.size, 0);
+    const target = { id: "source:target.png", host: "source", filename: "target.png", origin: probe.context.origin, context: probe.context };
+    const before = hosts[1].reads.length;
+    const planned = await call("POST", "/plan", { cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources, destination });
+    assertEquals(planned[0].count, 20, stringifyExactJson(planned));
+    assertEquals(hosts[1].reads.length, before, "preview does not fetch selected foreign bytes");
+    // A cached selected image does not need a second upstream GET at preparation.
+    await engine.ctx.ingest.ensure("foreign", "dir/pick-0.png", "input", { priority: "high" });
+    const cachedReads = hosts[1].reads.length;
+    await call("POST", "/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources, destination });
+    const prepared = await call("POST", `/history/${runId}/prepare`);
+    assertEquals(prepared.resources.filter(r => r.source === "foreign" && r.hash).length, 20);
+    assertEquals(hosts[1].reads.length - cachedReads, 19, "all foreign resources read once, cached one reused");
+    const active = prepared.recipe.images["load.image"].values.items.map(item => item.resourceId);
+    const receipts = [];
+    for (const resourceId of [...Object.values(prepared.targets[0].graphResources), ...active]) receipts.push(await call("POST", `/history/${runId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: destination, snapshotHash: prepared.snapshotHash }));
+    assertEquals(hosts[0].uploads.length + hosts[1].uploads.length, 0);
+    for (const [i, receipt] of receipts.slice(1).entries()) {
+      assertEquals(receipt.origin, destination);
+      assertEquals(hosts[2].inputs.get(receipt.value), (selected[i].root === "input" ? hosts[1].inputs : hosts[1].outputs).get(`dir/pick-${i}.png`));
+    }
+    const ready = await call("POST", `/history/${runId}/prepare-target`, { targetIndex: 0, origin: destination, snapshotHash: prepared.snapshotHash });
+    const result = await call("POST", "/run", ready.request); assertEquals(result.submitted, 20);
+    assertEquals(hosts[2].jobs.length, 20);
+    assert(hosts[2].jobs.every(job => hosts[2].inputs.has(job.prompt.load.inputs.image)));
+    const reopened = await call("POST", `/history/${runId}/open`);
+    assertEquals(decodeHistoryRecipe(reopened).images["load.image"].values.items.length, 20);
+    await call("DELETE", `/history/${runId}/leases/${reopened.leaseId}`);
+    // Existing format-1 File archives still encode, PUT, prepare and recall.
+    const oldId = crypto.randomUUID(), file = new File([original], "browser.png", { type: "image/png" });
+    recipe.write("images", "load.image", "items", [{ kind: "upload", name: file.name, file }]);
+    const old = encodeHistoryRecipe(recipe.capture(), oldId);
+    await call("POST", "/history", { runId: oldId, format: 1, cohortMode: "single", targets: [target], recipe: old.recipe, resources: old.resources, destination });
+    for (const [id, value] of old.files) {
+      const response = await engine.router.handle(new Request(`http://local/api/features/variations/history/${oldId}/resources/${id}`, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: value }));
+      assertEquals(response.status, 200); await response.text();
+    }
+    await call("POST", `/history/${oldId}/prepare`);
+    const oldRecall = await call("POST", `/history/${oldId}/open`);
+    assertEquals(oldRecall.recipe.images["load.image"].values.items[0].sourceKind, "upload");
+    assert(oldRecall.recipe.images["load.image"].values.items[0].hash);
+    await call("DELETE", `/history/${oldId}/leases/${oldRecall.leaseId}`);
+    const service = await call("POST", "/pexels/services", { name: "Fixture photos", url: `http://127.0.0.1:${servers[1].addr.port}` });
+    const photoId = crypto.randomUUID();
+    recipe.write("images", "load.image", "items", [{ kind: "pexels", service: service.id, url: service.url, photo: "42", name: "Photo 42" }]);
+    const photo = encodeHistoryRecipe(recipe.capture(), photoId); assertEquals(photo.files.size, 0);
+    await call("POST", "/history", { runId: photoId, format: 1, cohortMode: "single", targets: [target], recipe: photo.recipe, resources: photo.resources, destination });
+    const photoArchive = await call("POST", `/history/${photoId}/prepare`);
+    const acquiredPhoto = photoArchive.resources.find(r => r.kind === "pexels");
+    assertEquals(acquiredPhoto.name, "pexels-42.png"); assert(acquiredPhoto.hash);
+    const photoReceipt = await call("POST", `/history/${photoId}/uploads/0-${acquiredPhoto.id}`, { targetIndex: 0, resourceId: acquiredPhoto.id, origin: destination, snapshotHash: photoArchive.snapshotHash });
+    assertEquals(hosts[2].inputs.get(photoReceipt.value), original);
+    // A forged/stale source never falls back to the first target's source.
+    const staleId = crypto.randomUUID(); recipe.write("images", "load.image", "items", [sourceImage({ ...foreign, incarnation: "retired" }, "dir/pick-0.png", "input")]);
+    const stale = encodeHistoryRecipe(recipe.capture(), staleId);
+    await call("POST", "/history", { runId: staleId, format: 1, cohortMode: "single", targets: [target], recipe: stale.recipe, resources: stale.resources, destination });
+    const staleReadCount = hosts[1].reads.length;
+    const rejection = await engine.router.handle(new Request(`http://local/api/features/variations/history/${staleId}/prepare`, { method: "POST" }));
+    assertEquals(rejection.status, 412); await rejection.text(); assertEquals(hosts[1].reads.length, staleReadCount);
+  } finally { await engine.close(); for (const server of servers) await server.shutdown(); }
+});

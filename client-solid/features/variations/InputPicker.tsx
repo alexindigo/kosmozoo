@@ -98,7 +98,8 @@ export function InputPicker(props) {
         onGeometry={() => requestPlacement()}
         catalogue={catalogue()} onRetrySource={() => props.onRetrySource(source(), resourceRoot(), search())}
         sources={props.sources} source={source()} onSource={setActiveSource} registerTabKeys={props.registerTabKeys}
-        state={name => props.inputState(source(), name, resourceRoot())}
+         state={name => props.inputState(source(), name, resourceRoot())}
+         selection={props.inputSelection?.(source(), resourceRoot())}
         current={props.current != null && sameOrigin(source(), props.sources[0]) && resourceRoot() === props.currentRoot ? props.current : null}
         thumbnail={name => props.thumbnail(source(), name, resourceRoot())} registerThumbnail={props.registerThumbnail}
         full={name => (props.fullImage ?? props.thumbnail)(source(), name, resourceRoot())} peekTarget={props.peekTarget}
@@ -113,7 +114,7 @@ function InputOptions(props) {
   const activity = () => props.catalogue.appending ? `Loading more ${props.noun}…`
     : props.remoteSearch && props.query().trim() ? `Searching ${sourceLabel()} for "${props.query().trim()}"…`
     : `Loading ${props.noun} from ${sourceLabel()}…`;
-  const selected = name => props.state(name).selected;
+  const selected = name => props.selection ? props.selection.has(name) : props.state(name).selected;
   const [placement, setPlacement] = createSignal(null);
   const [placed, setPlaced] = createSignal(false);
   // Both first focus and the modal's retained caret restoration belong to this
@@ -137,6 +138,8 @@ function InputOptions(props) {
   const [pendingFocus, setPendingFocus] = createSignal(null);
   const files = createMemo(() => props.files);
   const filtered = createMemo(() => props.remoteSearch ? files() : files().filter(name => name.toLowerCase().includes(props.query().toLowerCase())));
+  const membership = createMemo(() => new Set(filtered()));
+  const selectedCount = createMemo(() => props.selection ? [...props.selection].filter(name => membership().has(name)).length : filtered().filter(selected).length);
   const rows = createMemo(() => Array.from({ length: Math.ceil(filtered().length / columns()) }, (_, row) =>
     filtered().slice(row * columns(), (row + 1) * columns())));
   const [motion, setMotion] = createSignal(null);
@@ -167,7 +170,7 @@ function InputOptions(props) {
   // A remote catalogue's context already names its search; appended pages keep
   // the reader's place instead of returning to the top.
   createEffect(() => { props.context; if (!props.remoteSearch) filtered(); setPendingFocus(null); setActive(0); virtualizer.scrollToOffset(0); });
-  createEffect(() => { files().filter(selected).length; props.onGeometry(); });
+  createEffect(() => { selectedCount(); props.onGeometry(); });
   // Paged catalogues ask for more once the mounted window nears the end.
   createEffect(() => {
     const mounted = virtualizer.getVirtualItems(), last = mounted.at(-1)?.index ?? -1;
@@ -287,7 +290,7 @@ function InputOptions(props) {
                 };
                return <Thumbnail class="vz-input-tile" name={name} src={props.thumbnail(name)} register={props.registerThumbnail}
                  order={() => demandRank(virtual.index, virtualizer.range, band().direction)}
-                pending={props.state(name).pending} error={props.state(name).error} onRetry={() => props.onToggle(name)}
+                 pending={props.selection ? false : props.state(name).pending} error={props.selection ? "" : props.state(name).error} onRetry={() => props.onToggle(name)}
                  priority={priority} rememberFocus={rememberFocus} surface={picture => <button type="button" role="option" tabindex={active() === index() ? "0" : "-1"} id={`${props.id}-option-${index()}`}
                 aria-label={[props.itemLabel(name), ...markers().map(marker => marker.label)].join(", ")} title={props.itemLabel(name)} aria-selected={selected(name)} data-input-name={name}
                 class={"vz-input-option" + (active() === index() ? " vz-input-active" : "")}
@@ -323,7 +326,7 @@ function InputOptions(props) {
     </div>
     </div>
     <div ref={summary} class="vz-input-summary">
-      <span role="status">{props.totalSelected !== undefined ? variationProblem("picker-selection", { phase: "acquisition", parameter: { label: props.parameterLabel ?? "this input" }, numbers: { visible: filtered().filter(selected).length, total: props.totalSelected } }).message : `${filtered().filter(selected).length} selected in this listing`}</span>
+      <span role="status">{props.totalSelected !== undefined ? variationProblem("picker-selection", { phase: "acquisition", parameter: { label: props.parameterLabel ?? "this input" }, numbers: { visible: selectedCount(), total: props.totalSelected } }).message : `${selectedCount()} selected in this listing`}</span>
       <Show when={props.catalogue.pending}><SingleLineText class="vz-input-activity" role="status" value={activity()} /></Show>
       <Show when={props.roots}><div class="vz-input-feeds"><Tabs label="Image feed" options={props.roots.map(root => ({ ...root, id: `${props.id}-feed-${root.value}` }))}
         value={props.resourceRoot} panelId={`${props.id}-source-panel`} onChange={props.onRoot}

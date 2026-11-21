@@ -54,7 +54,7 @@ curl -fsS -X POST -H 'Content-Type: application/json' -d '{"paused":true}' "http
 rc=0
 timeout --kill-after=10s 240 docker run --rm --name kz-picker-perf-browser --network host "${caps[@]}" "${mounts[@]}" \
   -e HOME=/run-work/home -e TZ=America/Los_Angeles \
-  -e E2E_ENGINE="http://127.0.0.1:$ENGINE_PORT" -e E2E_EVIDENCE=/run-work/artifacts \
+  -e E2E_ENGINE="http://127.0.0.1:$ENGINE_PORT" -e E2E_FAKE="http://127.0.0.1:$FAKE_PORT" -e E2E_EVIDENCE=/run-work/artifacts \
   -e E2E_PERF_MEASURE_ONLY="${E2E_PERF_MEASURE_ONLY:-0}" \
   --entrypoint node mcr.microsoft.com/playwright:v1.49.1-noble /work/tests/e2e/picker-thumbnail-performance.cjs > "$R/browser.log" 2>&1 || rc=$?
 echo "$rc" > "$R/browser.rc"

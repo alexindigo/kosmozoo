@@ -1,8 +1,9 @@
 // Environment-pure raw recipe declarations and resource identity. Mutable owners
 // stay in the dialog; native Files remain opaque identities at this boundary.
-import { resourceReference, resourceReferenceProblem, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
+import { resourceReference, resourceReferenceValue, resourceReferenceProblem, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
 import { templateLabels } from "./shared.mjs";
 import { isEntryLeaf } from "../../entry-path.mjs";
+import { validOrigin, sameOrigin } from "../../source-origin.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
 const recipeError = (detail, path) => problemError(variationProblem("recipe-internal", { phase: "compile", path, detail }));
 
@@ -37,15 +38,19 @@ export function numericText(raw) {
 const targetIdentity = Symbol("target-image");
 export const imageReference = item => item.kind === "reference" ? resourceReference(item.value) : item.kind === "input" ? resourceReference(item.name) : null;
 export const imageReferenceValue = item => item.kind === "reference" ? item.value : item.kind === "input" ? item.name : null;
-export const imageIdentity = item => imageReference(item) ? JSON.stringify([imageReference(item).root, imageReference(item).name]) : item.kind === "target" ? targetIdentity : item.kind === "upload" ? item.file : item.kind === "archive" ? JSON.stringify(["archive", item.runId, item.resourceId]) : item.kind === "server-path" ? item.path : item.name;
+export const localImageReference = (item, target) => !!imageReference(item) && (!item.origin || sameOrigin(item.origin, target?.origin));
+export const sourceImage = (origin, name, root) => ({ kind: "reference", value: resourceReferenceValue(name, root), source: origin.source, origin: snapshotDraft(origin), root });
+export const imageIdentity = item => imageReference(item) ? JSON.stringify([...(item.origin ? [item.origin.source, item.origin.address, item.origin.kind, item.origin.incarnation] : []), imageReference(item).root, imageReference(item).name]) : item.kind === "pexels" ? JSON.stringify(["pexels", item.service, item.url, item.photo]) : item.kind === "target" ? targetIdentity : item.kind === "upload" ? item.file : item.kind === "archive" ? JSON.stringify(["archive", item.runId, item.resourceId]) : item.kind === "server-path" ? item.path : item.name;
 export const sameImage = (a, b) => (imageReference(a) && imageReference(b) || a.kind === b.kind) && imageIdentity(a) === imageIdentity(b);
 const filename = isEntryLeaf;
 export const validImageSet = items => Array.isArray(items) && items.every(item => item &&
-  (item.kind === "target" || imageReference(item) && !resourceReferenceProblem(null, imageReferenceValue(item)) || filename(item.name) && (item.kind === "upload" && nativeFile(item.file) && item.file.name === item.name ||
+  (item.kind === "target" || imageReference(item) && !resourceReferenceProblem(null, imageReferenceValue(item)) &&
+    (item.origin === undefined && item.source === undefined && item.root === undefined || validOrigin(item.origin) && item.source === item.origin.source && item.root === imageReference(item).root) ||
+    item.kind === "pexels" && [item.service, item.photo, item.url, item.name].every(value => typeof value === "string" && value.length > 0) || filename(item.name) && (item.kind === "upload" && nativeFile(item.file) && item.file.name === item.name ||
     item.kind === "server-path" && typeof item.path === "string" && item.path.startsWith("/") && !/[\x00-\x1f\x7f]/.test(item.path) &&
     item.path.split("/").slice(1).every(part => part && part !== "." && part !== "..") && item.path.split("/").at(-1) === item.name) ||
     item.kind === "archive" && typeof item.runId === "string" && /^[0-9a-f-]{36}$/i.test(item.runId) && typeof item.resourceId === "string" && /^image-\d+$/.test(item.resourceId) && typeof item.name === "string" && item.name.length > 0)) &&
-  items.every((item, index) => !items.slice(0, index).some(other => sameImage(item, other)));
+  new Set(items.map(imageIdentity)).size === items.length;
 export function mergeImages(items, additions, index = items.length) {
   const next = [...items], accepted = [];
   for (const item of additions) if (![...items, ...accepted].some(other => sameImage(item, other))) accepted.push(item);
@@ -53,6 +58,8 @@ export function mergeImages(items, additions, index = items.length) {
   return next;
 }
 export const uploadImage = file => ({ kind: "upload", name: file.name, file });
+export const pexelsFileName = (photo, extension) =>
+  `pexels-${String(photo).replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(-80) || "photo"}.${extension}`;
 export function moveRecipeImage(items, item, index) {
   const from = items.findIndex(other => sameImage(item, other));
   if (from < 0 || !Number.isInteger(index) || index < 0 || index >= items.length || from === index) return items;

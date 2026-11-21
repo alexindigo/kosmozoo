@@ -40,7 +40,7 @@ Deno.test("picker feeds: deferred catalogues retain exact root records, input ev
   editor.dispose();
 });
 
-Deno.test("picker feeds: foreign byte cache binds origin/root/raw name and captured selections survive visible catalogue changes", async () => {
+Deno.test("picker feeds: foreign references bind origin/root/raw name without reads and survive catalogue changes", async () => {
   const rig = editorRig(); rig.editor.dispose();
   let other = { ...rig.context.origin, source: "other" }, pending = [];
   const editor = makeVariationEditor({ targets: [{ id: "fake:image.png", host: "fake", filename: "image.png", origin: rig.context.origin }],
@@ -50,24 +50,22 @@ Deno.test("picker feeds: foreign byte cache binds origin/root/raw name and captu
   const output = editor.toggleSourceInput(id, other, "dir/same.png", "output");
   await editor.loadSourceInputs(other, false, "input");
   const input = editor.toggleSourceInput(id, other, "dir/same.png", "input");
-  assertEquals(pending.map(row => row.root), ["output", "input"]);
-  pending[0].resolve(new File(["output bytes"], "dir/same.png")); await output;
-  pending[1].resolve(new File(["input bytes"], "dir/same.png")); await input;
-  const files = editor.rows("images")[id].items.filter(item => item.file).map(item => item.file);
-  assertEquals(await Promise.all(files.map(file => file.text())), ["output bytes", "input bytes"]);
+  assertEquals(pending, []); await output; await input;
+  assertEquals(editor.rows("images")[id].items.slice(1).map(item => [item.source, item.root, item.value]),
+    [["other", "output", "dir/same.png [output]"], ["other", "input", "dir/same.png"]]);
   const old = other, late = editor.toggleSourceInput(id, other, "late.png", "output");
   other = { ...other, incarnation: "new" }; await editor.loadSourceInputs(other, false, "output");
   other = old; await editor.loadSourceInputs(other, false, "output");
-  // A fresh read record for A retires the old A byte flight after A/B/A.
+  // Captured references survive A/B/A catalogue browsing without being retargeted.
   const replacement = editor.toggleSourceInput(id, other, "new.png", "output");
-  pending[2].resolve(new File(["late"], "late.png")); await late;
-  pending[3].resolve(new File(["new"], "new.png")); await replacement;
-  assert(!editor.rows("images")[id].items.some(item => item.name === "late.png"));
+  await late; await replacement;
+  assert(editor.sourceInputState(id, old, "late.png", "output").selected);
   assert(editor.sourceInputState(id, other, "new.png", "output").selected);
   const decision = editor.toggleSourceInput(id, other, "decision.png", "output");
   editor.decision(true); editor.decision(false);
-  pending[4].resolve(new File(["decision"], "decision.png")); await decision;
-  assert(!editor.rows("images")[id].items.some(item => item.name === "decision.png"));
+  await decision;
+  assert(editor.sourceInputState(id, other, "decision.png", "output").selected);
+  assertEquals(pending, []);
   editor.dispose();
 });
 

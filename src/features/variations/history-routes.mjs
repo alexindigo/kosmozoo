@@ -7,8 +7,8 @@ import { isContentHash } from "../../content-hash.mjs";
 import { variationProblem, problemError, problemFrom } from "./problems.mjs";
 
 export const historyResponse = (value, status = 200) => new Response(stringifyExactJson(value), { status, headers: { "Content-Type": "application/json" } });
-export function registerHistory(app) {
-  const owner = makeVariationHistory(app);
+export function registerHistory(app, options) {
+  const owner = makeVariationHistory(app, options);
   // No SQL or archive I/O at feature registration, including legacy narrow rigs.
   const route = (method, path, handler) => app.route(method, path, (req, params) => app.lifetime.run(`history ${method} ${path}`, async () => {
     try { return await handler(req, params); }

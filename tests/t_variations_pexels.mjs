@@ -266,7 +266,7 @@ Deno.test("pexels services owner: one redacted list confirmed after each mutatio
   owner.dispose();
 });
 
-Deno.test("pexels editor: a chosen photo joins the set as an uploaded File through the shared membership lane", async () => {
+Deno.test("pexels editor: a chosen photo is an immediate engine reference, never a browser File", async () => {
   const reads = [];
   let release;
   const rig = editorRig({ readPexelsPhoto: (service, photo) => { reads.push([service, photo]);
@@ -274,22 +274,21 @@ Deno.test("pexels editor: a chosen photo joins the set as an uploaded File throu
   const { editor } = rig, id = "image.image";
   editor.edit("numeric", "n.denoise", "enabled", false); editor.edit("images", id, "enabled", true);
   const pending = editor.togglePexels(id, "svc", "42", "http://svc");
-  assertEquals(editor.pexelsState(id, "svc", "42"), { selected: true, pending: true, error: "" });
-  release(); await pending;
+  await pending;
   assertEquals(editor.pexelsState(id, "svc", "42"), { selected: true, pending: false, error: "" });
-  assertEquals(editor.rows("images")[id].items.map(item => [item.kind, item.name]), [["upload", "pexels-42.jpg"]]);
+  assertEquals(editor.rows("images")[id].items.map(item => [item.kind, item.service, item.photo, item.url]), [["pexels", "svc", "42", "http://svc"]]);
   await editor.togglePexels(id, "svc", "42", "http://svc");
   assertEquals(editor.rows("images")[id].items, []);
   await editor.togglePexels(id, "svc", "42", "http://svc");
-  assertEquals(reads, [["svc", "42"]]);
+  assertEquals(reads, []);
   await editor.inspectImages();
-  assertEquals((await editor.run()).submitted, 1);
-  assertEquals(rig.uploads.map(upload => upload.file.name), ["pexels-42.jpg"]);
-  assertEquals(rig.requests[0].imageParams[id].values, ["pexels-42.jpg"]);
+  assertEquals(rig.uploads, []);
+  assertEquals(rig.requests, []);
+  assertEquals(editor.preview().n, 1);
   editor.dispose();
 });
 
-Deno.test("pexels editor: a toggle withdrawn while reading adds nothing, and a failed read reports on the photo", async () => {
+Deno.test("pexels editor: deselection is synchronous and unavailable byte IO cannot block selection", async () => {
   let release, fail = false;
   const rig = editorRig({ readPexelsPhoto: (_service, photo) => fail ? Promise.reject(new Error("Home answered HTTP 502"))
     : new Promise(resolve => { release = () => resolve(new File([JPEG], `pexels-${photo}.jpg`, { type: "image/jpeg" })); }) });
@@ -297,11 +296,11 @@ Deno.test("pexels editor: a toggle withdrawn while reading adds nothing, and a f
   editor.edit("images", id, "enabled", true);
   const first = editor.togglePexels(id, "svc", "1", "http://svc");
   editor.togglePexels(id, "svc", "1", "http://svc");
-  release(); await first;
+  await first;
   assertEquals(editor.rows("images")[id].items, []);
   fail = true;
   await editor.togglePexels(id, "svc", "2", "http://svc");
-  assertEquals(editor.pexelsState(id, "svc", "2"), { selected: false, pending: false, error: "Cannot add Photo 2 from svc/photo: Home answered HTTP 502. It was not added to LoadImage #image \u00b7 image. Retry loading it or choose another image." });
+  assertEquals(editor.pexelsState(id, "svc", "2"), { selected: true, pending: false, error: "" });
   editor.dispose();
 });
 
@@ -415,25 +414,25 @@ Deno.test("pexels editor: a pick made during the post-Run close countdown keeps 
   const pending = editor.togglePexels(id, "svc", "7", "http://svc");
   rig.fireTimers();
   assertEquals(rig.closeCount(), 0);
-  release(); await pending;
-  assertEquals(editor.rows("images")[id].items.map(item => item.name), ["first.jpg", "pexels-7.jpg"]);
+  await pending;
+  assertEquals(editor.rows("images")[id].items.map(item => item.name), ["first.jpg", "Photo 7"]);
   editor.dispose();
 });
 
-Deno.test("pexels editor: retiring a service drops its cached Files and in-flight reads, never chosen images", async () => {
+Deno.test("pexels editor: service retirement preserves captured URL choices without retargeting or downloading", async () => {
   const reads = [], releases = [];
   const rig = editorRig({ readPexelsPhoto: (service, photo) => { reads.push([service, photo]);
     return new Promise(resolve => releases.push(() => resolve(new File([JPEG], `pexels-${photo}-${reads.length}.jpg`, { type: "image/jpeg" })))); } });
   const { editor } = rig, id = "image.image";
   editor.edit("images", id, "enabled", true);
-  const kept = editor.togglePexels(id, "svc", "1", "http://svc"); releases[0](); await kept;
+  await editor.togglePexels(id, "svc", "1", "http://svc");
   const stale = editor.togglePexels(id, "svc", "2", "http://svc");
   editor.retirePexelsService("svc");
-  releases[1](); await stale;
-  assertEquals(editor.rows("images")[id].items.map(item => item.name), ["pexels-1-1.jpg"]);
-  const fresh = editor.togglePexels(id, "svc", "1", "http://svc"); releases[2](); await fresh;
-  assertEquals(reads.length, 3);
-  assertEquals(editor.rows("images")[id].items.map(item => item.name), ["pexels-1-1.jpg", "pexels-1-3.jpg"]);
+  await stale;
+  assertEquals(editor.rows("images")[id].items.map(item => item.name), ["Photo 1", "Photo 2"]);
+  await editor.togglePexels(id, "svc", "1", "http://replacement");
+  assertEquals(reads.length, 0);
+  assertEquals(editor.rows("images")[id].items.map(item => item.url), ["http://svc", "http://svc", "http://replacement"]);
   editor.dispose();
 });
 

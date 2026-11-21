@@ -6,7 +6,7 @@ import { validEntryName } from "../../backings/index.mjs";
 import { validOrigin, sameOrigin, sourceOrigin, validContext } from "../../source-origin.mjs";
 import { cloneJsonValue, parseExactJson, stringifyExactJson, resourceReference, sameJsonValue, parameterCurrent } from "../../parameters.mjs";
 import { historyId, decodeHistoryRecipe } from "./history-codec.mjs";
-import { imageIdentity, snapshotDraft } from "./recipe-model.mjs";
+import { imageIdentity, snapshotDraft, validImageSet, pexelsFileName } from "./recipe-model.mjs";
 import { admitResourceTransfer } from "./compile.mjs";
 import { parameterIndex } from "./shared.mjs";
 import { planCohort, planTarget, countingTarget, bindCohortRecipe } from "./cohort-plan.mjs";
@@ -50,7 +50,7 @@ export function historySummary(recipe, targets, resources = []) {
   return { targets: targets.map(t => t.filename), parameters, plannedCount: null, submitted: 0, total: null, error: null };
 }
 
-export function makeVariationHistory(app) {
+export function makeVariationHistory(app, { pexels } = {}) {
   const store = app.store, pending = new Map();
   const current = target => {
     const token = app.backings.capture(target.host), origin = sourceOrigin(target.host, app.backings.source(target.host));
@@ -63,6 +63,16 @@ export function makeVariationHistory(app) {
     const token = app.backings.capture(destination?.source), origin = sourceOrigin(destination?.source, app.backings.source(destination?.source));
     if (!app.backings.accepting() || !token || !sameOrigin(destination, origin) || !app.backings.isCurrent(token)) throw reject("source-retired", { source: destination?.source }, 412);
     return { token, origin };
+  };
+  // Raw legacy references bind to the captured first target. New references
+  // always carry their own origin: a mutable source label cannot retarget IO.
+  const referenceTarget = (descriptor, targets) => {
+    const reference = resourceReference(descriptor.value);
+    if (!reference || descriptor.name !== reference.name || descriptor.root !== reference.root ||
+      (descriptor.origin === undefined) !== (descriptor.source === undefined) ||
+      descriptor.origin !== undefined && (!validOrigin(descriptor.origin) || descriptor.source !== descriptor.origin.source || !validEntryName(descriptor.origin.address, reference.name)))
+      throw reject("history-request", { field: descriptor.name ?? descriptor.id, detail: "Invalid captured image reference" });
+    return descriptor.origin ? { host: descriptor.source, origin: descriptor.origin, filename: reference.name } : targets[0];
   };
   // Before any outbound effect: the destination must have every node class.
   const missingAt = async (destination, target, graph, hash, inspected) => {
@@ -220,12 +230,15 @@ export function makeVariationHistory(app) {
         if (descriptor.kind === "upload") return { ...descriptor, hash: /^[a-f0-9]{64}$/.test(descriptor.hash) ? descriptor.hash : null };
         if (descriptor.kind === "archive") return { ...descriptor, hash: member(descriptor.runId, descriptor.resourceId, descriptor.leaseId).hash };
         if (descriptor.kind === "server-path") return { ...descriptor, hash: await sha256((await readImage(descriptor.path)).bytes) };
-        if (!["input", "reference"].includes(descriptor.kind) || !resourceReference(descriptor.value)) throw reject("history-request", { operation: "calculate", field: descriptor.name ?? descriptor.id, detail: "Invalid image resource" });
-        const target = body.targets[0]; current(target);
-        const ref = resourceReference(descriptor.value), read = await app.ingest.ensure(target.host, ref.name, ref.root, { priority: "high" });
-        current(target);
-        if (read.status !== 200) throw reject("history-read", { target: targetContext(target), resource: ref.name, source: target.host, root: ref.root, numbers: { status: read.status }, detail: "image resource unavailable" }, read.status);
-        return { ...descriptor, ...ref, host: target.host, hash: read.hash };
+        if (descriptor.kind === "pexels") {
+          if (!validImageSet([descriptor])) throw reject("history-request", { field: descriptor.id, detail: "Invalid photo reference" });
+          return { ...descriptor, hash: null };
+        }
+        if (!["input", "reference"].includes(descriptor.kind)) throw reject("history-request", { operation: "calculate", field: descriptor.name ?? descriptor.id, detail: "Invalid image resource" });
+        const target = referenceTarget(descriptor, body.targets); current(target);
+        // Preview is address-only. Selected remote bytes are acquired by prepare,
+        // not by every count recomputation. Exact same-byte dedupe follows sealing.
+        return { ...descriptor, host: target.host, hash: null };
       }));
       const targets = await Promise.all(body.targets.map(async (target, index) => {
         try {
@@ -276,9 +289,10 @@ export function makeVariationHistory(app) {
       const recipe = decodeHistoryRecipe({ format: 1, recipe: body.recipe });
       const resources = cloneJsonValue(body.resources), ids = new Set();
       for (const r of resources) {
-        if (!/^image-\d+$/.test(r.id) || ids.has(r.id) || !["upload", "input", "reference", "server-path", "archive"].includes(r.kind) || typeof r.name !== "string" || !r.name) throw reject("history-request", { runId: body.runId, field: r.name ?? r.id, detail: `Invalid saved resource descriptor (ID ${r.id}${ids.has(r.id) ? " is duplicated" : ""}, kind ${r.kind})` });
+        if (!/^image-\d+$/.test(r.id) || ids.has(r.id) || !["upload", "input", "reference", "pexels", "server-path", "archive"].includes(r.kind) || typeof r.name !== "string" || !r.name) throw reject("history-request", { runId: body.runId, field: r.name ?? r.id, detail: `Invalid saved resource descriptor (ID ${r.id}${ids.has(r.id) ? " is duplicated" : ""}, kind ${r.kind})` });
         ids.add(r.id);
-        if (["input", "reference"].includes(r.kind) && !resourceReference(r.value)) throw reject("history-request", { runId: body.runId, field: r.name, detail: "Invalid saved image reference" });
+        if (["input", "reference"].includes(r.kind)) referenceTarget(r, body.targets);
+        if (r.kind === "pexels" && !validImageSet([r])) throw reject("history-request", { runId: body.runId, field: r.name, detail: "Invalid photo reference" });
         if (r.kind === "archive") member(r.runId, r.resourceId, r.leaseId);
       }
       for (const [pid, entry] of Object.entries(recipe.images)) for (const values of [entry.values, entry.baseline]) for (const item of values.items) {
@@ -382,16 +396,27 @@ export function makeVariationHistory(app) {
             bytes = await app.archive.read(member(descriptor.runId, descriptor.resourceId, descriptor.leaseId).hash);
             provenance = { ...old, id: descriptor.id };
           } else if (descriptor.kind === "server-path") bytes = (await readImage(descriptor.path)).bytes;
+          else if (descriptor.kind === "pexels") {
+            if (!pexels) throw reject("history-resource", { resource: descriptor.name, detail: "Photo service unavailable" }, 409);
+            const photo = await pexels.readReference(descriptor);
+            bytes = photo.bytes; provenance = { ...descriptor, name: pexelsFileName(descriptor.photo, photo.extension) };
+          }
           else {
-            const read = await app.ingest.ensure(targets[0].host, descriptor.name, descriptor.root, { priority: "high", fresh: true });
-            if (read.status !== 200) throw reject("history-read", { runId: id, resource: descriptor.name, source: targets[0].host, root: descriptor.root, numbers: { status: read.status }, detail: "saved input unavailable" }, 409);
-            bytes = read.bytes; provenance = { ...descriptor, host: targets[0].host };
+            const source = referenceTarget(descriptor, targets); current(source);
+            const read = await app.ingest.ensure(source.host, descriptor.name, descriptor.root, { priority: "high" });
+            current(source);
+            if (read.status !== 200) throw reject("history-read", { runId: id, resource: descriptor.name, source: source.host, root: descriptor.root, numbers: { status: read.status }, detail: "saved image unavailable" }, 409);
+            bytes = read.bytes; provenance = { ...descriptor, host: source.host };
           }
           const archived = await attach(id, descriptor.id, bytes); resources.push({ ...provenance, hash: archived.hash });
         }
         for (const target of targets) current(target);
+        for (const descriptor of raw.resources) if (["input", "reference"].includes(descriptor.kind)) current(referenceTarget(descriptor, targets));
         const snapshot = { format: 1, cohortMode: raw.cohortMode, recipe: raw.recipe, targets: prepared, resources };
         const snapshotHash = await digest(snapshot);
+        for (const descriptor of raw.resources) if (descriptor.kind === "pexels") await pexels.validateReference(descriptor);
+        for (const target of targets) current(target);
+        for (const descriptor of raw.resources) if (["input", "reference"].includes(descriptor.kind)) current(referenceTarget(descriptor, targets));
         store.variationSeal(id, canonical(snapshot), snapshotHash, canonical(historySummary(raw.recipe, prepared, resources)));
         await admit(id, record(id), snapshot);
         return api.detail(id);
