@@ -2,6 +2,8 @@ import { createEffect, createMemo, createSignal, Show } from "solid-js";
 import { useImageDisplay, imageRequestUrl } from "../../lib/img-measure.js";
 import { focusMemory } from "./draft.js";
 import { SingleLineText } from "../../components/SingleLineText.js";
+import { variationProblem, problemText } from "/shared/features/variations/problems.mjs";
+import { ProblemFeedback } from "./ProblemFeedback.js";
 
 // One thumbnail presentation/native lifetime for both contact sheets. The
 // optional surface slot lets a consumer wrap the picture in its own action;
@@ -12,20 +14,24 @@ export function Thumbnail(props) {
   const resource = createMemo(() => props.src ? { src: props.src, local: !!props.local, attempt: attempt() } : null);
   createEffect(() => { resource(); setPhase("pending"); });
   return <div class={`vz-thumbnail ${props.class ?? ""}`}>
-    <Show when={resource()} keyed fallback={<span class="vz-thumbnail-pending" aria-hidden="true" />}>
+    <Show when={resource()} keyed fallback={<Show when={!props.pending && !props.decorative}><ProblemFeedback problems={[variationProblem("preview-unavailable", { severity: "warning", phase: "preview", resource: props.name ?? "image" })]} /></Show>}>
       {resource => <ThumbnailAttempt src={resource.local ? resource.src : imageRequestUrl(resource.src, "foreground", resource.attempt || null)}
         local={resource.local} priority={props.priority} order={props.order} lazy={props.lazy} register={props.register}
         surface={props.surface} phase={phase} onPhase={setPhase} />}
     </Show>
     {/* Keep the clicked action connected through document outside-click
         routing; only the native attempt is replaced on Retry. */}
-    <Show when={props.pending}><span class="vz-thumbnail-pending vz-thumbnail-acquiring" role="status">Loading image…</span></Show>
-    <div class="vz-thumbnail-failure" hidden={!props.error && (phase() !== "failed" || props.pending)}>
-      <div class="vz-thumbnail-failed"><SingleLineText role="status" value={props.error ? `Couldn't load ${props.name}.` : "Preview failed"} hint={props.error} /></div>
+    <Show when={props.pending}><span class="vz-thumbnail-pending vz-thumbnail-acquiring" role="status" aria-label={`Loading ${props.name}`}><span class="vz-submit-spinner" aria-hidden="true" /></span></Show>
+    <Show when={props.decorative && (!resource() || phase() === "failed")}><span class="vz-thumbnail-placeholder" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8" cy="8" r="1.5" /><path d="m3 17 5-5 4 4 4-7 5 8" />
+      </svg></span></Show>
+    <Show when={!props.decorative}><div class="vz-thumbnail-failure" hidden={!props.error && (phase() !== "failed" || props.pending)}>
+      <div class="vz-thumbnail-failed"><SingleLineText role="status" value={props.error || problemText(variationProblem("preview-failed", { severity: "warning", phase: "preview", resource: props.name ?? "image", source: props.source ?? "its image address" }))} hint={props.error} /></div>
       <button type="button" class="vz-thumbnail-retry" aria-label={`Retry ${props.error ? "image" : "preview"} for ${props.name}`}
         title={`Retry ${props.error ? "image" : "preview"} for ${props.name}`} {...focusMemory(props.rememberFocus)}
         onClick={() => props.error ? props.onRetry() : setAttempt(n => n + 1)}>Retry</button>
-    </div>
+    </div></Show>
   </div>;
 }
 

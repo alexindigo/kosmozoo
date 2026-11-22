@@ -75,6 +75,18 @@ Deno.test("history overlay: range basis, missing locations/type/choice and unres
   assertEquals(result.patch.length, 0);
   assertEquals(result.warnings.map(w => w.id).sort(), ["choice.value", "n.denoise", "n.steps", "suffix"]);
   assert(result.warnings.find(w => w.id === "n.denoise").reason.includes("basis"));
+  // Catalogue rows 164, 166, 169 and 170: exact skip causes, target and counts.
+  const messages = Object.fromEntries(result.warnings.map(w => [w.id, w.problem.message])), run = record.id;
+  assertEquals(messages, {
+    "n.denoise": `Skipped BasicScheduler #n \u00b7 denoise from saved Run ${run}: Range uses a different absolute/relative basis: saved absolute, current relative; re-enter the intended range or recall into matching mode. Existing values kept.`,
+    "n.steps": `Skipped BasicScheduler #n \u00b7 steps from saved Run ${run}: Range uses a different absolute/relative basis: saved absolute, current relative; re-enter the intended range or recall into matching mode. Existing values kept.`,
+    "choice.value": `Skipped Choice #choice \u00b7 value on image 1 from saved Run ${run}: parameter type or resource semantics changed: saved Choice/enum/string, current Different/enum/string. Existing values kept.`,
+    suffix: `Skipped Suffix from saved Run ${run}: unresolved naming token {missing.input} (unknown parameter) is unavailable for image 1; saved text "_{missing.input}". Existing values kept.`,
+  });
+  assertEquals(result.counts, { applied: 0, skipped: 4, saved: 4 });
+  const single = planHistoryOverlay(record, raw, [{ ...changed, filename: "b.png" }], "single");
+  // Row 165: the absent parameter names the target and the missing share.
+  assertEquals(single.warnings.find(w => w.id === "n.steps").problem.message, `Skipped BasicScheduler #n \u00b7 steps from saved Run ${run}: location is missing from a target: b.png (1/1 targets). Existing values kept.`);
 });
 Deno.test("original restore: archived catalogue/full raw setup seeds unsent work without probe or old accepted timers", async () => {
   const { record, raw, catalogue, context } = await savedRecipe(editor => {
@@ -156,32 +168,32 @@ function acquisitionRig() {
 }
 const imageRecall = () => savedRecipe(editor => { editor.setEnabled(imageId, true); editor.addImages(imageId, [{ kind: "reference", value: "saved.png" }]); });
 
-Deno.test("recall membership: foreign roots retire only replaced rows; new explicit picks share the pending validated File", async () => {
+Deno.test("recall membership: foreign references replace only recalled rows, preserving independent source/root choices", async () => {
   const { record } = await imageRecall();
   for (const root of ["input", "output"]) for (const repick of [false, true]) {
     const { editor, foreign, reads } = acquisitionRig();
     try {
       const pending = editor.toggleSourceInput(imageId, foreign, "same.png", root);
       await editor.toggleSourceInput(otherImageId, foreign, "same.png", root);
-      const plan = await editor.planRecall(record); assertEquals(plan.overlap, false);
+      const plan = await editor.planRecall(record); assertEquals(plan.overlap, true);
       assertEquals(editor.applyRecall(plan).status, "applied");
       assertEquals(editor.sourceInputState(imageId, foreign, "same.png", root).pending, false);
-      assertEquals(editor.sourceInputState(otherImageId, foreign, "same.png", root).pending, true);
+      assertEquals(editor.sourceInputState(otherImageId, foreign, "same.png", root).selected, true);
       if (repick) {
         await editor.toggleSourceInput(imageId, foreign, "same.png", root);
-        assert(editor.sourceInputState(imageId, foreign, "same.png", root).pending);
+        assert(editor.sourceInputState(imageId, foreign, "same.png", root).selected);
       }
-      const file = new File([root], "same.png"); reads[0].resolve(file); await pending;
-      assertEquals(editor.rows("images")[imageId].items.filter(item => item.file).length, repick ? 1 : 0);
-      assert(editor.rows("images")[otherImageId].items.at(-1).file === file, "unrelated same-read choice remains live");
+      await pending;
+      assertEquals(editor.rows("images")[imageId].items.filter(item => item.source === foreign.source).length, repick ? 1 : 0);
+      assertEquals(editor.rows("images")[otherImageId].items.at(-1).origin, foreign);
       if (!repick) await editor.toggleSourceInput(imageId, foreign, "same.png", root);
-      assert(editor.rows("images")[imageId].items.at(-1).file === file);
-      assertEquals(reads.length, 1);
+      assertEquals(editor.rows("images")[imageId].items.at(-1).origin, foreign);
+      assertEquals(reads.length, 0);
     } finally { editor.dispose(); }
   }
 });
 
-Deno.test("recall membership: numeric recall, typing and catalogue browsing preserve pending choices and deselection", async () => {
+Deno.test("recall membership: numeric recall, typing and catalogue browsing preserve references and deselection", async () => {
   const { record } = await savedRecipe(editor => editor.setEnabled("n.steps", true));
   const empty = (await savedRecipe()).record;
   const { editor, foreign, reads } = acquisitionRig();
@@ -195,9 +207,9 @@ Deno.test("recall membership: numeric recall, typing and catalogue browsing pres
     const revision = editor.revision();
     assertEquals(editor.applyRecall(await editor.planRecall(empty)).status, "unchanged");
     assertEquals(editor.revision(), revision);
-    reads[0].resolve(new File(["keep"], "keep.png")); reads[1].resolve(new File(["cancel"], "cancel.png"));
     await Promise.all([keep, cancel]);
-    assertEquals(editor.rows("images")[imageId].items.filter(item => item.file).map(item => item.name), ["keep.png"]);
+    assertEquals(editor.rows("images")[imageId].items.filter(item => item.source === foreign.source).map(item => item.value), ["keep.png [output]"]);
+    assertEquals(reads.length, 0);
   } finally { editor.dispose(); }
 });
 
@@ -216,18 +228,18 @@ Deno.test("recall membership: folder and foreign tickets share blocking-decision
         if (transition === "keep") guard.cancel(); else guard.discard();
         await decision; guard.dispose();
       }
-      await editor.toggleSourceInput(imageId, foreign, "same.png");
+      if (!editor.sourceInputState(imageId, foreign, "same.png").selected) await editor.toggleSourceInput(imageId, foreign, "same.png");
       const currentFolder = editor.addFolder(imageId, "/new");
       const item = name => ({ kind: "server-path", path: `/images/${name}`, name });
       const retired = assertRejects(() => folder, Error, "editor changed");
       const otherResult = transition === "recall" ? unrelated : assertRejects(() => unrelated, Error, "editor changed");
       folders[0].resolve({ items: [item("old.png")] }); folders[1].resolve({ items: [item("other.png")] });
       folders[2].resolve({ items: [item("new.png")] });
-      const file = new File(["fresh choice"], "same.png"); reads[0].resolve(file);
       await Promise.all([retired, otherResult, currentFolder, read]);
       assert(!editor.rows("images")[imageId].items.some(item => item.name === "old.png"));
       assert(editor.rows("images")[imageId].items.some(item => item.name === "new.png"));
-      assert(editor.rows("images")[imageId].items.some(item => item.file === file));
+      assert(editor.sourceInputState(imageId, foreign, "same.png").selected);
+      assertEquals(reads.length, 0);
       assertEquals(editor.rows("images")[otherImageId].items.some(item => item.name === "other.png"), transition === "recall");
     } finally { editor.dispose(); }
   }

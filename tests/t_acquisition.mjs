@@ -54,6 +54,17 @@ Deno.test("acquisition: foreground precedes idle background and all resource pat
   } finally { held.forEach(hold => hold.resolve()); f.policy.dispose(); }
 });
 
+Deno.test("acquisition: retained foreground control cannot starve predictive image preload", async () => {
+  const f = fixture(), control = deferred(), image = deferred(), started = [];
+  try {
+    const read = f.policy.submit({ key: "ongoing-metadata", priority: "foreground", resourceClass: "control", run: () => control.promise });
+    const preload = f.policy.submit({ key: "ahead-thumbnail", priority: "background", resourceClass: "image", run: () => { started.push("ahead"); return image.promise; } });
+    assertEquals(f.idle.size, 1, "image preload has its own idle admission even while metadata waits");
+    f.turn(); assertEquals(started, ["ahead"]);
+    image.resolve(); control.resolve(); await Promise.all([read, preload]);
+  } finally { control.resolve(); image.resolve(); f.policy.dispose(); }
+});
+
 Deno.test("acquisition: background CPU work yields after eight milliseconds even with idle time left", async () => {
   const f = fixture(), starts = [];
   try {

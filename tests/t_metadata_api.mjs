@@ -324,7 +324,8 @@ Deno.test("entry meta: a shown entry's record ingests that one entry on demand; 
   await writeFile(join(folder, "graph.png"), await readFile(new URL("./fixtures/flux-lora.png", import.meta.url)));
   const rig = await mkStateRig("entry-meta", { dir: join(dir, "state"), hosts: { local: `folder:${folder}` } });
   const ensures = [];
-  const ingest = { ensure: (...args) => { ensures.push(args); return rig.ingest.ensure(...args); } };
+  const ingest = { metadataFresh: (...args) => rig.ingest.metadataFresh(...args),
+    ensure: (...args) => { ensures.push(args); return rig.ingest.ensure(...args); } };
   const router = makeRouter({ hosts: rig.hosts, inventory: rig.inventory, store: rig.store, settings: rig.settings, plugins: null, cache: rig.cache, ingest });
   const read = async name => {
     const response = await router.handle(new Request(`http://x/api/collections/local/entries/${encodeURIComponent(name)}/meta`));

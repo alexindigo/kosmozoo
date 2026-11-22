@@ -54,10 +54,14 @@ async function preload(cdp, check) {
   };
   await cdp.send('Network.enable');
   await cdp.send('Network.clearBrowserCache');
+  // This probe owns the resource-timing interval. Boot/module traffic can fill
+  // Chromium's finite timeline before any of these thumbnail requests start.
+  await cdp.evaluate('performance.clearResourceTimings()');
   try {
     await cdp.clickAt('.vz-input-trigger');
     await cdp.poll("document.querySelectorAll('.vz-input-option').length>0");
     await cdp.poll("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.complete&&img.naturalWidth>0)", 15000);
+    await cdp.clickAt('.vz-input-search');
     await cdp.send('Input.insertText', { text: 'preload-' });
     await cdp.poll("document.querySelector('.vz-input-option')?.dataset.inputName==='preload-000.png'");
     // Let initial visible + ahead demand settle, just as a user inspecting the
@@ -107,10 +111,10 @@ async function preload(cdp, check) {
     })()`);
     console.log('SLOW_LOOKAHEAD '+JSON.stringify(slowBand));
     if (!process.env.E2E_PRELOAD_BASELINE) {
-      assert(slowBand.above<=15 && slowBand.below===15, 'slow scrolling retains only the base band');
+      assert(slowBand.above<=45 && slowBand.below===45, 'slow scrolling retains the generous base band');
       assert.equal(result.emptyTiles, 0, 'entering tiles are already loaded at a steady one-viewport scroll');
       assert.deepEqual(result.lateStarts, [], 'every entering tile starts before visibility');
-      assert(result.maxRows <= 16 && result.maxTiles <= 48, 'visible rows plus symmetric lookahead stay bounded');
+      assert(result.maxRows <= 36 && result.maxTiles <= 108, 'visible rows plus symmetric lookahead stay bounded');
       assert(maxBackground > 0, 'lookahead demand uses the background lane');
       assert(await cdp.evaluate("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.decoding==='async')"));
     }
@@ -124,12 +128,12 @@ async function preload(cdp, check) {
       const visible=[...list.querySelectorAll('.vz-input-option')].filter(tile=>{const r=tile.getBoundingClientRect();return r.bottom>box.top&&r.top<box.bottom});
       const indices=visible.map(tile=>Number(tile.dataset.inputName.match(/preload-(\\d+)/)[1]));
       const ready=index=>{const img=list.querySelector('[data-input-name="preload-'+String(index).padStart(3,'0')+'.png"] img');return !!img?.complete&&img.naturalWidth>0};
-      return {first:Math.min(...indices),last:Math.max(...indices),above:Array.from({length:15},(_,i)=>ready(Math.min(...indices)-i-1)),below:Array.from({length:15},(_,i)=>ready(Math.max(...indices)+i+1))};
+       return {first:Math.min(...indices),last:Math.max(...indices),above:Array.from({length:45},(_,i)=>ready(Math.min(...indices)-i-1)),below:Array.from({length:45},(_,i)=>ready(Math.max(...indices)+i+1))};
     })()`);
     console.log('LOOKAHEAD_BAND '+JSON.stringify(band));
     if (!process.env.E2E_PRELOAD_BASELINE) {
-      assert(band.above.every(Boolean), '15 tiles above the middle viewport are decoded');
-      assert(band.below.every(Boolean), '15 tiles below the middle viewport are decoded');
+      assert(band.above.every(Boolean), '45 tiles above the middle viewport are decoded');
+      assert(band.below.every(Boolean), '45 tiles below the middle viewport are decoded');
     }
     const steps=[];
     for(const direction of [1,-1]) {

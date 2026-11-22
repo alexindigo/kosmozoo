@@ -27,6 +27,7 @@ export class Ingest {
   #cache;
   #revalidateMs;
   #inflight = new Map(); // "<collection>\0<name>\0<kind>" -> flight (single-flight)
+  #extractions = new Map(); // content hash -> pending extractor result (aliases share work)
   #lastCheck = new Map(); // "in:?collection:name" -> ts (revalidation debounce)
   // the read gate: one lane per backing address, two classes. "high" is a
   // human waiting on this exact image (the bytes route); "low" is
@@ -136,18 +137,37 @@ export class Ingest {
       changed: !!before?.hash && before.hash !== hash,
       dims,
     });
-    await this.#extractIfStale(collection, name, bytes, token);
+    await this.#extractIfStale(collection, name, hash, bytes, token);
     return hash;
   }
 
-  // Extraction staleness is decided HERE and only here.
-  async #extractIfStale(collection, name, bytes, token) {
+  // A recorded hash alone is not a current metadata record. Foreground reads
+  // and every byte-acquisition path use the same content-version contract.
+  metadataFresh(collection, name) {
+    return this.#metadataFresh(this.#store.hashFor(collection, name));
+  }
+
+  #metadataFresh(hash) {
+    return !!hash && this.#store.contentGet(hash)?.ext >= EXTRACTOR_VERSION;
+  }
+
+  // Extraction staleness is decided HERE and only here. Parsing is shared by
+  // content, not mutable names; each waiter fences its own source and hash
+  // before publishing. The first current waiter commits for all content aliases.
+  async #extractIfStale(collection, name, hash, bytes, token) {
     this.#assertCurrent(token);
-    const hash = this.#store.hashFor(collection, name);
-    const cur = hash ? this.#store.contentGet(hash) : null;
-    if (cur && cur.ext >= EXTRACTOR_VERSION) return;
-    const [meta, hasWorkflow] = await metaFromBytes(bytes, name);
+    if (this.#metadataFresh(hash)) return;
+    let extraction = this.#extractions.get(hash);
+    if (!extraction) {
+      extraction = metaFromBytes(bytes, name);
+      this.#extractions.set(hash, extraction);
+    }
+    let result;
+    try { result = await extraction; }
+    finally { if (this.#extractions.get(hash) === extraction) this.#extractions.delete(hash); }
     this.#assertCurrent(token);
+    if (this.#store.hashFor(collection, name) !== hash || this.#metadataFresh(hash)) return;
+    const [meta, hasWorkflow] = result;
     await this.#store.metaPut(collection, name, meta, { hasWorkflow, ext: EXTRACTOR_VERSION });
   }
 
@@ -232,7 +252,11 @@ export class Ingest {
       if (!this.#isCurrent(token)) return this.#cancelled();
       const bytes = await this.#cache.get(info.hash);
       if (!this.#isCurrent(token)) return this.#cancelled();
-      if (bytes) return { hash: info.hash, bytes, status: 200 };
+      if (bytes) {
+        if (kind === "output") await this.#extractIfStale(collection, name, info.hash, bytes, token);
+        if (!this.#isCurrent(token)) return this.#cancelled();
+        return { hash: info.hash, bytes, status: 200 };
+      }
     }
     const r = await this.#readGated(addr, name, kind, undefined, flight.priority, flight, token);
     if (!this.#isCurrent(token)) return this.#cancelled();
@@ -316,6 +340,7 @@ export class Ingest {
     if (!this.#isCurrent(token)) return this.#cancelled();
     if (kind === "output" && info.hash === hash) {
       this.#store.touchFileStamp(collection, name, stamp); // touch only
+      await this.#extractIfStale(collection, name, hash, bytes, token);
       return;
     }
     await this.ingest(collection, name, kind, { bytes, stamp, token });

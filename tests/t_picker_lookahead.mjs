@@ -1,15 +1,15 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import { scrollSample, lookaheadBand, lookaheadRange, demandOrder } from "../client-solid/features/variations/lookahead.js";
 
-Deno.test("picker lookahead: slow movement keeps 15/15; velocity expands only travel side and expires at 300ms", () => {
+Deno.test("picker lookahead: slow movement keeps 45/45; velocity expands only travel side and expires at 300ms", () => {
   const start = scrollSample(null, 0, 0);
   const slow = scrollSample(start, 10, 100);
-  assertEquals(lookaheadBand(slow, 100, 102, 3), { direction: 1, above: 15, below: 15 });
+  assertEquals(lookaheadBand(slow, 100, 102, 3), { direction: 1, above: 45, below: 45 });
   const fast = scrollSample(start, 4000, 100);
-  assertEquals(lookaheadBand(fast, 100, 102, 3), { direction: 1, above: 15, below: 90 });
-  assertEquals(lookaheadBand(fast, 400, 102, 3), { direction: 0, above: 15, below: 15 });
+  assertEquals(lookaheadBand(fast, 100, 102, 3), { direction: 1, above: 45, below: 90 });
+  assertEquals(lookaheadBand(fast, 400, 102, 3), { direction: 0, above: 45, below: 45 });
   const reverse = scrollSample(fast, 0, 200);
-  assertEquals(lookaheadBand(reverse, 200, 102, 3), { direction: -1, above: 90, below: 15 });
+  assertEquals(lookaheadBand(reverse, 200, 102, 3), { direction: -1, above: 90, below: 45 });
   assertEquals(scrollSample(fast, 4000, 110), fast, "unchanged offsets cannot prolong velocity");
 });
 

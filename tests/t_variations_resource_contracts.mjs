@@ -131,8 +131,8 @@ const paths = [
   { name: "local File collision", add: r => r.editor.addImages(IMAGE, [{ kind: "upload", name: "next.png", file: new File(["other bytes"], "next.png") }]), final: "next (1).png", uploads: 1 },
   { name: "equal-bytes dedupe", add: r => r.editor.addImages(IMAGE, [{ kind: "upload", name: "next.png", file: new File(["next bytes"], "next.png") }]), final: "next.png", uploads: 1 },
   { name: "engine folder", add: r => r.editor.addImages(IMAGE, [{ kind: "server-path", name: "disk.png", path: "/images/disk.png" }]), final: "disk.png", paths: 1 },
-  { name: "foreign File", foreign: true, add: async r => { await r.editor.loadSourceInputs(r.origins.other); await r.editor.toggleSourceInput(IMAGE, r.origins.other, "far.png"); },
-    final: "far.png", uploads: 1, reads: 1 },
+   { name: "foreign engine reference", foreign: true, add: async r => { await r.editor.loadSourceInputs(r.origins.other); await r.editor.toggleSourceInput(IMAGE, r.origins.other, "far.png"); },
+     final: "far.png", uploads: 0, reads: 0 },
 ];
 for (const path of paths) {
   Deno.test(`resource path: ${path.name} previews without literal rejection and runs with its exact target name`, async () => {
@@ -144,6 +144,13 @@ for (const path of paths) {
       assertEquals([preview.status, preview.n], ["ready", 1], preview.message);
       assertEquals(r.requests.length + r.transfers.uploads.length + r.transfers.paths.length, 0, "preview authorizes no transfer");
       const result = await r.editor.run();
+      if (path.foreign) {
+        assertEquals(result.adopted, false);
+        assert(r.editor.result().text.includes("Engine history preparation is required"));
+        assertEquals(r.transfers.reads.length + r.transfers.uploads.length + r.jobs.length, 0);
+        assertEquals(r.editor.rows("images")[IMAGE].items.at(-1).origin, r.origins.other);
+        return;
+      }
       assertEquals(result.adopted, true, r.editor.result()?.text);
       assertEquals(r.transfers.uploads.length, path.uploads ?? 0); assertEquals(r.transfers.paths.length, path.paths ?? 0);
       assertEquals(r.transfers.reads.length, path.reads ?? 0);

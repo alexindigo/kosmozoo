@@ -1,9 +1,9 @@
-// Real popup, root bytes and actual enqueue/upload proof. Runs in the owned VM.
+// Real popup, root bytes and engine-owned reference acquisition at Run.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
-const { addParameter, removeRecordedImage } = require('./variation-add-helpers.cjs');
+const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, OTHER = process.env.E2E_FAKE2;
 const E = process.env.E2E_EVIDENCE, KZ = `(await import('/store/instance.js')).appStore`;
@@ -14,7 +14,7 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   assert(ENGINE && FAKE && OTHER && E, 'Explicit owned stack and evidence required');
   const page = await CDP.launch(9396, { windowSize: '1400,1000' });
   const errors = await collectPageErrors(page), requests = [];
-  page.ws.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request); });
+  page.ws.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.method === 'Network.requestWillBeSent') requests.push({ ...message.params.request, resourceType: message.params.type }); });
   await page.send('Network.enable');
   const evaluate = text => page.evaluate(`(async()=>(${text}))()`);
   const invoke = (command, args = {}) => evaluate(`${KZ}.handles.invoke(${JSON.stringify(command)},${JSON.stringify(args)})`);
@@ -30,7 +30,29 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   const feed = root => page.clickAt(`.vz-input-feeds [data-value="${root}"]`);
   const option = name => `.vz-input-option[data-input-name=${JSON.stringify(name)}]`;
   const waitName = name => page.poll(`!!document.querySelector(${JSON.stringify(option(name))})`, 15000);
-  const key = (name, vk) => page.keyTrusted(name, { vk });
+  const key = async (name, vk) => {
+    // Native focus restoration and popup placement commit on rendering frames.
+    // Do not deliver the next key into a focus target still being restored.
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    await page.keyTrusted(name, { vk });
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+  };
+  const browserByteReads = start => requests.slice(start).filter(row => {
+    const url = new URL(row.url);
+    // Native Image requests are the unchanged display/lookahead lane, not
+    // browser acquisition of a File for the selected reference.
+    return ['Fetch', 'XHR'].includes(row.resourceType) && /\/entries\/.*\/bytes$/.test(url.pathname) && !url.searchParams.has('intent');
+  });
+  const archivedImage = async name => {
+    const listing = await (await fetch(ENGINE + '/api/features/variations/history')).json();
+    const saved = listing.items[0];
+    const detail = await (await fetch(`${ENGINE}/api/features/variations/history/${saved.id}`)).json();
+    const item = detail.recipe.images['11.image'].values.items.find(item => item.name === name);
+    assert(item?.resourceId, 'Run archives the selected image reference');
+    const response = await fetch(`${ENGINE}/api/features/variations/history/${saved.id}/resources/${item.resourceId}/bytes`);
+    assert(response.ok);
+    return { run: saved.id, resource: item.resourceId, hash: hash(Buffer.from(await response.arrayBuffer())) };
+  };
   const waitJobs = async count => {
     const start = Date.now();
     while (Date.now() - start < 30000) {
@@ -70,7 +92,8 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     await invoke('variations.open', { id: 'fake:' + TARGET }); await addParameter(page, '11.image');
     await openImageAdd(page); await page.clickAt('.vz-input-trigger'); await waitForInputPicker(page); await waitName(NAME);
     // Retain actual popup and search DOM across root/source switches.
-    await evaluate(`(async()=>{window.feedPopup=document.querySelector('.vz-input-popover');window.feedSearch=document.querySelector('.vz-input-search');window.feedBefore={url:location.href,host:${KZ}.state.host(),current:${KZ}.state.currentEntry()?.id,count:document.querySelector('.vz-count').textContent};return true})()`);
+    const countBefore = await settledCount(page);
+    await evaluate(`(async()=>{window.feedPopup=document.querySelector('.vz-input-popover');window.feedSearch=document.querySelector('.vz-input-search');window.feedBefore={url:location.href,host:${KZ}.state.host(),current:${KZ}.state.currentEntry()?.id};return true})()`);
     await shot('feeds-imported');
     const imported = await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(option(NAME))});return{selected:el.getAttribute('aria-selected'),current:!!el.querySelector('.vz-image-same'),src:el.querySelector('img')?.src}})()`);
     assert.equal(imported.selected, 'true'); assert(imported.current);
@@ -96,8 +119,9 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     for (const [selector, expected] of [['.vz-input-feeds [data-value="output"]', 'input'], ['.vz-input-tabs [data-value="fake"]', 'another']]) {
       await page.clickAt(selector); await key('ArrowRight', 39);
       const group = selector.includes('feeds') ? '.vz-input-feeds' : '.vz-input-tabs';
-      await page.poll(`document.querySelector('${group} [aria-selected=true]').dataset.value===${JSON.stringify(expected)}`);
+      await page.poll(`document.querySelector('${group} [aria-selected=true]')?.dataset.value===${JSON.stringify(expected)}`);
       await key('ArrowLeft', 37);
+      await page.poll(`document.querySelector('${group} [aria-selected=true]')?.dataset.value===${JSON.stringify(selector.includes('feeds') ? 'output' : 'fake')}`);
     }
     await waitName(NAME);
     await key('Enter', 13); await key(' ', 32);
@@ -106,12 +130,19 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     await page.clickAt('.vz-input-search'); await page.send('Input.insertText', { text: 'feeds-' });
     await feed('input'); await waitName(NAME); await feed('output'); await waitName(NAME);
     assert.equal(await evaluate(`document.querySelector('.vz-input-search').value`), 'feeds-');
-    assert(await evaluate(`location.href===window.feedBefore.url&&${KZ}.state.host()===window.feedBefore.host&&${KZ}.state.currentEntry()?.id===window.feedBefore.current&&document.querySelector('.vz-count').textContent===window.feedBefore.count`));
-    await page.clickAt(option(NAME)); assert.equal(await evaluate(`document.querySelectorAll('.vz-image-tile').length`), 2);
+    assert(await evaluate(`location.href===window.feedBefore.url&&${KZ}.state.host()===window.feedBefore.host&&${KZ}.state.currentEntry()?.id===window.feedBefore.current`));
+    assert.equal(await settledCount(page), countBefore, 'feed switching keeps the settled count');
+    const sameSelectionStart = requests.length;
+    await page.clickAt(option(NAME));
+    await settledCount(page, undefined, { and: `document.querySelectorAll('.vz-image-tile').length===2` });
+    assert.deepEqual(browserByteReads(sameSelectionStart), [], 'same-source selection captures a reference, not browser bytes');
     await feed('input'); await waitName(NAME); assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option(NAME))}).getAttribute('aria-selected')`), 'true');
     await feed('output'); await waitName(NAME); assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option(NAME))}).getAttribute('aria-selected')`), 'true');
     // Narrow geometry uses the real intrinsic footer, plus presentation-only large-count probes.
     const countText = await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent`);
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 270, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().right<=innerWidth+1`);
+    geometryResults.push({ viewport: 270, actualCount: true, ...await checkGeometry() });
     for (const count of [1, 80, 999]) for (const width of [380, 270, 250, 210]) {
       // Typography/allocation probe only: selection behavior is exercised separately.
       await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent=${JSON.stringify(count + ' selected')}`);
@@ -123,6 +154,9 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent=${JSON.stringify(countText)}`);
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 1000, deviceScaleFactor: 1, mobile: false });
     await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().width>300`);
+    const restoredGeometry = await checkGeometry();
+    assert.equal(restoredGeometry.popupWidth, geometryResults[0].popupWidth, 'intrinsic footer sizing does not retain a previous viewport allocation');
+    geometryResults.push({ viewport: 1400, restored: true, ...restoredGeometry });
     // Discard suspension retains this exact root/search/DOM and resumes focus/caret.
     await page.clickAt('.vz-input-search'); await evaluate(`(()=>{const s=document.querySelector('.vz-input-search');s.setSelectionRange(2,4);return true})()`);
     await evaluate(`(async()=>{${KZ}.handles.invoke('variations.close');return true})()`); await page.poll(`!!document.querySelector('.vz-discard')&&!document.querySelector('.vz-input-popover:popover-open')`);
@@ -133,34 +167,38 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     assert(await evaluate(`document.querySelector('.vz-input-feeds [aria-selected=true]').dataset.value==='output'&&document.querySelector('.vz-input-search').value==='feeds-'`));
     await key('Escape', 27); await page.poll(`!document.querySelector('.vz-input-popover')`);
     // Same-source generated selection reaches the actual graph, with no upload request.
-    await page.clickAt('.vz-run');
+    await settledCount(page, undefined, { and: `!document.querySelector('.vz-run').disabled` }); await page.clickAt('.vz-run');
     let jobs = await waitJobs(1); assert.equal(jobs[0].prompt['11'].inputs.image, NAME + ' [output]');
     assert.equal(requests.filter(row => row.method === 'POST' && /\/entries(?:\?|$)/.test(new URL(row.url).pathname)).length, 0);
     assert.equal(fs.readdirSync(E).filter(name => /^upload-\d+\.json$/.test(name)).length, 0, 'same-source output makes no backend upload');
     await page.poll(`!document.querySelector('.vz-panel')`, 8000);
-    // Foreign generated bytes keep their captured output root and existing File/receipt lane.
+    // Foreign generated selection captures its root without reading bytes in the
+    // browser. Run acquires, archives and uploads that reference in the engine.
     await invoke('variations.open', { id: 'fake:' + TARGET }); await addParameter(page, '11.image'); await removeRecordedImage(page, '11.image');
     await openImageAdd(page); await page.clickAt('.vz-input-trigger'); await waitForInputPicker(page);
     await feed('output'); await page.clickAt('.vz-input-tabs [data-value="another"]'); await waitName('feeds-foreign.png');
     const foreignSrc = await evaluate(`document.querySelector(${JSON.stringify(option('feeds-foreign.png') + ' img')}).src`);
-    const expected = hash(Buffer.from(await (await fetch(foreignSrc)).arrayBuffer()));
+    const expected = hash(Buffer.from(await (await fetch(OTHER + '/api/view?' + new URLSearchParams({ filename: 'feeds-foreign.png', type: 'output' }))).arrayBuffer()));
     assert.equal(new URL(foreignSrc).searchParams.get('kind') ?? 'output', 'output');
-    await evaluate(`(()=>{const original=window.fetch;window.restoreForeignRead=()=>window.fetch=original;window.fetch=(...args)=>String(args[0]).includes('/another/entries/feeds-foreign.png/bytes')&&!String(args[0]).includes('intent=')?new Promise(resolve=>window.releaseForeignRead=()=>resolve(original(...args))):original(...args);return true})()`);
+    const foreignSelectionStart = requests.length;
     await page.clickAt(option('feeds-foreign.png'));
-    await page.poll(`typeof window.releaseForeignRead==='function'`);
+    await settledCount(page, '1', { and: `document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')` });
+    assert.deepEqual(browserByteReads(foreignSelectionStart), [], 'foreign selection captures a reference, not browser bytes');
     await feed('input');
-    assert.equal(await evaluate(`document.querySelectorAll('.vz-image-tile').length`), 0);
-    await evaluate(`(()=>{window.releaseForeignRead();window.restoreForeignRead();return true})()`);
-    await page.poll(`document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')`, 15000);
+    await settledCount(page, '1', { and: `document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')` });
     fs.writeFileSync(E + '/foreign-before-run.json', JSON.stringify(await evaluate(`({summary:document.querySelector('.vz-right').textContent,images:[...document.querySelectorAll('.vz-image-tile')].map(el=>({name:el.dataset.imageName,kind:el.dataset.imageKind,text:el.textContent}))})`), null, 2));
     assert(await evaluate(`!!document.querySelector('.vz-input-popover:popover-open')`));
-    await key('Escape', 27); await page.poll(`!document.querySelector('.vz-input-popover')`); await page.clickAt('.vz-run');
+    await key('Escape', 27); await page.poll(`!document.querySelector('.vz-input-popover')`);
+    await settledCount(page, undefined, { and: `!document.querySelector('.vz-run').disabled` }); await page.clickAt('.vz-run');
     jobs = await waitJobs(2);
+    assert.deepEqual(browserByteReads(foreignSelectionStart), [], 'Run acquires the reference in the engine, not the browser');
     const uploaded = jobs[1].prompt['11'].inputs.image;
-    assert.equal(hash(Buffer.from(await (await fetch(FAKE + '/api/view?' + new URLSearchParams({ filename: uploaded, type: 'input' }))).arrayBuffer())), expected);
+    assert.equal(hash(Buffer.from(await (await fetch(FAKE + '/api/view?' + new URLSearchParams({ filename: uploaded.replace(/ \[input\]$/, ''), type: 'input' }))).arrayBuffer())), expected);
     assert.equal(fs.readdirSync(E).filter(name => /^upload-\d+\.json$/.test(name)).length, 1, 'foreign output materializes one actual backend upload');
     await page.poll(`!document.querySelector('.vz-panel')`, 8000);
-    console.log('PASS generated enqueue and foreign output receipt bytes');
+    const foreignArchive = await archivedImage('feeds-foreign.png');
+    assert.equal(foreignArchive.hash, expected, 'Run archives the exact foreign output bytes under the captured root');
+    console.log('PASS generated enqueue, zero browser acquisition, foreign output archive and uploaded bytes');
     const currentTarget = 'feeds-output-current.png';
     const outputGraph = { ...graph, '11': { ...graph['11'], inputs: { image: NAME + ' [output]' } } };
     assert((await control(FAKE, { publish: [{ name: currentTarget, fixture: 'flux-lora.png', graph: outputGraph }] })).ok);
@@ -168,14 +206,14 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     await invoke('variations.open', { id: 'fake:' + currentTarget }); await addParameter(page, '11.image');
     await openImageAdd(page); await page.clickAt('.vz-input-trigger'); await waitForInputPicker(page); await feed('output'); await waitName(NAME);
     assert(await evaluate(`!!document.querySelector(${JSON.stringify(option(NAME) + ' .vz-image-same')})`));
-    assert.equal(await evaluate(`document.querySelector('.vz-count').textContent`), '0');
+    await settledCount(page, '0');
     await page.clickAt(option(NAME)); await page.clickAt(option(NAME));
-    assert.equal(await evaluate(`document.querySelector('.vz-count').textContent`), '0', 'reselected concrete current output remains the unchanged tuple');
+    await settledCount(page, '0', { and: `document.querySelector(${JSON.stringify(option(NAME))})?.getAttribute('aria-selected')==='true'` });
     await feed('input'); await waitName(NAME);
     assert(!await evaluate(`!!document.querySelector(${JSON.stringify(option(NAME) + ' .vz-image-same')})`));
     await key('Escape', 27); await page.clickAt('.vz-current-image');
-    assert.equal(await evaluate(`document.querySelector('.vz-count').textContent`), '1');
-    await page.clickAt('.vz-run'); jobs = await waitJobs(3);
+    await settledCount(page, '1');
+    await settledCount(page, undefined, { and: `!document.querySelector('.vz-run').disabled` }); await page.clickAt('.vz-run'); jobs = await waitJobs(3);
     assert.equal(jobs[2].prompt['11'].inputs.image, currentTarget + ' [output]', 'Current image remains target-relative, separate from the concrete current output');
     assert.equal(fs.readdirSync(E).filter(name => /^upload-\d+\.json$/.test(name)).length, 1);
     await page.poll(`!document.querySelector('.vz-panel')`, 8000);
@@ -224,7 +262,7 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     if (await evaluate(`!!document.querySelector('.vz-discard')`)) await page.clickAt('.vz-discard-confirm');
     await page.poll(`!document.querySelector('.vz-panel')`);
     assert.deepEqual(errors, []);
-    fs.writeFileSync(E + '/feeds-proof.json', JSON.stringify({ bytes, geometryResults, jobs, requests: requests.filter(row => /catalogue=images-v1|kind=output|\/entries$/.test(row.url)) }, null, 2));
-    console.log('PASS boxed tabs, root thumbnails, retained set/query/context, scoped keyboard, narrow geometry, suspend/resume, generated enqueue zero uploads, foreign output receipt bytes');
+    fs.writeFileSync(E + '/feeds-proof.json', JSON.stringify({ bytes, geometryResults, foreignArchive, jobs, requests: requests.filter(row => /catalogue=images-v1|kind=output|\/entries$/.test(row.url)) }, null, 2));
+    console.log('PASS boxed tabs, root thumbnails, retained set/query/context, scoped keyboard, narrow geometry, suspend/resume, generated enqueue zero uploads, foreign output archived/uploaded by engine at Run');
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

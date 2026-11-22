@@ -1,6 +1,6 @@
 // Pure presentation geometry. Admission and native lifetimes remain with the
 // shared display owner; neither velocity nor a band is another scheduler.
-export const LOOKAHEAD_TILES = 15;
+export const LOOKAHEAD_TILES = 45;
 export const LOOKAHEAD_SECONDS = 0.5;
 export const MAX_LOOKAHEAD_TILES = 90;
 export const VELOCITY_IDLE_MS = 300;
