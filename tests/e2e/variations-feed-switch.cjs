@@ -67,18 +67,18 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   const geometryProbe = `(()=>{
     const popup=document.querySelector('.vz-input-popover'),foot=popup.querySelector('.vz-input-summary'),count=foot.querySelector('[role=status]'),group=foot.querySelector('.tabs');
     const source=popup.querySelector('.vz-input-tabs .tabs-tab'),button=group.querySelector('.tabs-tab');
-    const a=count.getBoundingClientRect(),b=group.getBoundingClientRect(),s=getComputedStyle(source),t=getComputedStyle(button),f=foot.getBoundingClientRect(),p=getComputedStyle(popup);
-    const chrome=['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth'].reduce((sum,k)=>sum+parseFloat(p[k]),0);
-    const floor=a.width+b.width+parseFloat(getComputedStyle(foot).columnGap)+chrome;
+    const a=count.getBoundingClientRect(),b=group.getBoundingClientRect(),s=getComputedStyle(source),t=getComputedStyle(button),f=foot.getBoundingClientRect(),p=popup.getBoundingClientRect();
+    const box=el=>{const {x,y,width,height}=el.getBoundingClientRect();return [x,y,width,height]};
     return{center:Math.abs((a.top+a.bottom-b.top-b.bottom)/2),overlap:a.right>b.left,
-      contained:foot.scrollWidth<=foot.clientWidth+1||getComputedStyle(foot).overflowX==='auto',
-      popupWidth:popup.getBoundingClientRect().width,floor,minimum:Math.min(floor,innerWidth-8),
-      height:[source.offsetHeight,button.offsetHeight],tokens:['paddingTop','paddingBottom','paddingLeft','paddingRight','borderWidth','borderRadius','fontSize','lineHeight'].map(k=>[s[k],t[k]]),width:f.width};
+      contained:p.left>=0&&p.right<=innerWidth+1&&p.top>=0&&p.bottom<=innerHeight+1&&a.width>0&&a.left>=f.left&&b.right<=f.right+1,
+      hits:[...group.querySelectorAll('[role=tab]')].map(tab=>{const r=tab.getBoundingClientRect();return document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2)?.closest('[role=tab]')===tab}),
+      slots:[popup,foot,count,group,foot.querySelector('.vz-input-status')].map(box),
+      height:[source.offsetHeight,button.offsetHeight],tokens:['paddingTop','paddingBottom','paddingLeft','paddingRight','borderWidth','borderRadius','fontSize','lineHeight'].map(k=>[s[k],t[k]])};
   })()`;
   const checkGeometry = async () => {
-    await page.poll(`(()=>{const data=${geometryProbe};return data.popupWidth+1>=data.minimum})()`);
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
     const data=await evaluate(geometryProbe); assert(data.center < 1); assert(!data.overlap); assert(data.contained);
-    assert(data.popupWidth+1>=data.minimum); assert.equal(data.height[0],data.height[1]);
+    assert.deepEqual(data.hits,[true,true]); assert.equal(data.height[0],data.height[1]);
     for(const [a,b] of data.tokens)assert.equal(a,b); return data;
   };
   try {
@@ -138,24 +138,30 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     assert.deepEqual(browserByteReads(sameSelectionStart), [], 'same-source selection captures a reference, not browser bytes');
     await feed('input'); await waitName(NAME); assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option(NAME))}).getAttribute('aria-selected')`), 'true');
     await feed('output'); await waitName(NAME); assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option(NAME))}).getAttribute('aria-selected')`), 'true');
-    // Narrow geometry uses the real intrinsic footer, plus presentation-only large-count probes.
-    const countText = await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent`);
+    // Narrow geometry retains the feed's hit targets; only the count may ellipsize.
+    const countSelector = '.vz-input-summary .vz-input-count';
+    const countText = await evaluate(`document.querySelector('${countSelector}').textContent`);
     await page.send('Emulation.setDeviceMetricsOverride', { width: 270, height: 1000, deviceScaleFactor: 1, mobile: false });
     await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().right<=innerWidth+1`);
     geometryResults.push({ viewport: 270, actualCount: true, ...await checkGeometry() });
-    for (const count of [1, 80, 999]) for (const width of [380, 270, 250, 210]) {
-      // Typography/allocation probe only: selection behavior is exercised separately.
-      await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent=${JSON.stringify(count + ' selected')}`);
+    for (const width of [380, 270, 250, 210]) {
       await page.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false });
       await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().right<=innerWidth+1`);
-      geometryResults.push({ count, viewport: width, ...await checkGeometry() });
-      if (count === 1 && width === 250) await shot('feeds-narrow');
+      const allocated = await checkGeometry();
+      for (const count of ['', '1 selected', '80 selected', '999 selected', `${'9'.repeat(40)} selected in listing; ${'9'.repeat(40)} in image set.`]) {
+        // Typography/allocation only; the real selection path is covered separately.
+        await evaluate(`document.querySelector('${countSelector}').textContent=${JSON.stringify(count)}`);
+        const data = await checkGeometry();
+        assert.deepEqual(data.slots, allocated.slots, `count text must not allocate layout at ${width}px`);
+        geometryResults.push({ count, viewport: width, ...data });
+      }
+      await evaluate(`document.querySelector('${countSelector}').textContent=${JSON.stringify(countText)}`);
+      if (width === 250) await shot('feeds-narrow');
     }
-    await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent=${JSON.stringify(countText)}`);
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 1000, deviceScaleFactor: 1, mobile: false });
     await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().width>300`);
     const restoredGeometry = await checkGeometry();
-    assert.equal(restoredGeometry.popupWidth, geometryResults[0].popupWidth, 'intrinsic footer sizing does not retain a previous viewport allocation');
+    assert.equal(restoredGeometry.slots[0][2], geometryResults[0].slots[0][2], 'restored viewport does not retain a narrow allocation');
     geometryResults.push({ viewport: 1400, restored: true, ...restoredGeometry });
     // Discard suspension retains this exact root/search/DOM and resumes focus/caret.
     await page.clickAt('.vz-input-search'); await evaluate(`(()=>{const s=document.querySelector('.vz-input-search');s.setSelectionRange(2,4);return true})()`);

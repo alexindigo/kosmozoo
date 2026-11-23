@@ -1904,9 +1904,14 @@ trigger and receives preferred-size/application capabilities from its child;
 neither component reads the other's DOM. Passive ancestor-scroll and resize
 notifications coalesce into one animation frame and are removed on close or
 suspension. Popup/list resizing cannot schedule placement, and placement never
-writes scroll position. Suspension retains geometry and widget identity while
-interaction waits for the resumed placement frame. The search stays intrinsic
-and the existing list consumes its bounded viewport. The popup is inert until
+writes scroll position. The preferred size reads only allocated toolbar/footer
+bands and the square-grid request. The ComfyUI and Pexels count is exact,
+tabular and single-line; count, search and activity/error text keep their slots
+across content changes. Full text remains in the status content and its tooltip.
+Narrow layouts shorten text without displacing the feed controls. Selection
+does not request placement, and neither it nor transient status changes tile
+geometry. Suspension retains geometry and widget identity while interaction
+waits for the resumed placement frame. The list consumes its bounded viewport. The popup is inert until
 its placement-ready class is committed; its own lifetime gates both first focus
 and retained focus/caret restoration until then. Popup readiness, thumbnail decode
 visibility and unavailable current markers use shared class bindings; measured

@@ -42,7 +42,9 @@ module.exports = async ({ cdp, check }) => {
   try {
     await open();
     assert.deepEqual(await cdp.evaluate("[...document.querySelectorAll('.vz-input-tabs [role=tab]')].map(el=>el.textContent)"), ['fake', 'another']);
-    const placement = await cdp.evaluate("(()=>{window.__sourcePopup=document.querySelector('.vz-input-popover');const r=window.__sourcePopup.getBoundingClientRect();return [r.x,r.y,r.width,r.height]})()");
+    const geometryOf = `(()=>{const p=document.querySelector('.vz-input-popover');return [p,...p.querySelectorAll('.vz-input-list,.vz-input-toolbar,.vz-input-summary,.vz-input-count,.vz-input-status')].map(el=>{const {x,y,width,height}=el.getBoundingClientRect();return [x,y,width,height]})})()`;
+    await cdp.evaluate("window.__sourcePopup=document.querySelector('.vz-input-popover')");
+    const placement = await cdp.evaluate(geometryOf);
     await capture('source-tabs-target');
     await cdp.evaluate(`window.__tabsFetch=window.fetch;window.__listMode='fail';window.fetch=(...args)=>{
       const url=String(args[0]);
@@ -56,15 +58,18 @@ module.exports = async ({ cdp, check }) => {
     await cdp.poll("document.querySelector('.vz-input-failure')?.hidden===false");
     assert.match(await cdp.evaluate("document.querySelector('.vz-input-failure [role=status]').textContent"), /Cannot list another's imported images:.*503/);
     assert(await cdp.evaluate("document.querySelector('.vz-input-failure [role=status]').title.includes('503')"));
+    assert.deepEqual(await cdp.evaluate(geometryOf), placement, 'error text does not change any picker allocation');
     await capture('source-tabs-list-failed');
     await cdp.evaluate("window.__listMode='pending'");
     await cdp.clickAt('.vz-input-failure .vz-thumbnail-retry');
     await cdp.poll("document.querySelector('.vz-input-activity')?.textContent==='Loading imported images from another…'");
+    assert.deepEqual(await cdp.evaluate(geometryOf), placement, 'pending text does not change any picker allocation');
     assert(await cdp.evaluate(`(()=>{const footer=document.querySelector('.vz-input-summary'),count=footer.firstElementChild.getBoundingClientRect(),activity=footer.querySelector('.vz-input-activity').getBoundingClientRect(),tabs=footer.querySelector('.vz-input-feeds').getBoundingClientRect(),popup=document.querySelector('.vz-input-popover').getBoundingClientRect();return count.width>=100&&count.height<=32&&activity.top>=Math.max(count.bottom,tabs.bottom)&&activity.bottom<=popup.bottom&&popup.bottom<=innerHeight})()`), 'pending activity owns a full-width row without crushing the count or escaping the viewport');
     await capture('source-tabs-list-pending');
     await cdp.evaluate("window.__listMode='ready';window.__releaseList()");
     await cdp.poll("!!document.querySelector('[data-input-name=" + JSON.stringify('remote-only.png') + "]')");
-    assert.deepEqual(await cdp.evaluate("(()=>{const popup=document.querySelector('.vz-input-popover'),r=popup.getBoundingClientRect();if(popup!==window.__sourcePopup)throw new Error('Popup replaced');return[r.x,r.y,r.width,r.height]})()"), placement);
+    assert(await cdp.evaluate("document.querySelector('.vz-input-popover')===window.__sourcePopup"));
+    assert.deepEqual(await cdp.evaluate(geometryOf), placement, 'retiring activity keeps the same allocation');
     assert.equal(await cdp.evaluate("document.querySelector('.vz-input-popover').matches(':popover-open')"), true);
     await cdp.clickAt('.vz-input-search');
     await cdp.send('Input.insertText', { text: 'remote-only' });

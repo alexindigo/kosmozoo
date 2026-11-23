@@ -82,8 +82,6 @@ export function InputPicker(props) {
       if (requestPlacement === schedule) requestPlacement = () => {};
     });
   });
-  // The caller supplies presentation invalidation as data, never a DOM node.
-  createEffect(() => { props.positionRevision; requestPlacement(); });
   createEffect(() => { if (open()) onCleanup(props.registerPopup(close)); });
   return <div class="vz-input-picker" ref={root}>
     <ImageAction class="select-trigger control-size-md vz-input-trigger" ref={trigger}
@@ -95,7 +93,6 @@ export function InputPicker(props) {
         judgments={judgments()} onJudgment={name => setJudgments(value => ({ ...value, [name]: !value[name] }))}
         itemLabel={name => props.itemLabel?.(source(), name) ?? name}
         onMore={() => props.onMore?.(source(), resourceRoot(), search())}
-        onGeometry={() => requestPlacement()}
         catalogue={catalogue()} onRetrySource={() => props.onRetrySource(source(), resourceRoot(), search())}
         sources={props.sources} source={source()} onSource={setActiveSource} registerTabKeys={props.registerTabKeys}
          state={name => props.inputState(source(), name, resourceRoot())}
@@ -103,13 +100,13 @@ export function InputPicker(props) {
         current={props.current != null && sameOrigin(source(), props.sources[0]) && resourceRoot() === props.currentRoot ? props.current : null}
         thumbnail={name => props.thumbnail(source(), name, resourceRoot())} registerThumbnail={props.registerThumbnail}
         full={name => (props.fullImage ?? props.thumbnail)(source(), name, resourceRoot())} peekTarget={props.peekTarget}
-        onToggle={name => { props.onToggle(source(), name, resourceRoot()); requestPlacement(); }} rememberFocus={props.rememberFocus} registerSurface={registerSurface} />
+         onToggle={name => props.onToggle(source(), name, resourceRoot())} rememberFocus={props.rememberFocus} registerSurface={registerSurface} />
     </Show>
   </div>;
 }
 
 function InputOptions(props) {
-  let panel, search, scrollElement, summary, tabs;
+  let panel, search, scrollElement, summary, toolbar, tabs;
   const sourceLabel = () => props.source.label ?? props.source.source;
   const activity = () => props.catalogue.appending ? `Loading more ${props.noun}…`
     : props.remoteSearch && props.query().trim() ? `Searching ${sourceLabel()} for "${props.query().trim()}"…`
@@ -145,6 +142,7 @@ function InputOptions(props) {
   const filtered = createMemo(() => props.remoteSearch ? files() : files().filter(name => name.toLowerCase().includes(props.query().toLowerCase())));
   const membership = createMemo(() => new Set(filtered()));
   const selectedCount = createMemo(() => props.selection ? [...props.selection].filter(name => membership().has(name)).length : filtered().filter(selected).length);
+  const countText = () => props.totalSelected !== undefined ? variationProblem("picker-selection", { phase: "acquisition", parameter: { label: props.parameterLabel ?? "this input" }, numbers: { visible: selectedCount(), total: props.totalSelected } }).message : `${selectedCount()} selected in this listing`;
   const rows = createMemo(() => Array.from({ length: Math.ceil(filtered().length / columns()) }, (_, row) =>
     filtered().slice(row * columns(), (row + 1) * columns())));
   const [motion, setMotion] = createSignal(null);
@@ -176,7 +174,6 @@ function InputOptions(props) {
   // A remote catalogue's context already names its search; appended pages keep
   // the reader's place instead of returning to the top.
   createEffect(() => { props.context; if (!props.remoteSearch) filtered(); setPendingFocus(null); setActive(0); virtualizer.scrollToOffset(0); });
-  createEffect(() => { selectedCount(); props.onGeometry(); });
   // Paged catalogues ask for more once the mounted window nears the end.
   createEffect(() => {
     const mounted = virtualizer.getVirtualItems(), last = mounted.at(-1)?.index ?? -1;
@@ -210,12 +207,16 @@ function InputOptions(props) {
         const style = getComputedStyle(panel), list = getComputedStyle(scrollElement);
         const horizontalChrome = ["paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"].reduce((sum, key) => sum + (parseFloat(style[key]) || 0), 0);
         const preferredGridWidth = Number(style.getPropertyValue("--vz-input-preferred-columns")) * (TILE_SIZE + GAP) - GAP;
-        // The footer owns an intrinsic count/feed track, independent of the
-        // popup's allocation. Its scroll width also survives viewport clipping.
-        const width = Math.max(preferredGridWidth + scrollElement.offsetWidth - scrollElement.clientWidth, summary.scrollWidth) + horizontalChrome, listHeight = parseFloat(list.maxHeight);
+        // Preferred width and height consume only the grid and allocated chrome.
+        // Text is rendered inside those allocations, never measured for placement.
+        const chromeWidth = parseFloat(style.getPropertyValue("--vz-input-chrome-width"));
+        const width = Math.max(preferredGridWidth + scrollElement.offsetWidth - scrollElement.clientWidth, chromeWidth) + horizontalChrome;
+        const listHeight = parseFloat(list.maxHeight);
         if (!Number.isFinite(width) || !Number.isFinite(listHeight)) return null;
-        const chrome = search.getBoundingClientRect().height + summary.getBoundingClientRect().height + (tabs?.getBoundingClientRect().height ?? 0) + (parseFloat(style.rowGap) || 0) * (tabs ? 2 : 1) + ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth", "rowGap"]
-          .reduce((sum, key) => sum + (parseFloat(style[key]) || 0), 0);
+        const bands = [tabs, toolbar, summary].filter(Boolean);
+        const chrome = bands.reduce((height, band) => height + band.getBoundingClientRect().height, 0)
+          + bands.length * (parseFloat(style.rowGap) || 0)
+          + ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"].reduce((sum, key) => sum + (parseFloat(style[key]) || 0), 0);
         return { width, height: chrome + listHeight, minHeight: chrome + TILE_SIZE };
       },
       place(value) { setPlacement(value); setPlaced(!!value); setScroll(value ? scrollElement : null); },
@@ -259,7 +260,7 @@ function InputOptions(props) {
           registerKeys={props.registerTabKeys} rememberFocus={rememberFocus} />
       </div>
     </Show>
-    <div class="vz-input-toolbar">
+    <div ref={toolbar} class="vz-input-toolbar">
       <Show when={props.roots}><div class="vz-input-filters" role="group" aria-label="Judgment filters">
         <For each={pickerJudgments}>{filter => <IconButton chrome size="md" variant={`plain vz-input-filter is-${filter.name}`}
           active={!!props.judgments[filter.name]} disabled={props.resourceRoot !== "output"}
@@ -320,23 +321,25 @@ function InputOptions(props) {
           }</For>
         </div>
       </Show>
-      <ProblemFeedback problems={props.catalogue.notices ?? []} />
-      <div class="vz-input-status vz-input-failure" hidden={!props.catalogue.error}>
-        <SingleLineText role="status" value={props.catalogue.error ?? ""} hint={props.catalogue.error} />
-        <button type="button" class="vz-thumbnail-retry" onClick={props.onRetrySource}>Retry</button>
-      </div>
-      <Show when={!filtered().length && !props.catalogue.pending && !props.catalogue.error}><p class="vz-image-empty">{
+      <div class="vz-input-notices"><ProblemFeedback problems={props.catalogue.notices ?? []} /></div>
+      <Show when={!filtered().length && !props.catalogue.pending && !props.catalogue.error}><SingleLineText class="vz-image-empty" value={
         props.resourceRoot === "output" && pickerJudgments.some(filter => props.judgments[filter.name]) ? "No images match the selected filters"
         : props.catalogue.searchOnly ? `Search to find ${props.noun} on ${sourceLabel()}.`
-        : (props.remoteSearch ? props.query().trim() : files().length) ? `No ${props.noun} match "${props.query().trim()}".` : `No ${props.noun} available.`}</p></Show>
+        : (props.remoteSearch ? props.query().trim() : files().length) ? `No ${props.noun} match "${props.query().trim()}".` : `No ${props.noun} available.`} /></Show>
     </div>
     </div>
     <div ref={summary} class="vz-input-summary">
-      <span role="status">{props.totalSelected !== undefined ? variationProblem("picker-selection", { phase: "acquisition", parameter: { label: props.parameterLabel ?? "this input" }, numbers: { visible: selectedCount(), total: props.totalSelected } }).message : `${selectedCount()} selected in this listing`}</span>
-      <Show when={props.catalogue.pending}><SingleLineText class="vz-input-activity" role="status" value={activity()} /></Show>
+      <SingleLineText class="vz-input-count" role="status" value={countText()} />
       <Show when={props.roots}><div class="vz-input-feeds"><Tabs label="Image feed" options={props.roots.map(root => ({ ...root, id: `${props.id}-feed-${root.value}` }))}
         value={props.resourceRoot} panelId={`${props.id}-source-panel`} onChange={props.onRoot}
-        registerKeys={capability => props.registerTabKeys(capability, "feed")} rememberFocus={rememberFocus} /></div></Show>
+         registerKeys={capability => props.registerTabKeys(capability, "feed")} rememberFocus={rememberFocus} /></div></Show>
+      <div class="vz-input-status control-size-md">
+        <Show when={props.catalogue.pending}><SingleLineText class="vz-input-activity" role="status" value={activity()} /></Show>
+        <div class="vz-input-failure" hidden={!props.catalogue.error}>
+          <SingleLineText role="status" value={props.catalogue.error ?? ""} />
+          <button type="button" class="vz-thumbnail-retry" onClick={props.onRetrySource}>Retry</button>
+        </div>
+      </div>
     </div>
   </div>;
 }

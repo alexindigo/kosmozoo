@@ -49,7 +49,7 @@ export function ImageSetPanel(props) {
         <Show when={props.sources.length}><InputPicker label="ComfyUI images" totalSelected={props.totalSelected ?? row().items.length + row().acquiring} parameterLabel={row().label} roots={COMFY_ROOTS} noun={root => `${root === "output" ? "generated" : "imported"} images`}
           sources={props.sources} sourceInputs={props.sourceInputs} inputState={props.inputState} inputSelection={props.inputSelection}
           onSource={props.onSource} onRetrySource={props.onRetrySource} registerTabKeys={props.registerTabKeys}
-          current={row().current} currentRoot={row().currentRoot ?? (row().fromOutput ? "output" : "input")} positionRevision={row().images} thumbnail={props.inputThumbnail} registerThumbnail={props.registerThumbnail}
+          current={row().current} currentRoot={row().currentRoot ?? (row().fromOutput ? "output" : "input")} thumbnail={props.inputThumbnail} registerThumbnail={props.registerThumbnail}
           onToggle={props.onToggleInput} peekTarget={props.peekTarget}
           registerPopup={props.registerPopup} registerEditor={props.registerEditor} rememberFocus={props.rememberFocus} /></Show>
         <input type="file" ref={fileInput} class="vz-imgfilespick" hidden multiple accept="image/*" onChange={e => {
@@ -68,7 +68,7 @@ export function ImageSetPanel(props) {
             inputState={(service, photo) => props.pexels.state(service, photo)} itemLabel={props.pexels.label}
             onSource={(service, _root, query) => props.pexels.request(service, query)} onMore={(service, _root, query) => props.pexels.more(service, query)}
             onRetrySource={(service, _root, query) => props.pexels.retry(service, query)} registerTabKeys={props.registerTabKeys}
-            positionRevision={row().images} thumbnail={(service, photo) => props.pexels.thumbnail(service, photo)} registerThumbnail={props.registerThumbnail}
+            thumbnail={(service, photo) => props.pexels.thumbnail(service, photo)} registerThumbnail={props.registerThumbnail}
             onToggle={(service, photo) => props.pexels.toggle(service, photo)}
             fullImage={(service, photo) => props.pexels.image(service, photo)} peekTarget={props.peekTarget}
             registerPopup={props.registerPopup} registerEditor={props.registerEditor} rememberFocus={props.rememberFocus} />
