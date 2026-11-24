@@ -35,8 +35,9 @@ function numericRow(row) {
   return row;
 }
 
-function prepare(db, sql) {
+function prepare(db, sql, { rawJson = false } = {}) {
   const statement = db.prepare(sql);
+  if (rawJson) statement.disableParseJson();
   return {
     run: (...args) => statement.run(...args),
     get: (...args) => numericRow(statement.get(...args)),
@@ -271,7 +272,14 @@ MIGRATIONS.push(db => db.transaction(() => {
 // The registry is prepared eagerly in open right after the migrations.
 const STATEMENTS = {
   variationGet: "SELECT * FROM variation_run WHERE id = ?",
-  variationList: `SELECT id,created_at,format,summary_json,capture_state,outcome,planned_count,submitted_count,total_count,updated_at FROM variation_run
+  variationList: `SELECT id,created_at,format,summary_json,capture_state,outcome,planned_count,submitted_count,total_count,updated_at,
+    CASE WHEN json_valid(recipe_json) THEN recipe_json -> '$.destination' END AS destination_json,
+    (SELECT json_group_array(json(ordered.origin)) FROM (
+      SELECT t.value -> '$.origin' AS origin
+      FROM json_each(CASE WHEN json_valid(targets_json) THEN targets_json END) t
+      WHERE t.type = 'object' ORDER BY t.key
+    ) ordered) AS target_origins_json
+    FROM variation_run
     WHERE deleted_at IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC,id DESC LIMIT ?`,
   variationBegin: `INSERT INTO variation_run(id,created_at,format,recipe_json,targets_json,summary_json,capture_state,updated_at)
     VALUES(?,?,?,?,?,?,'preparing',?)`,
@@ -459,7 +467,7 @@ export class Store {
       s.#db.exec("PRAGMA foreign_keys = ON");
       s.#runMigrations();
       s.#q = Object.fromEntries(
-        Object.entries(STATEMENTS).map(([k, sql]) => [k, prepare(s.#db, sql)]),
+        Object.entries(STATEMENTS).map(([k, sql]) => [k, prepare(s.#db, sql, { rawJson: k === "variationList" })]),
       );
       await s.#foldV7(settings);
       // After every boot-time row writer (migrations and the legacy fold).

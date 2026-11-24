@@ -25,6 +25,18 @@ Deno.test("history date headers retain older years and calendar-day boundaries",
   assertEquals(historyDay(new Date(2026, 10, 19, 23, 59).getTime(), now), "Yesterday");
   assertEquals(historyDay(new Date(2026, 10, 18).getTime(), now), "Wed");
 });
+Deno.test("history option exposes the full saved source label without changing the recall caption", () => {
+  const a = entry(), unknown = historyPresentation(a).option;
+  assertEquals(unknown.sourceLabel, "Host unknown");
+  assert(unknown.name.includes("Host unknown"));
+  a.summary.destinationSources = [];
+  assertEquals(historyPresentation(a).option.sourceLabel, "Host unknown");
+  a.summary.destinationSources = ["acropolis", "historical-render-box-with-a-long-name"];
+  const option = historyPresentation(a).option;
+  assertEquals(option.sourceLabel, "acropolis, historical-render-box-with-a-long-name");
+  assert(option.name.includes(option.sourceLabel));
+  assertEquals(option.caption, unknown.caption);
+});
 Deno.test("history outcomes never present planned work as queued", () => {
   const a = entry();
   for (const [state, effects, text, tone] of [

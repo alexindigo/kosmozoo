@@ -1650,10 +1650,15 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vh-compact > .vz-thumbnail img { object-fit: cover; }
 .vh-option-text { display: grid; gap: 3px; min-width: 0; }
 .vh-option-head, .vh-option-detail { display: flex; gap: 12px; align-items: center; min-width: 0; }
-.vh-option-target { display: flex; gap: 5px; align-items: center; min-width: 0; flex: 1; font-size: 13px; }
-.vh-filename { display: flex; min-width: 0; white-space: nowrap; }
+.vh-option-target, .vh-option-filenames { display: flex; gap: 5px; align-items: center; min-width: 0; }
+.vh-option-target { flex: 1; font-size: 13px; }
+.vh-option-source { flex: 0 0 auto; max-inline-size: 45%; box-sizing: border-box; padding-inline: 6px;
+  border: 1px solid var(--border-strong); border-radius: 999px; background: var(--focused-background);
+  color: var(--foreground); font-size: 11px; }
+.vh-filename { display: flex; min-width: 0; overflow: hidden; white-space: nowrap; }
 .vh-filename > span:first-child { overflow: hidden; text-overflow: ellipsis; }
-.vh-filename > span:last-child { flex: 0 0 auto; }
+/* If even the filename tail is too wide, elide its start before its extension. */
+.vh-filename > span:last-child { flex: 0 0 auto; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .vh-target-count { flex: 0 0 auto; font-size: 12px; color: var(--foreground-mid); }
 .vh-option-head time { flex: 0 0 auto; color: var(--foreground-mid); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .vh-option-outcome { display: inline-flex; gap: 6px; flex: 0 0 auto; white-space: nowrap; color: var(--foreground-mid); }

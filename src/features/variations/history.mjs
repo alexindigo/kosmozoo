@@ -29,6 +29,14 @@ function sort(value) {
 const digest = value => sha256(new TextEncoder().encode(canonical(value)));
 const throwInspection = r => { if (r.error) throw Object.assign(fail(r.error, r.status), { problem: r.problem }); return r; };
 
+// The Run destination: explicit at capture, else (older captures) the target's own origin.
+const capturedDestination = (destination, legacyOrigin) => destination ?? legacyOrigin();
+function destinationSources(row) {
+  const explicit = data(row.destination_json);
+  const destinations = capturedDestination(explicit == null ? explicit : [explicit], () => data(row.target_origins_json));
+  return [...new Set(destinations.filter(validOrigin).map(origin => origin.source))];
+}
+
 export function historySummary(recipe, targets, resources = []) {
   const byId = new Map(resources.map(r => [r.id, r]));
   const parameters = [];
@@ -57,8 +65,7 @@ export function makeVariationHistory(app, { pexels } = {}) {
     if (!app.backings.accepting() || !token || !validOrigin(target.origin) || !sameOrigin(target.origin, origin) || !app.backings.isCurrent(token)) throw reject("source-retired", { target: targetContext(target), source: target.host }, 412);
     return { token, origin };
   };
-  // The Run destination: explicit at capture, else (older captures) the target's own source.
-  const destinationOf = (row, targetIndex) => captured(row).destination ?? data(row.targets_json)[targetIndex]?.origin;
+  const destinationOf = (row, targetIndex) => capturedDestination(captured(row).destination, () => data(row.targets_json)[targetIndex]?.origin);
   const currentDestination = destination => {
     const token = app.backings.capture(destination?.source), origin = sourceOrigin(destination?.source, app.backings.source(destination?.source));
     if (!app.backings.accepting() || !token || !sameOrigin(destination, origin) || !app.backings.isCurrent(token)) throw reject("source-retired", { source: destination?.source }, 412);
@@ -319,7 +326,7 @@ export function makeVariationHistory(app, { pexels } = {}) {
         targets: row.snapshot_json ? data(row.snapshot_json).targets : data(row.targets_json),
         resources: row.snapshot_json ? data(row.snapshot_json).resources : store.variationResources(id).map(r => ({ ...data(r.descriptor_json), hash: r.hash })) };
     },
-    summary: row => summaryOf(row),
+    summary: row => ({ ...summaryOf(row), destinationSources: destinationSources(row) }),
     async uploadBytes(id, resourceId, bytes) {
       const row = record(id), ref = store.variationResource(id, resourceId);
       if (!ref || data(ref.descriptor_json).kind !== "upload") throw reject("history-request", { runId: id, field: resourceId, detail: "Image upload is not part of this capture" }, 410);

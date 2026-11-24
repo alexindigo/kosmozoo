@@ -34,6 +34,7 @@ function outcomeOf(entry) {
 }
 export function historyOption(entry, { now = Date.now(), entries = [] } = {}) {
   const summary = entry.summary ?? {}, targets = summary.targets ?? [], changes = changedValues(summary.parameters ?? []);
+  const sourceLabel = summary.destinationSources?.join(", ") || "Host unknown";
   const peers = entries.filter(other => minuteKey(other.createdAt) === minuteKey(entry.createdAt));
   const seconds = peers.length > 1;
   const fractional = seconds && peers.some(other => other !== entry && other.createdAt !== entry.createdAt && Math.floor(other.createdAt / 1000) === Math.floor(entry.createdAt / 1000));
@@ -41,9 +42,9 @@ export function historyOption(entry, { now = Date.now(), entries = [] } = {}) {
   const day = historyDay(entry.createdAt, now), target = targets[0] ?? "Unknown image", extraTargets = Math.max(0, targets.length - 1);
   const fullTime = date(entry.createdAt, { year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", ...(fractional ? { fractionalSecondDigits: 3 } : {}) });
   const outcome = outcomeOf(entry), values = changes.map(p => `${p.label} ${p.value}`);
-  return { target, extraTargets, day, dayKey: dayKey(entry.createdAt), time, fullTime, datetime: datetime(entry.createdAt), changes, ...outcome,
+  return { target, extraTargets, sourceLabel, day, dayKey: dayKey(entry.createdAt), time, fullTime, datetime: datetime(entry.createdAt), changes, ...outcome,
     // Exact filenames remain in the accessible name; only the visual name truncates.
-    name: [targets.join(", ") || target, fullTime, ...values, outcome.outcome, outcome.count].filter(Boolean).join(", "),
+    name: [targets.join(", ") || target, sourceLabel, fullTime, ...values, outcome.outcome, outcome.count].filter(Boolean).join(", "),
     caption: [`${day} ${time}`, `${target}${extraTargets ? ` +${extraTargets}` : ""}`, values[0]].filter(Boolean).join("  ") };
 }
 export function historyFull(entry) {

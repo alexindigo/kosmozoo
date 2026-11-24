@@ -81,8 +81,9 @@ export function HistoryEntry(props) {
     <Thumbnail src={props.thumbnail({ runId: props.entry.id, resourceId: "target-0" })} name={presentation().option.target}
       decorative lazy register={props.registerThumbnail} />
     <div class="vh-option-text">
-      <div class="vh-option-head"><span class="vh-option-target" title={presentation().option.target}><MiddleFilename value={presentation().option.target} />
+      <div class="vh-option-head"><span class="vh-option-target"><span class="vh-option-filenames" title={presentation().option.target}><MiddleFilename value={presentation().option.target} />
         <Show when={presentation().option.extraTargets}><span class="vh-target-count">+{presentation().option.extraTargets}</span></Show></span>
+        <SingleLineText class="vh-option-source" value={presentation().option.sourceLabel} /></span>
         <time dateTime={presentation().option.datetime} title={presentation().option.fullTime}>{presentation().option.time}</time></div>
       <div class="vh-option-detail"><HistoryChanges changes={presentation().option.changes} />
         <span class="vh-option-outcome"><Show when={!props.recalling} fallback={<span class="vz-submit-spinner" aria-label="Recalling saved run" />}>

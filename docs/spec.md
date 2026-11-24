@@ -559,6 +559,11 @@ outside the acknowledgement. Legacy Run requests remain compatible.
 | 12 | `/history/<id>` | DELETE | Idempotent tombstone from history, retaining open-draft/admitted-work pins. Never deletes source images, jobs or judgments. |
 | 13 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. No archive, history row, upload or enqueue. |
 
+List items add `summary.destinationSources`: the captured explicit Run destination's
+name, or distinct captured target-origin names in cohort order for legacy Runs.
+The array is empty when no destination can be recovered. No snapshot read, live
+source lookup or saved-data migration is needed.
+
 Every upload/permutation has a durable admission claim before its external call.
 Duplicate requests return stored evidence or pending/uncertain, never redispatch.
 An interrupted started effect becomes uncertain at restart; unfinished captures
@@ -1332,7 +1337,10 @@ terminal adaptation and quarantines that physical gesture through release/cancel
 
 The installed history client owns coalesced summary/detail reads, pagination,
 errors, deletion fencing and readonly leased records. Interest, focus/pageshow and
-owned mutations refresh it without polling. The compact dialog dropdown and the
+owned mutations refresh it without polling. Each compact recall option shows its
+saved destination as a non-interactive name pill beside the filename. The full
+label (or `Host unknown`) is available on hover and in the option's accessible name.
+The compact dialog dropdown and the
 right-panel history share entry/value/image presentation. Only the latter deletes;
 image-set inspection has its own action and virtualized ordered contact sheet.
 Both reuse native Thumbnail admission and exact-value previews. Archive handles

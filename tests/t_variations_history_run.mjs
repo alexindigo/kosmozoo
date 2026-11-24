@@ -10,6 +10,45 @@ import { snapshotDraft } from "../src/features/variations/recipe-model.mjs";
 import { isEntryPath } from "../src/entry-path.mjs";
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
+Deno.test("history list projects only captured destination names, including old pages without live sources", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-history-sources-" });
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir,
+    KOZMOZOO_CACHE: `${dir}/cache`, KOZMOZOO_PLUGINS: `${dir}/no-plugins` } });
+  const store = engine.ctx.store;
+  const origin = source => ({ source, address: "127.0.0.1:9999", kind: "comfy", incarnation: "archived" });
+  const target = (host, filename = "input.png") => ({ host, filename, origin: origin(host) });
+  const page = async before => {
+    const query = new URLSearchParams({ limit: "1", ...(before ? { before } : {}) });
+    const response = await engine.router.handle(new Request(`http://localhost/api/features/variations/history?${query}`));
+    const body = await response.json();
+    assertEquals(response.status, 200, JSON.stringify(body));
+    return body;
+  };
+  try {
+    const cases = [
+      { targets: [target("origin"), target("source-b")], destination: origin("acropolis"), expected: ["acropolis"] },
+      { targets: [target("legacy")], expected: ["legacy"] },
+      { targets: [target("source-b"), target("legacy"), target("source-b", "other.png")], expected: ["source-b", "legacy"] },
+      { targets: [{ filename: "input.png", host: "not-destination-evidence" }], expected: [] },
+    ].map((fixture, index) => ({ ...fixture, id: crypto.randomUUID(), at: 100 - index }));
+    for (const { id, at, targets, destination } of cases) store.variationBegin({ id, now: at, format: 1,
+      recipeJson: JSON.stringify({ format: 1, recipe: { private: "recipe" }, ...(destination ? { destination } : {}) }),
+      targetsJson: JSON.stringify(targets), summaryJson: JSON.stringify({ targets: targets.map(t => t.filename), parameters: [] }), resources: [] });
+    const before = cases.map(({ id }) => store.variationGet(id));
+    let cursor = null;
+    for (const { id, expected } of cases) {
+      const response = await page(cursor);
+      assertEquals(response.items.length, 1);
+      assertEquals(response.items[0].id, id);
+      assertEquals(response.items[0].summary.destinationSources, expected);
+      assert(!JSON.stringify(response).includes("127.0.0.1:9999"));
+      cursor = response.nextCursor;
+    }
+    assertEquals(cursor, null);
+    assertEquals(cases.map(({ id }) => store.variationGet(id)), before, "listing must not rewrite archived rows");
+  } finally { await engine.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
 Deno.test("history HTTP: newline text variations queue only addressable prefixes and retain exact values", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-safe-names-" }), jobs = [];
   const graph = { text: { class_type: "Text", inputs: { value: "original" } },
