@@ -10,7 +10,7 @@ import { makeVariationHistory } from "../src/features/variations/history.mjs";
 import { registerHistory } from "../src/features/variations/history-routes.mjs";
 for (const test of historyProblemCases) Deno.test(`history catalogue row ${test.row}: exact ${test.location} contract`, () => {
   const problem = variationProblem(test.code, test.context), projection = problemPresentation([problem]);
-  assertEquals(problem.message, test.message); assertEquals(projection.text, test.message + " " + problem.action);
+  assertEquals(problem.message, test.message); assertEquals(projection.text, [test.message, problem.action].filter(Boolean).join(" "));
   assertEquals(projection.fields.get(test.context.parameter.id)[0], problem); assertEquals(projection.targets.get(0)[0], problem);
 });
 Deno.test("history codec rejects malformed own data with the actual path without running a getter", () => {

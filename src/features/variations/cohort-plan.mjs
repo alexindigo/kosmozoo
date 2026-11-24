@@ -4,7 +4,7 @@ import { parameterCurrent, parameterContract } from "../../parameters.mjs";
 import { snapshotDraft, numericText, imageIdentity } from "./recipe-model.mjs";
 import { compileRecipe, compileNumericOperation } from "./recipe-compile.mjs";
 import { admitResourceTransfer } from "./compile.mjs";
-import { variationProblem, problemFrom, problemError } from "./problems.mjs";
+import { isVariationProblem, variationProblem, problemFrom, problemError } from "./problems.mjs";
 import { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
   generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, namingProblems, parameterAliases, templateReplaceWithProof } from "./shared.mjs";
@@ -122,7 +122,7 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
 export function planCohort({ targets, cohortMode, recipe, destination }) {
   return targets.map((target, index) => {
     try {
-      if (target.problem) throw Object.assign(new Error(target.problem.message), { code: target.problem.code, problem: target.problem.action ? target.problem : undefined });
+      if (target.problem) throw Object.assign(new Error(target.problem.message), { code: target.problem.code, problem: isVariationProblem(target.problem) ? target.problem : undefined });
       const missing = target.catalogue.destination?.missing ?? [];
       if (missing.length) throw problemError(variationProblem("missing-class", { phase: "destination", destination: destination?.source ?? "destination", names: missing }));
       // Unchanged closed-choice conflicts are not repaired by merely selecting a

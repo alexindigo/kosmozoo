@@ -54,6 +54,8 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
       .finally(() => { if (releasing.get(key) === task) releasing.delete(key); notify(); });
     releasing.set(key, task); return task;
   };
+  const cleanupAttempts = () => [...pendingRelease].map(key => release(leases.get(key)));
+  const retryCleanup = () => Promise.allSettled(cleanupAttempts());
   const retire = (record, pass) => {
     if (!record?.leaseId || acknowledged.has(record.leaseId)) return;
     if (!pass.has(record.leaseId)) {
@@ -76,12 +78,12 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     state: () => ({ items, error, problems: [...notices.values()], cleanupProblem: releaseErrors.size ? cleanupProblem : null,
       pending: !!reading, loaded, more: !!nextCursor, deleting: new Set(deleting) }),
     notice(id, problem) { notices.set(id, problem); notifyProblem(problem); notify(); },
-    retryCleanup: () => Promise.allSettled([...pendingRelease].map(key => release(leases.get(key)))),
+    retryCleanup,
     refresh, more: () => refresh(true),
     interest() { interests++; refresh(); let owned = true; return () => { if (owned) interests--; owned = false; }; },
     activate() {
       if (!alive) return dispose();
-      const cleanup = [...pendingRelease].map(key => release(leases.get(key)));
+      const cleanup = cleanupAttempts();
       if (interests) cleanup.push(refresh());
       return Promise.allSettled(cleanup);
     },
@@ -137,6 +139,8 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     },
     // Called synchronously from the issued Run, before awaiting inspections.
     async capture(ticket, contexts, check) {
+      // Observe existing release settlements without making them Run work.
+      if (alive && pendingRelease.size) void retryCleanup();
       const encoded = encodeHistoryRecipe(ticket.snapshot, ticket.runId);
       const targets = ticket.targets.map(target => ({ id: target.id, host: target.host, filename: target.filename, origin: target.origin,
         ...(contexts.get(target.id) ?? target.context ? { context: contexts.get(target.id) ?? target.context } : {}),

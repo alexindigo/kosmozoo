@@ -1352,12 +1352,15 @@ open. Each lease joins one serial DELETE transaction, with at most one retry in
 that retirement pass. Concurrent disposal shares the drain; acknowledged leases
 cannot be re-enrolled. Terminal failures remain retained with rejected cleanup
 outcomes; a later explicit pass may retry them. In the active page, failed,
-unacknowledged releases share one warning: `Couldn't confirm saved-run cleanup.
-Your jobs are unaffected.` Both History surfaces offer `Retry cleanup`; the
-feature clears only its own notice when the last failed release is acknowledged.
-This does not imply resource retention, change an original recall result or
-introduce persisted recovery. Open POSTs, uploads and Runs never retry through
-cleanup. Store teardown is not an awaited contract.
+unacknowledged releases share one warning: `Cleanup couldn't be confirmed.
+Kosmozoo will retry automatically. Your jobs are unaffected.` Each admitted Run
+starts one coalesced cleanup retry pass at capture entry without waiting for it.
+It cannot delay, fail or repeat capture or submission, and does not release an
+active lease. Focus/pageshow and both History surfaces' optional `Retry cleanup`
+still use the same owner. Acknowledgment of the last failed release clears only
+the cleanup notice. There is no timer or recovery across a full reload. This does
+not imply resource retention or change an original recall result. Open POSTs,
+uploads and Runs never retry through cleanup. Store teardown is not awaited.
 
 Dialog recall overlays compatible active contributors onto its current targets.
 Unrelated and dormant buffers remain intact; overlapping unsent changes use the

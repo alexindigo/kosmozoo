@@ -29,9 +29,12 @@ import { variationCommands } from "../client-solid/features/variations/commands.
 for (const test of problemCases) Deno.test(`catalogue row ${test.row}: exact ${test.location} problem contract`, () => {
   const problem = variationProblem(test.code, test.context);
   assertEquals(problem.message, test.message);
-  assert(problem.action.length > 0);
+  if (test.code === "history-cleanup") {
+    assertEquals(problem.action, "");
+    assertEquals(problemFrom(problem), problem, "no instruction does not erase the structured warning");
+  } else assert(problem.action.length > 0);
   const projected = problemPresentation([problem]);
-  assertEquals(projected.text, test.message + " " + problem.action);
+  assertEquals(projected.text, [test.message, problem.action].filter(Boolean).join(" "));
   assertEquals(projected.fields.get("n.steps")[0], problem);
   assertEquals(projected.targets.get(0)[0], problem);
 });
@@ -107,7 +110,7 @@ Deno.test("silent row 177: explicit cleanup recovery publishes removal of the no
   const owner = makeHistoryClient({ api: { historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }),
     historyRelease: async () => { if (failed) throw new Error("offline"); } }, changed: () => changes++ });
   const record = await owner.open("saved-a"); await owner.release(record).catch(() => {});
-  assertEquals(problemText(owner.state().cleanupProblem), "Couldn't confirm saved-run cleanup. Your jobs are unaffected. Retry in Variations history.");
+  assertEquals(problemText(owner.state().cleanupProblem), "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.");
   const before = changes; failed = false; await owner.retryCleanup();
   assert(changes > before); assertEquals(owner.state().cleanupProblem, null);
   assertEquals(owner.state().error, ""); assertEquals(owner.state().problems, []); await owner.dispose();

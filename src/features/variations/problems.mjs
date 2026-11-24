@@ -188,7 +188,7 @@ const formats = {
   "session-changed": () => "This Variations session changed; the requested action was not applied. Your current editor was kept.",
   "progress-unavailable": p => `Submission continues, but progress could not be read: ${cause(p)}. Last known progress ${facts(p).sent ?? "--"} / ${facts(p).total ?? "--"}.`,
   "history-refresh": p => `Run completed, but the history list could not refresh: ${cause(p)}. Your queued jobs are unchanged.`,
-  "history-cleanup": () => "Couldn't confirm saved-run cleanup. Your jobs are unaffected.",
+  "history-cleanup": () => "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.",
   "recall-changed": p => `Saved Run ${p.runId} was not applied because the editor changed while it was loading. Your current edits are unchanged.`,
   "restore-failed": p => `Could not open saved Run ${p.runId}: ${cause(p)}. Saved values were not applied.`,
   "time-unavailable": p => `Time estimate unavailable for ${facts(p).missing} of ${facts(p).total} images (${p.names?.join(", ") || name(p)}): ${cause(p)}. Job count is unaffected.`,
@@ -384,7 +384,7 @@ const actions = {
   naming: "Correct Prefix, Suffix or the selected output-name parameter.",
   busy: "Finish the current action first.", "session-changed": "Select the intended action again in the current editor.",
   "progress-unavailable": "Do not start another Run; wait for the final result or inspect history.",
-  "history-refresh": "Retry loading history; do not resubmit.", "history-cleanup": "Retry in Variations history.",
+  "history-refresh": "Retry loading history; do not resubmit.", "history-cleanup": "",
   "recall-changed": "Choose the saved Run again when ready.", "restore-failed": "Refresh history or choose another compatible Run.",
   "time-unavailable": "Retry metadata or continue without a time estimate.",
   "folder-skipped": "Use real supported files if you intended to include them.",
@@ -420,11 +420,13 @@ export function variationProblem(code, context = {}) {
   problem.action = actions[code]; problem.message = formats[code](problem);
   return Object.freeze(problem);
 }
+// An informational problem may have no recovery instruction.
+export const isVariationProblem = value => !!value?.message && Object.hasOwn(formats, value.code) && typeof value.action === "string";
 export const problemText = problem => [problem?.message, problem?.action].filter(Boolean).join(" ");
 export function problemFrom(error, context = {}) {
   if (error?.catalogueIssue) return variationProblem("catalogue-location", { ...context, ...error.catalogueIssue });
   if (error?.resourceIssue) return variationProblem("resource-root", { ...context, ...error.resourceIssue });
-  const retained = error?.problem ?? (error?.code && error?.message && error?.action ? error : null);
+  const retained = error?.problem ?? (isVariationProblem(error) ? error : null);
   return retained ? variationProblem(retained.code, { ...context, ...retained,
     ...(context.target || retained.target ? { target: { ...context.target, ...retained.target } } : {}),
     ...(context.numbers || retained.numbers ? { numbers: { ...context.numbers, ...retained.numbers } } : {}),

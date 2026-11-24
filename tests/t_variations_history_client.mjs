@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
 import { editorRig } from "./helpers/variation-editor.mjs";
 import { createRunId } from "../client-solid/features/variations/draft.js";
+import { makeVariationRecipe } from "../client-solid/features/variations/recipe.js";
 import { makeVariationSession } from "../client-solid/features/variations/session.js";
 import { problemText, variationProblem } from "../src/features/variations/problems.mjs";
 
@@ -101,7 +102,7 @@ Deno.test("history cleanup: one warning from the first failure until the last af
   assertEquals(owner.state().cleanupProblem, null, "in-flight first attempts do not warn");
   assertEquals(transitions, []);
   gates[0].resolve(); await releasing[0];
-  assertEquals(problemText(owner.state().cleanupProblem), "Couldn't confirm saved-run cleanup. Your jobs are unaffected. Retry in Variations history.");
+  assertEquals(problemText(owner.state().cleanupProblem), "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.");
   assertEquals(transitions, [cleanup]);
   gates[1].resolve(); await releasing[1];
   const unrelated = variationProblem("run-retired"); owner.notice("other", unrelated);
@@ -113,6 +114,50 @@ Deno.test("history cleanup: one warning from the first failure until the last af
   assertEquals(owner.state().cleanupProblem, null); assertEquals(transitions, [cleanup, null]);
   assertEquals(attempts, [a.leaseId, b.leaseId, a.leaseId, b.leaseId, b.leaseId]);
   assertEquals(owner.state().problems, [unrelated]); assertEquals(owner.retained(active.id, active.leaseId), active);
+  await owner.dispose();
+});
+
+Deno.test("history cleanup: each Run captures once without waiting for a failed or held retry", async () => {
+  const failed = deferred(), failureSettled = deferred(), confirmed = deferred();
+  const leases = [], begun = [], prepared = [], notices = [];
+  let observingFailure = false;
+  const owner = makeHistoryClient({ api: {
+    historyOpen: id => ({ id, leaseId: `lease-${id}` }),
+    historyRelease(_id, leaseId) {
+      leases.push(leaseId);
+      if (leases.length === 1) throw new Error("offline");
+      return leases.length === 2 ? failed.promise : confirmed.promise;
+    },
+    historyBegin: ({ runId }) => { begun.push(runId); },
+    historyPrepare: runId => { prepared.push(runId); return { runId }; },
+  }, changed() { if (observingFailure) failureSettled.resolve(); }, notifyCleanup(problem) { notices.push(problem?.code ?? null); } });
+  const pending = await owner.open("pending"), active = await owner.open("active");
+  await assertRejects(() => owner.release(pending), Error, "offline");
+  const snapshot = makeVariationRecipe().capture(), targets = [{ id: "fake:image.png", host: "fake", filename: "image.png" }];
+  const capture = () => {
+    const runId = createRunId();
+    return [runId, owner.capture({ runId, snapshot, targets }, new Map(), () => {})];
+  };
+  const [firstId, first] = capture();
+  await Promise.resolve();
+  assertEquals(leases, [pending.leaseId, pending.leaseId], "capture starts the background retry");
+  assertEquals(await first, { runId: firstId }, "capture finishes while cleanup is still held");
+  observingFailure = true;
+  failed.reject(new Error("still offline"));
+  await failureSettled.promise;
+  assertEquals(notices, ["history-cleanup"], "failed retry keeps the same warning");
+
+  const [nextId, next] = capture();
+  assertEquals(await next, { runId: nextId });
+  assertEquals(leases, Array(3).fill(pending.leaseId), "no duplicate retries or active lease release");
+  assertEquals(owner.state().cleanupProblem?.code, "history-cleanup");
+  const joined = owner.activate();
+  confirmed.resolve(); assertEquals((await joined).map(result => result.status), ["fulfilled"]);
+  assertEquals(leases, Array(3).fill(pending.leaseId), "focus joins the pending Run retry");
+  assertEquals(notices, ["history-cleanup", null]);
+  assertEquals(owner.retained(pending.id, pending.leaseId), null);
+  assertEquals(owner.retained(active.id, active.leaseId), active);
+  assertEquals(begun, [firstId, nextId]); assertEquals(prepared, begun);
   await owner.dispose();
 });
 

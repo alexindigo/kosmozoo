@@ -44,7 +44,7 @@ const groups = [
   [[172], "recall-busy", { current: "saved-b" }, "Still reading saved Run saved-b; selected Run saved-a was not applied.", "history"],
   [[174], "history-open", { operation: "inspect", detail: "HTTP 503" }, "Could not inspect saved Run saved-a: HTTP 503. Current edits are unchanged.", "history"],
   [[175], "history-delete", { detail: "HTTP 503" }, "Could not delete saved Run saved-a: HTTP 503. Generation jobs are unaffected; refresh to check whether deletion took effect.", "history"],
-  [[176], "history-cleanup", { detail: "HTTP 503" }, "Couldn't confirm saved-run cleanup. Your jobs are unaffected.", "history"],
+  [[176], "history-cleanup", { detail: "HTTP 503" }, "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.", "history"],
   [[264], "transition-failed", { operation: "close Variations", detail: "the confirmation to apply the saved Run is still open" }, "Could not close Variations: the confirmation to apply the saved Run is still open. Your current setup is kept.", "status"],
 ];
 export const historyProblemCases = groups.flatMap(([rows, code, context, message, location]) => rows.map(row => ({ row, code, context: { ...base, ...context }, message, location })));

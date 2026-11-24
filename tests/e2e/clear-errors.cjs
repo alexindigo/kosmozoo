@@ -72,7 +72,7 @@ const request = async (base, path, body) => {
     for (const test of cases) {
       await c.evaluate(`window.ceRender(${JSON.stringify(test)})`);
       const selector = '#ce-production-fixture ' + selectors[test.location];
-      const full = test.message + ' ' + test.problem.action;
+      const full = [test.message, test.problem.action].filter(Boolean).join(' ');
       await c.poll(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(full)})`, 5000);
       const view = await c.evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}),r=el.getBoundingClientRect(),style=getComputedStyle(el);return {row:${test.row},location:${JSON.stringify(test.location)},text:el.textContent,width:r.width,height:r.height,visible:style.visibility!=='hidden'&&style.display!=='none'&&r.bottom>0&&r.top<innerHeight}})()`);
       assert(view.visible && view.width > 0 && view.height > 0, JSON.stringify(view)); observations.push(view);

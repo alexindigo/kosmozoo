@@ -1,6 +1,6 @@
 // One readonly projection for summaries, targets, parameters and saved evidence.
 // Producers retain scoped problems; views render these records, not catch strings.
-import { problemFrom, problemText, variationProblem, backendProblem } from "/shared/features/variations/problems.mjs";
+import { isVariationProblem, problemFrom, problemText, variationProblem, backendProblem } from "/shared/features/variations/problems.mjs";
 import { historyOption, historyFull } from "./history-presentation.js";
 // The one summary precedence: blocking problems and conflicts, then zero-work and
 // over-limit explanations, then progress, then warnings, then ready guidance.
@@ -13,7 +13,7 @@ export const byPrecedence = (items, tierOf) => items.map((item, index) => ({ ite
 export function problemPresentation(problems = []) {
   const targets = new Map(), fields = new Map(), unique = new Map();
   for (const value of problems.filter(Boolean)) {
-    const problem = value.action ? value : problemFrom(value);
+    const problem = isVariationProblem(value) ? value : problemFrom(value);
     const key = JSON.stringify([problem.code, problem.target, problem.parameter, problem.message]);
     if (unique.has(key)) continue;
     unique.set(key, problem);

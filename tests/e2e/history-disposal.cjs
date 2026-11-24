@@ -47,7 +47,7 @@ module.exports = async ({ page, evaluate, E, original, permanent }) => {
     assert.equal(deletes, 2, 'bounded initial DELETE plus one retry');
     assert.equal(result.open.error, 'History entry unavailable'); assert.equal(result.retained, permanent);
     assert.deepEqual(result.results, [permanent ? 'rejected' : 'fulfilled']);
-    assert.equal(result.cleanup, permanent ? "Couldn't confirm saved-run cleanup. Your jobs are unaffected." : null);
+    assert.equal(result.cleanup, permanent ? "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected." : null);
     fs.writeFileSync(E + '/disposal.json', JSON.stringify({ ...result, deletes, permanent }));
     await Promise.all(tasks);
     console.log('PASS feature disposal late acquisition, bounded DELETE and retained client outcome');

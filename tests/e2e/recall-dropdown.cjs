@@ -11,8 +11,7 @@ const LONG_SOURCE = 'remote-render-source-archived-before-the-historical-product
 const KZ = `(await import('/store/instance.js')).appStore`;
 const LONG = 'portrait-studio-session-2026-11-18-golden-hour-backlit-subject-final-retouch-v3-upscaled-4x.png';
 const OTHER = 'landscape_mountain_lake_reflection_dawn_mist_panorama_stitched_12_frames_export.png';
-const CLEANUP = "Couldn't confirm saved-run cleanup. Your jobs are unaffected.";
-const RETRY_FROM_HISTORY = 'Retry in Variations history.';
+const CLEANUP = "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.";
 const clone = value => JSON.parse(JSON.stringify(value));
 (async () => {
   const page = await CDP.launch(19474, { windowSize: '1600,1000' });
@@ -126,8 +125,8 @@ const clone = value => JSON.parse(JSON.stringify(value));
     assert.equal(refused.summary.error, null, 'aggregate editor result must not duplicate saved target causes');
     assert.equal(refused.summary.problems.length, 1, JSON.stringify(refused.summary));
     let items = [clone(refused), clone(bulk), clone(single)], fail = false, delay = 0, more = false, holdRecall = false, heldRecall = null;
-    let loseCleanupReplies = false;
-    const leaseReplies = [];
+    let loseCleanupReplies = false, holdCleanupReply = false, heldCleanup = null, watchRun = false;
+    const leaseReplies = [], runRequests = [];
     // Same-minute runs must show seconds even when their changed values coincide.
     const stamp = new Date(); stamp.setHours(19, 15, 20, 0);
     items.forEach((item, i) => { item.createdAt = stamp.getTime() + i * 11000; });
@@ -136,6 +135,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
       const { requestId, request, responseStatusCode } = message.params;
       try {
       if (request.method === 'DELETE' && new URL(request.url).pathname.includes('/leases/')) {
+        if (holdCleanupReply && !heldCleanup) { heldCleanup = { requestId, url: request.url, status: responseStatusCode }; return; }
         const lost = loseCleanupReplies;
         await page.send(lost ? 'Fetch.failRequest' : 'Fetch.continueRequest', { requestId, ...(lost ? { errorReason: 'ConnectionReset' } : {}) });
         leaseReplies.push({ url: request.url, lost, status: responseStatusCode });
@@ -168,9 +168,11 @@ const clone = value => JSON.parse(JSON.stringify(value));
     await page.send('Network.enable');
     page.ws.addEventListener('message', event => {
       const message = JSON.parse(event.data);
-      if (!watching || message.method !== 'Network.requestWillBeSent') return;
-      const path = new URL(message.params.request.url).pathname;
-      if (path.startsWith(history)) historyRequests.push(path);
+      if (message.method !== 'Network.requestWillBeSent') return;
+      const { url, method } = message.params.request, path = new URL(url).pathname;
+      if (watching && path.startsWith(history)) historyRequests.push(path);
+      if (watchRun && (method === 'POST' && [history, '/api/features/variations/run'].includes(path) ||
+        method === 'DELETE' && path.startsWith(history) && path.includes('/leases/'))) runRequests.push({ method, path });
     });
     items = few; await open(); await page.poll('document.querySelectorAll(".vh-menu [role=option]").length===3');
     const facts = await page.evaluate(`(()=>{const l=document.querySelector('[role=listbox]'),t=document.querySelector('.vh-trigger');return {
@@ -282,7 +284,8 @@ const clone = value => JSON.parse(JSON.stringify(value));
     await shot('narrow-source-pills'); await close(); await closeDialog(); items = few;
     await viewport(1280, 800); await dialog(true); await open(); await shot('bulk-dialog-open'); await close(); await closeDialog();
     const chipTexts = () => page.evaluate(`[...document.querySelectorAll('#statusStack .statuschip-message')].map(e => e.textContent)`);
-    const cleanupChips = async () => (await chipTexts()).filter(text => /cleanup for saved run|saved-run cleanup/i.test(text));
+    const isCleanup = /cleanup.*jobs are unaffected/i;
+    const cleanupChips = async () => (await chipTexts()).filter(text => isCleanup.test(text));
     const band = selector => page.evaluate(`document.querySelector(${JSON.stringify(selector)}).innerText`);
     const retry = '.vh-menu-status .btn';
     const panelBand = '.vh-panel > [role=status]';
@@ -315,8 +318,8 @@ const clone = value => JSON.parse(JSON.stringify(value));
     const cleanupFacts = { firstWarning, panelWarning, menuWarning, repeatedWarning, recovered, recoveredBand, unrelatedSurvives,
       sameLease: replies.every(r => r.url === replies[0].url), replies: replies.map(({ lost, status }) => ({ lost, status })) };
     fs.writeFileSync(E + '/cleanup-facts.json', JSON.stringify(cleanupFacts, null, 1));
-    assert.deepEqual(cleanupFacts, { firstWarning: [`${CLEANUP} ${RETRY_FROM_HISTORY}`], panelWarning: `${CLEANUP}\nRetry cleanup`,
-      menuWarning: `${CLEANUP}\nRetry cleanup`, repeatedWarning: [`${CLEANUP} ${RETRY_FROM_HISTORY}`], recovered: [], recoveredBand: '', unrelatedSurvives: true,
+    assert.deepEqual(cleanupFacts, { firstWarning: [CLEANUP], panelWarning: `${CLEANUP}\nRetry cleanup`,
+      menuWarning: `${CLEANUP}\nRetry cleanup`, repeatedWarning: [CLEANUP], recovered: [], recoveredBand: '', unrelatedSurvives: true,
       sameLease: true, replies: [{ lost: true, status: 200 }, { lost: true, status: 200 }, { lost: false, status: 200 }] });
     await close(); await closeDialog();
     await page.poll('document.querySelectorAll(".vh-panel .vh-entry").length===3');
@@ -333,7 +336,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
     await page.send('Fetch.continueRequest', { requestId: heldRecall });
     await waitForReplies(originalStart + 1);
     assert.deepEqual(await evaluate('window.originalRecall'), { status: 'stale' });
-    assert.deepEqual(await cleanupChips(), [`${CLEANUP} ${RETRY_FROM_HISTORY}`]);
+    assert.deepEqual(await cleanupChips(), [CLEANUP]);
     loseCleanupReplies = false; await page.poll('!!document.querySelector(".vz-panel")'); await closeDialog();
     // Exercise native keyboard activation in the workspace, in addition to
     // pointer activation in the dropdown above.
@@ -342,12 +345,47 @@ const clone = value => JSON.parse(JSON.stringify(value));
     assert.deepEqual(await cleanupChips(), []);
     assert.equal(await band(panelBand), '');
     assert((await chipTexts()).some(text => /session changed|editor changed/i.test(text)), 'stale original recall feedback survives cleanup');
+
+    // Lose one real DELETE acknowledgment, then hold its retry at the response
+    // boundary. Only the next trusted Run click may trigger that retry.
+    await dialog(); await open(); await press('End'); await press('Enter');
+    await page.poll('!document.querySelector(".vh-menu")');
+    const autoStart = leaseReplies.length;
+    loseCleanupReplies = true; await closeDialog(); await waitForReplies(autoStart + 1);
+    loseCleanupReplies = false;
     await post(FAKE, '/__test/activity', { captureEnqueue: true });
     await dialog(); await open(); await press('End'); await press('Enter');
     await page.poll('!document.querySelector(".vh-menu")');
     assert((await page.evaluate('document.querySelector(".vh-trigger").textContent')).includes('flux-controlnet.png'));
-    await run(1);
-    console.log('PASS saved-run cleanup: one notice, both Retry controls, acknowledged recovery, unrelated status and original recall preserved; recalled Run submitted 1/1');
+    await settledCount(page, 1);
+    assert.equal(leaseReplies.length, autoStart + 1, 'opening/recalling alone did not retry cleanup');
+    const beforeRun = await (await fetch(ENGINE + history)).json();
+    watchRun = true; holdCleanupReply = true;
+    await page.clickAt('button.vz-run:not(:disabled)');
+    await page.poll('document.querySelector(".vz-messages .vz-queued.vz-ok")?.textContent.startsWith("1 confirmed,")', 10000);
+    assert(heldCleanup, 'admitted Run did not retry the failed lease cleanup');
+    assert.equal(heldCleanup.url, leaseReplies[autoStart].url, 'only the failed lease is retried');
+    assert.equal(heldCleanup.status, 200);
+    assert.equal(leaseReplies.length, autoStart + 1, 'job accepted while cleanup response is still held');
+    assert.deepEqual(await cleanupChips(), [CLEANUP]);
+    const afterRun = await (await fetch(ENGINE + history)).json();
+    const newRuns = afterRun.items.filter(item => !beforeRun.items.some(old => old.id === item.id));
+    assert.equal(newRuns.length, 1, 'exactly one new saved Run'); assert.equal(newRuns[0].outcome, 'submitted');
+    assert.equal(newRuns[0].summary.effects.confirmed, 1);
+    const acceptedAt = new Date().toISOString();
+    assert.deepEqual(runRequests.filter(request => request.method === 'DELETE').map(request => request.path), [new URL(heldCleanup.url).pathname]);
+    await shot('cleanup-run-held');
+    holdCleanupReply = false;
+    const releasedAt = new Date().toISOString();
+    await page.send('Fetch.continueRequest', { requestId: heldCleanup.requestId });
+    await page.poll(`!document.querySelector('${panelBand} .btn') && ![...document.querySelectorAll('#statusStack .statuschip-message')].some(e => ${isCleanup}.test(e.textContent))`);
+    watchRun = false;
+    assert.deepEqual(runRequests.filter(request => request.method === 'POST').map(request => request.path), [history, '/api/features/variations/run']);
+    assert.deepEqual(await cleanupChips(), []);
+    fs.writeFileSync(E + '/cleanup-auto-retry.json', JSON.stringify({ acceptedAt, releasedAt, noticeClearedAt: new Date().toISOString(), cleanup: { status: heldCleanup.status },
+      run: { id: newRuns[0].id, outcome: newRuns[0].outcome, confirmed: newRuns[0].summary.effects.confirmed }, requests: runRequests, remainingNotices: await cleanupChips() }, null, 1));
+    await shot('cleanup-run-confirmed');
+    console.log('PASS saved-run cleanup: both manual Retry controls; one new saved Run and one accepted job before releasing its held cleanup response; warning cleared on confirmation');
     assert.deepEqual(errors, []);
     fs.writeFileSync(E + '/facts.json', JSON.stringify({ facts, visible, geometry, sources, narrow, historyRequests }, null, 1));
     console.log('PASS: option content, keyboard/focus, AX names/roles, whole-row recall, selected caption, fixed error/loading bands, 34 runs, long names, outcomes, 760/1024/1920 geometry');
