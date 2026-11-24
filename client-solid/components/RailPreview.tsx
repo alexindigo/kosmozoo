@@ -2,7 +2,7 @@
 // and request admission/retirement to the injected Store display port.
 import { createEffect, createSignal, onMount, onCleanup, Show } from "solid-js";
 import { mediaKind } from "/shared/backings/mime.mjs";
-import { entryBytesUrl } from "/js/entry-url.mjs";
+import { outputDisplayUrl } from "/js/entry-url.mjs";
 import { useImageDisplay } from "../lib/img-measure.js";
 import { popoverPlacement } from "../lib/popover-placement.js";
 import { mediaGeometry } from "../store/media-geometry.js";
@@ -18,7 +18,7 @@ export function RailPreview(props) {
   const picture = () => visual() && phase() !== "error";
   const display = useImageDisplay(props.registerDisplay, () => ({
     id: visual() && !props.size?.failed ? props.entry.id : null,
-    src: visual() && !props.size?.failed ? entryBytesUrl(props.entry.host, props.entry.filename) : null,
+    src: visual() && !props.size?.failed ? outputDisplayUrl(props.entry) : null,
     identity: props.entry.hash, priority: "foreground",
   }));
   const update = () => {

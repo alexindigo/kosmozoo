@@ -26,9 +26,9 @@ Deno.test("source incarnation: delayed stat and revalidation throttle cannot cro
   const server = Deno.serve({ port: 0, hostname: "127.0.0.1" }, async req => {
     if (req.method === "HEAD") {
       heads++; if (heads === 1) await gate;
-      return new Response(null, { headers: { ETag: '"fresh-stamp"' } });
+      return new Response(null, { headers: { ETag: '"fresh-stamp"', "Content-Length": String(png.length) } });
     }
-    reads++; return new Response(png);
+    reads++; return new Response(png, { headers: { ETag: '"fresh-stamp"' } });
   });
   const address = `127.0.0.1:${server.addr.port}`, hosts = { h: address, alias: address };
   const r = await mkStateRig("incarnation-stat", { hosts, revalidateMs: 3600000 });

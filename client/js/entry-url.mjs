@@ -16,6 +16,15 @@ export function parseResourceSource(source) {
   return { collection: source, root: "output", anchor: false };
 }
 export const entryUrl = (collection, name) => `${collectionEntriesUrl(collection)}/${encodeURIComponent(name)}`;
+export function outputDisplayUrl({ host, filename, hash, outputRevision }) {
+  return outputRevision > 0 && hash ? `/api/content/${encodeURIComponent(hash)}/bytes` : entryBytesUrl(host, filename);
+}
+export function outputMutationUrl(path, { origin, outputRevision } = {}) {
+  const query = new URLSearchParams();
+  if (origin) query.set("origin", JSON.stringify(origin));
+  if (outputRevision != null) query.set("outputRevision", String(outputRevision));
+  return path + (query.size ? `?${query}` : "");
+}
 export function entryBytesUrl(collection, name, { kind = "output", origin } = {}) {
   if (!isResourceRoot(kind)) throw new TypeError(`unknown resource root: ${kind}`);
   const query = new URLSearchParams();

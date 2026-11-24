@@ -48,8 +48,7 @@ export function Card(props) {
     if (image()?.size == null) store.actions.images.fillSize(image().id);
   });
 
-  const saveNote = (sign) => (text, id) =>
-    store.handles.invoke("judgment.apply", { id, intent: { type: "note", sign, text } });
+  const saveNote = (sign) => (text, id, record) => store.actions.notes.save(id, sign, text, record);
 
   // First neighbor WITH CONTENT in that direction; an unsaved draft wins
   // over the saved judgment note (it may hold newer edits).
@@ -118,18 +117,18 @@ export function Card(props) {
               active={state().active} word={word()} deleteCapability={del()} />
           </span>
         </div>
-        <div class="pair">
+        <Show when={(image()?.outputRevision ?? 0) + 1} keyed>{revision => <div class="pair">
           <NoteBox
-            sign="neg" placeholder="negatives…" noteId={image()?.id}
+            sign="neg" placeholder="negatives…" noteId={props.entryId} outputRevision={revision - 1}
             initialValue={image()?.judgment?.notes?.neg ?? ""}
             onSave={saveNote("neg")} getNeighborText={neighborText("neg")}
           />
           <NoteBox
-            sign="pos" placeholder="positives…" noteId={image()?.id}
+            sign="pos" placeholder="positives…" noteId={props.entryId} outputRevision={revision - 1}
             initialValue={image()?.judgment?.notes?.pos ?? ""}
             onSave={saveNote("pos")} getNeighborText={neighborText("pos")}
           />
-        </div>
+        </div>}</Show>
       </div>
     </>
   );

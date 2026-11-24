@@ -29,7 +29,7 @@ export function NoteBox(props) {
   // autosave, blur flushing and persistence, including after this field retires.
   const save = () => {
     const id = props.noteId, sign = props.sign, version = revision, onSave = props.onSave;
-    return (value, originId) => Promise.resolve(onSave(value, originId)).then(result => {
+    return (value, originId, record) => Promise.resolve(onSave(value, originId, record)).then(result => {
       if (result?.ok && alive && originId === id && props.noteId === id && props.sign === sign &&
           version === revision && text() === value) flashSaved();
       return result;
@@ -40,7 +40,7 @@ export function NoteBox(props) {
     store.actions.notes.setDraft(props.noteId, props.sign, e.target.value, save());
   };
   const onBlur = () =>
-    store.actions.notes.flushDraft(props.noteId, props.sign, save());
+    store.actions.notes.flushDraft(props.noteId, props.sign, save(), props.outputRevision);
   const copyFrom = (dir) => {
     clearSaved();
     const t = props.getNeighborText(dir);

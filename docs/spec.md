@@ -44,21 +44,40 @@ the resources; a collection's `capabilities` answer what its backing can do.
 | `/api/collections/<id>/entries/<name>` | GET | one entry |
 | `/api/collections/<id>/entries/<name>/meta` | GET | one shown entry's record `{name, hash, extracted, meta, width, height, generationTimeMs}`, independent of the delta stream; missing or stale metadata first joins the single-flight high lane for at most 8 s, re-extracting exact cached bytes without a source read when available; `extracted:false` means not available yet (unreadable source or the wait elapsed); nullable generation timing is described below |
 | `/api/collections/<id>/entries` | POST | multipart upload into the input dir; **409 with the conflicting name, never an overwrite** |
-| `/api/collections/<id>/entries/<name>` | DELETE | per capability: folder → unlink; comfy + assets_plus → trash; otherwise → hide + history cleanup |
-| `/api/collections/<id>/delete-down-voted` | POST | `{preview:true}` returns `{count,names,capability}` for currently listed output entries in all folders with vote down, excluding favorite/bookmark/hidden/gone. `{names:[...]}` sequentially deletes only those names through the same entry delete owner, rechecking live eligibility immediately before effects; returns `{deleted:[name],skipped:[{name,reason}],failed:[{name,error}]}`. Optional expected source origin fences replacement; ordinary mutation/JSON/path admission applies. |
+| `/api/collections/<id>/entries/<name>` | DELETE | per capability: folder → unlink; comfy + assets_plus → trash; otherwise → hide + history cleanup. The SPA supplies the reviewed `origin` and `outputRevision`. |
+| `/api/collections/<id>/delete-down-voted` | POST | `{preview:true}` returns `{count,names,capability,targets}` for currently listed matching outputs in all folders with vote down, excluding favorite/bookmark/hidden/gone. `{targets:[{name,outputRevision}]}` executes reviewed targets sequentially; legacy `{names:[...]}` can only address revision zero. The shared delete owner rechecks origin, eligibility, revision and known source stamp before each effect. Reply: `{deleted:[name],skipped:[{name,reason}],failed:[{name,error}]}`. |
 | `/api/collections/<id>/entries/<name>/bytes` | GET | cache-first bytes of one resource root: absent `kind` or `output` (the feed entry), `?kind=input` or `?kind=temp` (referenced files); an unknown `kind` is 400, never another root. ETag is the content hash, `Cache-Control: no-cache`; single-byte ranges (§Serve path). HEAD uses the same root and reports the content length |
 | `/api/collections/<id>/entries/<name>/bytes` | HEAD | 404 when the entry's bytes are unknown, else `content-length` |
-| `/api/collections/<id>/entries/<name>/judgment` | PATCH | whitelisted fields (`vote`/`favorite`/`bookmark`/`notes`/`plugins.<ns>.*`), defaults deep-pruned, one statement |
+| `/api/collections/<id>/entries/<name>/judgment` | PATCH | whitelisted fields (`vote`/`favorite`/`bookmark`/`notes`/`plugins.<ns>.*`), defaults deep-pruned. The SPA supplies the captured `origin` and `outputRevision` as query parameters. A changed origin is 412; a changed revision is 409. Omitted revision addresses revision zero only. |
 | `/api/collections/<id>/feedback.json` | GET | the collection's judgments as a portable v2 document, generated on demand |
 | `/api/collections/<id>/meta` | GET | versioned identity delta `?since=<v>` → `{v, changed, items?, dims?, pending}`; no cursor gives a full snapshot; pending includes dimension work |
 | `/api/collections/<id>/want` | POST | `{files, interest?:"full"\|"dimensions", priority?:"foreground"\|"background"}`; legacy defaults full/foreground; all names/options validate before queue mutation; reply `{pending, items, dims}` carries the named entries' already-known metadata (full interest only) and dimensions |
 | `/api/content/<hash>` | GET | the content record + `instances: [{collection, name}]` |
-| `/api/content/<hash>/bytes` | GET | cache bytes by hash (plugins, workbench); same single-byte-range semantics |
+| `/api/content/<hash>/bytes` | GET | cache bytes by hash (plugins, workbench, confirmed output replacements); same single-byte-range semantics |
 | `/api/prefetch` | GET, POST | the two-pass background ingestion: `enabled`/`paused` toggles, per-collection ingest `pending`, the pass totals `dimsPending`/`ingestPending`, and each collection's `lastError` |
 | `/api/settings/<ns>` | GET, PATCH | namespaced settings (`core.*`, `plugins.<name>.*`) |
 | `/api/plugins` | GET | discovered plugins + their declared capabilities |
 | `/api/nodes` | GET | `class_type` registry discovered from extracted graphs |
 | `/api/features` | GET | the registered feature modules (`variations`) |
+
+Only a known output hash changing increments `outputRevision`; first ingest
+and a stamp-only touch leave it alone. An accepted output inventory reconciles
+changed stamps through bounded, gated Ingest verification before joining source
+time to the hash, dimensions and judgment. Failed byte verification preserves
+the current feedback and withholds unmatched source time/size. The schema v12
+Store transaction archives all feedback fields by collection incarnation,
+exact output name and hash, and restores that hash's own document on return.
+The remap writes hash, revision and restored feedback in one SQL statement.
+A v12 SQLite trigger rejects updates that change a known output hash without
+advancing its revision in that same statement, including writes from older
+engines. It does not gate first ingest, same-hash writes or note edits. An old
+engine can serve stale cached bytes or fail to ingest a replacement; this guard
+does not make old clients or unrelated effects safe during rollback.
+Input/temp, explicit hide/gone and name-based arrivals keep their prior meaning.
+The SPA consumes inventory as the owner of remaps; its metadata channels opt
+into `outputVersions=1` and reject facts about any other revision. After a
+presented replacement the native display reads exact cache bytes by hash rather
+than reusing the mutable output URL.
 
 The plain Store-owned runtime-identity owner acquires `/api/runtime` independently
 of inventory/settings boot. It owns one cancellable read, a ten-second deadline
@@ -179,8 +198,10 @@ and the common generation owner. Comfy metadata uses four concurrent HEADs per
 owner, separate from the byte-read gate. Missing/invalid dates and HTTP/transport
 failures reject incomplete chronology and retain prior data. Listing-to-HEAD 404
 reconciles once and retries still-listed paths once; confirmed absences appear in
-`unavailable`, preserving raw addresses for folder options. Available entries all
-carry dates; `chronology:{order:"modified-desc",complete:true}` declares the contract.
+`unavailable`, preserving raw addresses for folder options. The public feed and
+catalogue sort dated entries newest-first. If a known output fails byte verification,
+its current row has no proven date and sorts after dated entries (exact name ties);
+the inventory reports `chronology.complete:false` until chronology is coherent.
 Only a fresh, current worker-owned availability check may mark an entry gone,
 bypassing cached dimensions/bytes. GET inventory schedules no such writes.
 

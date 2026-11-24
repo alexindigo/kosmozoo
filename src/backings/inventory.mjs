@@ -20,7 +20,7 @@ export function freezeTree(value) {
 }
 
 export function compareInventory(a, b) {
-  return b.modified.atMs - a.modified.atMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  return (b.modified?.atMs ?? -Infinity) - (a.modified?.atMs ?? -Infinity) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
 export function validateModified(value) {
@@ -45,7 +45,8 @@ export function finalizeInventory({ records, discovered, unavailable = [], skipp
         !(record.size === null || Number.isSafeInteger(record.size) && record.size >= 0)) {
       throw new InventoryError("invalid-record", "Invalid available inventory record", { path: record?.name });
     }
-    const next = { name: record.name, size: record.size, modified: validateModified(record.modified) };
+    const next = { name: record.name, size: record.size, modified: validateModified(record.modified),
+      ...(typeof record.stamp === "string" && record.stamp ? { stamp: record.stamp } : {}) };
     const prior = entries.get(next.name);
     if (prior && JSON.stringify(prior) !== JSON.stringify(next)) throw new InventoryError("duplicate", `Conflicting inventory address: ${next.name}`);
     entries.set(next.name, next);

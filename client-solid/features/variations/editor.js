@@ -542,7 +542,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         if (!sameOrigin(data?.origin, origin)) throw problemError(variationProblem("source-list-shape", { phase: "acquisition", source: origin.source, root, detail: "source origin mismatch" }));
         if (data.root !== root || !Array.isArray(data.files)) throw problemError(variationProblem("source-list-shape", { phase: "acquisition", source: origin.source, root, detail: "root or file list mismatch" }));
         if (root === "output") record.entries = freeze(data.files.map(file => typeof file === "string" ? { name: file, judgment: null }
-          : { name: file.name, judgment: snapshotDraft(file.judgment ?? null) }).filter(entry => resourceName(entry.name)));
+          : { name: file.name, outputRevision: file.outputRevision ?? 0, judgment: snapshotDraft(file.judgment ?? null) }).filter(entry => resourceName(entry.name)));
         else record.files = data.files.map(file => typeof file === "string" ? file : file.name).filter(resourceName);
         record.listed = data.files.length; record.invalid = data.files.length - (root === "output" ? record.entries.length : record.files.length);
         record.loaded = true;

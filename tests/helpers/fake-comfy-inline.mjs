@@ -28,13 +28,12 @@ export function fakeComfyInline({ etag = '"e1"', body = "v1", fixture = null, ro
       file = state.roots[type]?.[name];
       if (!file) return new Response("nf", { status: 404 });
     }
-    const headers = { ETag: file?.etag ?? state.etag, "Content-Type": "image/png",
-      ...(file ? { "Content-Length": String(file.bytes.length) } : {}) };
-    if (req.method === "HEAD") return new Response(null, { headers });
-    if (gate && type) await gate({ type, name });
     const bytes = file ? file.bytes : fixture
       ? await readFile(new URL(`../fixtures/${fixture}`, import.meta.url).pathname)
       : new TextEncoder().encode(state.body);
+    const headers = { ETag: file?.etag ?? state.etag, "Content-Type": "image/png", "Content-Length": String(bytes.length) };
+    if (req.method === "HEAD") return new Response(null, { headers });
+    if (gate && type) await gate({ type, name });
     const range = req.headers.get("range");
     const m = range && /^bytes=(\d+)-(\d+)$/.exec(range);
     if (m) {

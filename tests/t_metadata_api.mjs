@@ -213,9 +213,10 @@ Deno.test("metaState: pending vs extracted vs none", async () => {
 
 Deno.test("listing: one statement per listing — no per-entry queries at 3000 files", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kz-list1-"));
+  const stamp = '"listing-fixture"';
   const names = Array.from({ length: 3000 }, (_, i) => `img-${String(i).padStart(4, "0")}.png`);
   const server = Deno.serve({ port: 0, hostname: "127.0.0.1" }, (req) => {
-    if (req.method === "HEAD") return new Response(null, { headers: { "Last-Modified": "Thu, 01 Jan 1970 00:00:00 GMT" } });
+    if (req.method === "HEAD") return new Response(null, { headers: { ETag: stamp, "Last-Modified": "Thu, 01 Jan 1970 00:00:00 GMT" } });
     if (new URL(req.url).pathname === "/internal/files/output") return Response.json(names);
     return new Response("nf", { status: 404 });
   });
@@ -227,7 +228,7 @@ Deno.test("listing: one statement per listing — no per-entry queries at 3000 f
     const ingest = new Ingest(store, hosts, { cache });
     const router = makeRouter({ hosts, store, settings, plugins: null, cache, ingest, inventory: makeTestInventory(hosts) });
     // a few rows so the join carries judgment + dims
-    await store.ingestFile("local", names[0], "aa".repeat(32), 100);
+    await store.ingestFile("local", names[0], "aa".repeat(32), 100, { stamp });
     await store.judgmentPatch("local", names[0], { vote: "up" });
     await store.entryDimsPut("local", names[1], { width: 64, height: 32 });
 

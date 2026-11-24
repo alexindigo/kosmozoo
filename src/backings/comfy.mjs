@@ -86,7 +86,7 @@ export async function stat(addr, name, kind = "output", { fetcher = fetch } = {}
 // both. Upstream serves some files as application/octet-stream (with
 // nosniff) — the browser can't render those, so map the extension when the
 // upstream type is useless.
-export async function read(addr, name, kind = "output", { range, idleMs = HOST_TIMEOUT_MS, fetcher = fetch } = {}) {
+export async function read(addr, name, kind = "output", { range, idleMs = HOST_TIMEOUT_MS, fetcher = fetch, signal } = {}) {
   if (!validName(name)) return { status: 400 };
   const controller = new AbortController();
   let timer;
@@ -100,7 +100,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
   try {
     r = await fetcher(viewUrl(addr, name, kind), {
       headers: range ? { Range: `bytes=${range[0]}-${range[1]}` } : undefined,
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
   } catch {
     clear();
@@ -112,6 +112,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
     return { status: r.status };
   }
   const headers = new Headers();
+  const { stamp, size } = interpretHeaders(r);
   const mime = EXT_MIME[name.split(".").pop().toLowerCase()];
   const ct = r.headers.get("Content-Type");
   if (mime && (!ct || /octet-stream/i.test(ct))) headers.set("Content-Type", mime);
@@ -119,7 +120,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
   const cl = r.headers.get("Content-Length");
   if (cl) headers.set("Content-Length", cl);
   const reader = r.body?.getReader();
-  if (!reader) { clear(); return { status: r.status, body: null, headers }; }
+  if (!reader) { clear(); return { status: r.status, body: null, headers, stamp, size }; }
   progress();
   const body = new ReadableStream({
     async pull(stream) {
@@ -136,7 +137,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
       try { await reader.cancel(reason); } finally { reader.releaseLock(); }
     },
   });
-  return { status: r.status, body, headers };
+  return { status: r.status, body, headers, stamp, size };
 }
 
 // Upload one image into the input dir (the same mechanism the ComfyUI web
@@ -617,7 +618,7 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
     const records = [], unavailable = [], current = new Set(listed.items.map((item) => item.name));
     for (const item of listed.items) {
       const result = results.get(item.name);
-      if (result?.kind === "present") records.push({ name: item.name, size: result.size ?? item.size, modified: result.modified });
+      if (result?.kind === "present") records.push({ name: item.name, size: result.size ?? item.size, modified: result.modified, stamp: result.stamp });
       else if (result?.kind === "not-found") unavailable.push({ name: item.name, reason: "confirmed-source-not-found", status: 404 });
       else throw new InventoryError("incomplete-metadata", `No valid metadata for ${item.name}`, { path: item.name });
     }

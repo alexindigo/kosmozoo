@@ -7,7 +7,7 @@
 
 import { sha256 } from "./cache.mjs";
 import { backingFor as defaultBackingFor, validEntryName, makeCollectionLifecycle } from "./backings/index.mjs";
-import { cancelled } from "./backings/inventory.mjs";
+import { bounded, cancelled } from "./backings/inventory.mjs";
 import { metaFromBytes, imageDims, EXTRACTOR_VERSION } from "./extractor.mjs";
 import { isResourceRoot } from "./parameters.mjs";
 
@@ -20,6 +20,9 @@ const DIMS_HEAD_BYTES = 65_536;
 // per-host cap on concurrent backing reads (the read gate below)
 const MAX_INFLIGHT_PER_HOST = 4;
 const MAX_BACKGROUND_PER_HOST = MAX_INFLIGHT_PER_HOST - 1;
+const OUTPUT_VERIFY_MS = 10_000;
+const verifiedBytes = (r, stamp, size) => r.stamp === stamp &&
+  (size == null || r.bytes.length === size) && (r.size == null || r.bytes.length === r.size);
 
 export class Ingest {
   #store;
@@ -28,6 +31,7 @@ export class Ingest {
   #revalidateMs;
   #inflight = new Map(); // "<collection>\0<name>\0<kind>" -> flight (single-flight)
   #extractions = new Map(); // content hash -> pending extractor result (aliases share work)
+  #outputChecks = new Map(); // incarnation/name/stamp -> verified body flight
   #lastCheck = new Map(); // "in:?collection:name" -> ts (revalidation debounce)
   // the read gate: one lane per backing address, two classes. "high" is a
   // human waiting on this exact image (the bytes route); "low" is
@@ -39,9 +43,10 @@ export class Ingest {
   #capture;
   #isCurrent;
   #backingFor;
+  #observedInventory;
   #lifetime;
 
-  constructor(store, hosts, { cache, revalidateMs = DEFAULT_REVALIDATE_MS, capture, isCurrent, backingFor = defaultBackingFor, lifetime }) {
+  constructor(store, hosts, { cache, revalidateMs = DEFAULT_REVALIDATE_MS, capture, isCurrent, backingFor = defaultBackingFor, lifetime, observedInventory = () => null }) {
     this.#store = store;
     this.#hosts = hosts;
     this.#cache = cache;
@@ -52,6 +57,7 @@ export class Ingest {
     this.#isCurrent = token => !lifetime?.signal.aborted && current(token);
     this.#backingFor = backingFor;
     this.#lifetime = lifetime;
+    this.#observedInventory = observedInventory;
   }
 
   #assertCurrent(token) { if (!this.#isCurrent(token)) throw cancelled(); }
@@ -92,7 +98,7 @@ export class Ingest {
     const l = this.#lane(addr);
     return new Promise((resolve, reject) => {
       const job = { priority, resolve, reject, fn: async () => {
-        if (token && !this.#isCurrent(token)) return this.#cancelled();
+        if (opts?.signal?.aborted || token && !this.#isCurrent(token)) return this.#cancelled();
         const reply = await this.#backingFor(addr).read(addr, name, kind, opts);
         // The slot owns the body too: response headers do not complete a
         // backing read. All read paths consume through this same gate.
@@ -118,10 +124,12 @@ export class Ingest {
   // bytes → hash → cache → content (+extract when stale) → entry. Returns
   // the hash. `kind` is the resource root: 'output' entries are inventory/
   // extraction owners; 'input'/'temp' are root-keyed cache rows, never extracted.
-  async ingest(collection, name, kind, { bytes, stamp = null, token = this.#capture(collection) }) {
+  async ingest(collection, name, kind, { bytes, stamp = null, token = this.#capture(collection),
+    expected, current = () => true, extract = true }) {
     if (!isResourceRoot(kind)) throw new TypeError(`unknown resource root: ${kind}`);
     this.#assertCurrent(token);
     if (!validEntryName(token.address, name)) throw new TypeError("bad entry path");
+    if (kind === "output") expected ??= this.#store.outputVersion(collection, name);
     const hash = await sha256(bytes);
     this.#assertCurrent(token);
     await this.#cache.put(hash, bytes);
@@ -131,13 +139,9 @@ export class Ingest {
       this.#store.resourceCachePut(collection, name, kind, hash, stamp, bytes.length, dims);
       return hash;
     }
-    const before = this.#store.fileInfo(collection, name);
-    await this.#store.ingestFile(collection, name, hash, bytes.length, {
-      stamp,
-      changed: !!before?.hash && before.hash !== hash,
-      dims,
-    });
-    await this.#extractIfStale(collection, name, hash, bytes, token);
+    if (!current()) throw cancelled();
+    if (!await this.#store.ingestFile(collection, name, hash, bytes.length, { stamp, dims, expected })) throw cancelled();
+    if (extract) await this.#extractIfStale(collection, name, hash, bytes, token);
     return hash;
   }
 
@@ -258,14 +262,29 @@ export class Ingest {
         return { hash: info.hash, bytes, status: 200 };
       }
     }
-    const r = await this.#readGated(addr, name, kind, undefined, flight.priority, flight, token);
+    const observed = kind === "output" ? this.#observedInventory(collection) : null;
+    const current = () => kind !== "output" || this.#observedInventory(collection) === observed;
+    const expected = kind === "output" ? this.#store.outputVersion(collection, name) : undefined;
+    if (expected?.hash) {
+      const stat = await this.#backingFor(addr).stat(addr, name, kind);
+      const stamp = stat?.stamp;
+      if (!this.#isCurrent(token) || !current()) return this.#cancelled();
+      if (!stamp) return { status: 404 };
+      const result = await this.#verifyOutput(token, name, stamp, expected, current, flight.priority, { flight, size: stat.size });
+      if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
+      return result;
+    }
+    const item = observed?.items.find(item => item.name === name);
+    const verifyStamp = item?.stamp;
+    const r = await this.#readGated(addr, name, kind, { verifyStamp }, flight.priority, flight, token);
     if (!this.#isCurrent(token)) return this.#cancelled();
     if (r.status !== 200) return { status: r.status };
     const bytes = r.bytes;
     if (!this.#isCurrent(token)) return this.#cancelled();
-    const stamp = (await this.#backingFor(addr).stat(addr, name, kind))?.stamp ?? null;
+    if (verifyStamp && !verifiedBytes(r, verifyStamp, item.size)) return { status: 409 };
+    const stamp = kind === "output" && r.stamp || (await this.#backingFor(addr).stat(addr, name, kind))?.stamp || null;
     if (!this.#isCurrent(token)) return this.#cancelled();
-    const hash = await this.ingest(collection, name, kind, { bytes, stamp, token });
+    const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current });
     if (!this.#isCurrent(token)) return this.#cancelled();
     return { hash, bytes, status: 200 };
   }
@@ -285,6 +304,56 @@ export class Ingest {
   }
 
   // --- revalidation (stale-while-revalidate over every backing kind) ---------
+
+  // One bounded reconciliation pass per accepted inventory candidate. Stamps
+  // are already present; never stat unchanged entries or wait for extraction.
+  async reconcileInventory(token, snapshot, current) {
+    const recorded = new Map(this.#store.entriesForCollection(token.id).map(row => [row.name, row]));
+    const changed = snapshot.items.filter(({ name, stamp }) => {
+      const row = recorded.get(name);
+      return stamp && row?.hash && stamp !== row.stamp && row.state !== "gone";
+    });
+    const budget = AbortSignal.timeout(OUTPUT_VERIFY_MS);
+    let cursor = 0;
+    await Promise.all(Array.from({ length: Math.min(changed.length, MAX_BACKGROUND_PER_HOST) }, async () => {
+      while (!budget.aborted && current() && this.#isCurrent(token) && cursor < changed.length) {
+        const { name, stamp, size } = changed[cursor++];
+        const row = recorded.get(name);
+        // A failed item retains its current SQL row, not the candidate's stamp.
+        await this.#verifyOutput(token, name, stamp, { hash: row.hash, stamp: row.stamp, revision: row.output_revision, state: row.state },
+          current, "low", { budget, size });
+      }
+    }));
+  }
+
+  #verifyOutput(token, name, stamp, expected, current, priority, { flight, budget, size } = {}) {
+    if (expected.state === "gone") return { status: 404 };
+    const key = `${token.incarnation}\0${name}\0${stamp}`;
+    const prior = this.#outputChecks.get(key);
+    if (prior?.valid()) {
+      if (priority === "high") prior.flight.upgrade?.();
+      return budget ? bounded(() => prior.promise, { signal: budget }).catch(() => this.#cancelled()) : prior.promise;
+    }
+    const signal = AbortSignal.any([AbortSignal.timeout(OUTPUT_VERIFY_MS), budget, this.#lifetime?.signal].filter(Boolean));
+    const valid = () => !signal.aborted && current() && this.#isCurrent(token);
+    const readFlight = flight ?? { priority };
+    const read = async () => {
+      if (!valid()) return this.#cancelled();
+      const r = await this.#readGated(token.address, name, "output", { signal, verifyStamp: stamp }, priority, readFlight, token);
+      if (!valid()) return this.#cancelled();
+      if (r.status !== 200) return { status: r.status };
+      if (!verifiedBytes(r, stamp, size)) return { status: 409 };
+      const hash = await this.ingest(token.id, name, "output", { bytes: r.bytes, stamp, expected, current: valid, token, extract: false });
+      return { hash, bytes: r.bytes, status: 200 };
+    };
+    const run = () => bounded(read, { signal }).catch(error => error.code === "cancelled" || signal.aborted ? this.#cancelled() : { status: 502 });
+    const promise = (this.#lifetime ? this.#lifetime.run(`verify output ${token.id}/${name}`, run) : run())
+      .catch(() => this.#cancelled()).finally(() => {
+        if (this.#outputChecks.get(key)?.promise === promise) this.#outputChecks.delete(key);
+      });
+    this.#outputChecks.set(key, { promise, flight: readFlight, valid });
+    return promise;
+  }
   //
   // Bytes ALWAYS serve from the cache — a request never waits on the source.
   // At most once per revalidateMs per file a request fires an async stamp
@@ -324,7 +393,10 @@ export class Ingest {
     const addr = token?.address;
     if (!addr) return;
     if (!validEntryName(addr, name)) return;
-    const stamp = (await this.#backingFor(addr).stat(addr, name, kind))?.stamp ?? null;
+    const observed = kind === "output" ? this.#observedInventory(collection) : null;
+    const current = () => this.#observedInventory(collection) === observed;
+    const stat = await this.#backingFor(addr).stat(addr, name, kind);
+    const stamp = stat?.stamp ?? null;
     if (!this.#isCurrent(token)) return this.#cancelled();
     if (stamp == null) return; // gone/unreachable — keep what we have
 
@@ -332,17 +404,17 @@ export class Ingest {
     if (!info) return;
     if (info.stamp != null && stamp === info.stamp) return; // unchanged
 
+    if (kind === "output") {
+      if (!info.hash || !current()) return;
+      const result = await this.#verifyOutput(token, name, stamp, this.#store.outputVersion(collection, name), current, "low", { size: stat.size });
+      if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
+      return;
+    }
+
     const r = await this.#readGated(addr, name, kind, undefined, "low", null, token);
     if (!this.#isCurrent(token)) return this.#cancelled();
     if (r.status !== 200) return; // unreadable right now — keep what we have
     const bytes = r.bytes;
-    const hash = await sha256(bytes);
-    if (!this.#isCurrent(token)) return this.#cancelled();
-    if (kind === "output" && info.hash === hash) {
-      this.#store.touchFileStamp(collection, name, stamp); // touch only
-      await this.#extractIfStale(collection, name, hash, bytes, token);
-      return;
-    }
     await this.ingest(collection, name, kind, { bytes, stamp, token });
   }
 }

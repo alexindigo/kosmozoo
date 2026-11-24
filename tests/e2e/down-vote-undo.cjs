@@ -82,7 +82,7 @@ const option = name => `.vz-input-option[data-input-name=${JSON.stringify(name)}
     assert(proof.lifetime.retained); assert(proof.lifetime.elapsed >= 4800 && proof.lifetime.elapsed < 5800);
     await set(NAME, null);
     // Failed persistence rolls back and offers no Undo.
-    await page.send('Fetch.enable', { patterns: [{ urlPattern: `*/entries/${NAME}/judgment`, requestStage: 'Request' }] });
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: `*/entries/${NAME}/judgment?*`, requestStage: 'Request' }] });
     let paused;
     const onPause = event => { const m = JSON.parse(event.data); if (m.method === 'Fetch.requestPaused') paused = m.params; };
     page.ws.addEventListener('message', onPause);

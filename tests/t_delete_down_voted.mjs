@@ -40,7 +40,8 @@ function fixture(mode = "trash") {
 for (const mode of ["trash", "unlink", "hide"]) Deno.test(`delete down-voted API: preview and exact confirmed names use ${mode}`, async () => {
   const r = fixture(mode);
   const preview = await r.request({ preview: true });
-  assertEquals(await preview.json(), { count: 2, names: ["a.png", "nested/b.png"], capability: mode });
+  assertEquals(await preview.json(), { count: 2, names: ["a.png", "nested/b.png"], capability: mode,
+    targets: [{ name: "a.png", outputRevision: 0 }, { name: "nested/b.png", outputRevision: 0 }] });
   assertEquals(r.calls, []);
   const response = await r.request({ names: ["a.png", "a.png", "star.png", "bookmark.png", "up.png", "absent.png"] });
   const result = await response.json();

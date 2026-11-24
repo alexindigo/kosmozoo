@@ -13,7 +13,7 @@ export function interpretHeaders(response) {
   const rawSize = h.get("Content-Length"), lm = h.get("Last-Modified"), etag = h.get("ETag");
   const size = rawSize === null ? null : /^(0|[1-9]\d*)$/.test(rawSize) && Number.isSafeInteger(Number(rawSize)) ? Number(rawSize) : NaN;
   const atMs = parseHttpDate(lm);
-  return { stamp: etag ?? (lm || rawSize ? `${lm}|${rawSize}` : null), size,
+  return { stamp: etag || (atMs !== null && !Number.isNaN(size) ? `${lm}|${rawSize}` : null), size,
     modified: atMs === null ? null : { atMs, precisionMs: 1000, source: "http-last-modified" } };
 }
 

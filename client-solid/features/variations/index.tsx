@@ -48,7 +48,8 @@ export function install(store) {
       // A foreign catalogue retains its own judgments, never a name/hash alias.
       const local = sameOrigin(origin, sourceOrigin(origin.source, store.state.hosts[origin.source]))
         ? store.state.entryFor({ remote: origin.source, image: record.name })?.entry : null;
-      const judgment = local?.filename === record.name && local.host === origin.source ? local.judgment : record.judgment;
+      const judgment = local?.filename === record.name && local.host === origin.source &&
+        (local.outputRevision ?? 0) >= (record.outputRevision ?? 0) ? local.judgment : record.judgment;
       return { judgment, visible: judgmentVisible(judgment, store.state.judgmentPrefs) };
     },
     uploadInput(hostName, form, origin) { return api.uploadInput(hostName, form, origin); },

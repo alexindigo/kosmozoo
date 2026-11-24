@@ -34,6 +34,9 @@ Deno.test("read gate: a high-priority read jumps the background queue", async ()
   // a human-visible read of a DIFFERENT file lands behind them
   const high = ingest.ensure("c", "high.png", "output", { priority: "high" });
   await high;
+  // Inspect the terminal order, not whichever lows happened to start before
+  // the foreground response and its SQLite/cache work settled.
+  await Promise.all(lows);
 
   // the high read must NOT be last: treated as background it would run
   // after all 8 lows; the gate serves it before the last low completes
@@ -43,7 +46,6 @@ Deno.test("read gate: a high-priority read jumps the background queue", async ()
   assert(highAt < order.indexOf(lastLow),
     `high (at ${highAt}) beat the last low (at ${order.indexOf(lastLow)}): ${order.join(",")}`);
 
-  await Promise.all(lows);
   // every read completed (8 lows + the high one)
   assert(order.length === 9, `all 9 reads completed: ${order.length}`);
 

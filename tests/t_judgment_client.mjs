@@ -663,3 +663,30 @@ Deno.test("judgment lifecycle: release and read cleanup cannot reclaim an active
   await saving;
   assertEquals(writer.size, 0);
 });
+
+Deno.test("output replacement isolates acks, overlays, Undo and drafts from replacement feedback", async () => {
+  await withStore(async ({ store, requests, holdWrites, listing }) => {
+    const id = "h:a.png";
+    await store.actions.judgments.setVote(id, "down");
+    const undo = store.state.chips.find(c => c.action);
+    holdWrites();
+    const saving = store.actions.judgments.toggleFavorite(id);
+    const queued = store.actions.judgments.toggleBookmark(id);
+    const save = (...args) => { throw Error(`retired draft attempted to save: ${args[0]}`); };
+    store.actions.notes.setDraft(id, "pos", "draft for original", save);
+    await tick(); assertEquals(requests.length, 1);
+    const replacement = listing();
+    Object.assign(replacement[0], { outputRevision: 1, hash: "new", judgment: { notes: { pos: "replacement note" } } });
+    api.entries = async () => replacement;
+    await store.actions.ui.refresh();
+    assertEquals(store.state.drafts[`${id}:pos`], undefined);
+    assertEquals(store.state.images[0].judgment, { notes: { pos: "replacement note" } });
+    assertEquals(await store.actions.notes.flushDraft(id, "pos", save, 0), undefined);
+    await store.actions.status.run(undo.slot);
+    requests[0].resolve({});
+    assertEquals((await saving).ok, false);
+    assertEquals((await queued).ok, false);
+    assertEquals(requests.length, 1, "queued work and Undo never sent against replacement");
+    assertEquals(store.state.images[0].judgment, { notes: { pos: "replacement note" } });
+  });
+});

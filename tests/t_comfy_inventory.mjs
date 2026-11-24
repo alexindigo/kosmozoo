@@ -199,7 +199,7 @@ Deno.test("inventory: absence alone allows stock root; known recursive failure c
   try {
     const flat = await client.inventory();
     assertEquals(flat.coverage, "root-only"); assertEquals(flat.folders, [""]);
-    assertEquals(flat.items, [{ name: "root.png", size: 123, modified: { atMs: 1000, precisionMs: 1000, source: "http-last-modified" } }]);
+    assertEquals(flat.items, [{ name: "root.png", size: 123, modified: { atMs: 1000, precisionMs: 1000, source: "http-last-modified" }, stamp: '"opaque"' }]);
     assertEquals(flat.subfolders.supported, false);
     mode = "recursive"; clock = 60_001;
     const good = await client.inventory();

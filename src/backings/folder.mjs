@@ -72,7 +72,7 @@ export function createBinding(addr, { clock, epoch, waveTimeoutMs, readerTimeout
     for (const name of discovered) {
       const result = observed.get(name);
       if (result?.kind === "not-file") { discovered.delete(name); continue; }
-      if (current.includes(name) && result?.kind === "present") records.push({ name, size: result.size, modified: result.modified });
+      if (current.includes(name) && result?.kind === "present") records.push({ name, size: result.size, modified: result.modified, stamp: result.stamp });
       else if (result?.kind === "not-found") unavailable.push({ name, status: 404, reason: "confirmed-source-not-found" });
     }
     return { records, discovered: [...discovered], unavailable, flat: true, coverage: "root-only",
@@ -108,7 +108,7 @@ export async function stat(addr, name, kind = "output") {
 
 // Read bytes. `range: [start, end]` (inclusive) reads just that head slice —
 // the dims pass never touches the rest of the file .
-export async function read(addr, name, kind = "output", { range } = {}) {
+export async function read(addr, name, kind = "output", { range, verifyStamp, signal } = {}) {
   if (kind === "temp") return { status: 404 };
   if (!assertSafeName(name)) return { status: 400 };
   const full = join(folderPath(addr), name);
@@ -132,11 +132,17 @@ export async function read(addr, name, kind = "output", { range } = {}) {
     }
   }
   try {
-    const bytes = await readFile(full);
+    const before = verifyStamp ? await stat(addr, name, kind) : null;
+    if (verifyStamp && before?.stamp !== verifyStamp) return { status: 409 };
+    const bytes = await readFile(full, { signal });
+    if (verifyStamp) {
+      const after = await stat(addr, name, kind);
+      if (after?.stamp !== verifyStamp || before.size !== bytes.length || after.size !== bytes.length) return { status: 409 };
+    }
     const headers = new Headers();
     if (mime) headers.set("Content-Type", mime);
     headers.set("Content-Length", String(bytes.length));
-    return { status: 200, body: bytes, headers };
+    return { status: 200, body: bytes, headers, stamp: before?.stamp };
   } catch {
     return { status: 404 };
   }

@@ -14,7 +14,7 @@
 
 import { createSignal, createMemo, createEffect, on, onCleanup, getOwner, createContext, useContext, untrack, batch } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { api, resourceSource, parseResourceSource, compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot } from "/js/api.mjs";
+import { api, outputDisplayUrl, resourceSource, parseResourceSource, compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot } from "/js/api.mjs";
 import { metaFromPngBytes } from "/shared/extractor.mjs";
 import { makeKeymap, comboFromEvent } from "/js/keys.mjs";
 import {
@@ -474,7 +474,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         ...identity,
         name: file,
         host: source,
-        src: api.entryBytesUrl(source, file),
+        src: index >= 0 ? outputDisplayUrl(st.images[index]) : api.entryBytesUrl(source, file),
         meta: null,
       };
     }
@@ -720,19 +720,21 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     setStatus: value => setSt("scraper", reconcile(value)),
     // The identities a reply may publish into: every entry, or the named ones.
     capture: (names) => {
-      if (!names) return new Map(st.images.map(image => [image.filename, image.hash]));
+      const identity = image => `${image.outputRevision}:${image.hash ?? ""}`;
+      if (!names) return new Map(st.images.map(image => [image.filename, identity(image)]));
       const byId = imageIdxById(), out = new Map();
       for (const name of names) {
         const idx = byId.get(`${sourceSession.id}:${name}`);
-        if (idx !== undefined) out.set(name, st.images[idx].hash);
+        if (idx !== undefined) out.set(name, identity(st.images[idx]));
       }
       return out;
     },
-    apply(name, meta, dims, owner, snapshot) {
+    apply(name, meta, dims, owner, snapshot, outputRevision) {
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
-      if (!snapshot.has(name) || snapshot.get(name) !== image.hash) return false;
+      if (snapshot.get(name) !== `${image.outputRevision}:${image.hash ?? ""}` ||
+          outputRevision != null && outputRevision !== image.outputRevision) return false;
       let graphChanged = false;
       if (meta && !image.meta) { setSt("images", idx, { meta, extracted: true }); graphChanged = true; }
       if (dims?.width && dims?.height && !(image.width && image.height)) {
@@ -746,6 +748,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
+      if (record.outputRevision != null && record.outputRevision !== image.outputRevision) return false;
       if ((image.hash ?? "") !== identity || image.hash && record.hash && record.hash !== image.hash) return false;
       const patch = {};
       if (record.meta && !image.meta) patch.meta = record.meta;
@@ -810,7 +813,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // --- image list load -----------------------------------------------------------
   const judgments = makeJudgments({
     entryFor: (id) => st.images[imageIdx(id)],
-    write: (collection, filename, patch) => api.setJudgment(collection, filename, patch),
+    sourceFor: id => sourceRecords.get(id),
+    isCurrent: target => !disposed && sourceRecords.get(target.host) === target.source,
+    write: (collection, filename, patch, target) => api.setJudgment(collection, filename, patch, {
+      origin: sourceOrigin(collection, target.source?.host), outputRevision: target.outputRevision,
+    }),
     onError: (message) => actions.status.error(message),
     onDownVote(event) {
       if (disposed) { event.dispose(); return; }
@@ -864,6 +871,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const name = s.id, wasReady = s.inventoryReady;
     const floor = s.acceptedArrivalSeq ?? s.arrivalFloor;
     let idx = -1;
+    const changedContent = [];
     batch(() => {
       if (s.source) {
         s.source.setReachability(true);
@@ -872,22 +880,29 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       setSt("images", reconcile(inventory.entries.map((e) => {
         const id = `${name}:${e.name}`, live = st.images[imageIdx(id)], start = before.get(id);
-        const sameContent = live && !(e.hash && live.hash && e.hash !== live.hash);
+        const outputRevision = e.outputRevision ?? 0;
+        const sameContent = live && outputRevision === live.outputRevision && !(e.hash && live.hash && e.hash !== live.hash);
+        if (live && !sameContent) changedContent.push(id);
         const enriched = sameContent ? live : null;
         return {
-          id, host: name, filename: e.name,
+          id, host: name, filename: e.name, outputRevision,
           size: e.size ?? enriched?.size ?? null, hash: e.hash ?? enriched?.hash ?? null, state: e.state,
           meta: enriched?.meta && enriched.meta !== start?.meta ? enriched.meta : e.meta ?? enriched?.meta ?? null,
           extracted: e.extracted || !!enriched?.extracted,
           generationTimeMs: enriched?.generationTimeMs,
           generationTimeRevision: enriched?.generationTimeRevision,
-          judgment: judgments.overlay(id, e.judgment, read),
+          judgment: judgments.overlay(id, e.judgment, read, { host: name, outputRevision }),
           width: enriched?.width && enriched.width !== start?.width ? enriched.width : e.width ?? enriched?.width ?? null,
           height: enriched?.height && enriched.height !== start?.height ? enriched.height : e.height ?? enriched?.height ?? null,
           modified: e.modified ?? null,
           arrivalSeq: e.arrivalSeq ?? null,
         };
       })));
+      retireStaleDrafts();
+      if (changedContent.length) {
+        sizes_.reconcile();
+        for (const id of changedContent) window_.replace(st.images[imageIdx(id)]);
+      }
       if (inventory.coverage === "recursive" || s.source?.host.kind === "folder") {
         sourceSelection.prune(name, s.address, inventory.entries.map(entry => entry.name));
         selectionChanged();
@@ -1150,15 +1165,20 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   }
 
   async function deleteImages(images) {
-    closeDeletedWorkbench(images);
-    const addresses = images.map(img => hostsView()[img.host]?.address);
-    const results = await Promise.allSettled(images.map((img) => api.deleteEntry(img.host, img.filename)));
+    const stillCurrent = img => {
+      const live = st.images[imageIdx(img.id)];
+      return !disposed && sourceRecords.get(img.host) === img.source && (!live || live.outputRevision === img.outputRevision);
+    };
+    const addresses = images.map(img => img.source?.address);
+    const results = await Promise.allSettled(images.map((img) => stillCurrent(img)
+      ? api.deleteEntry(img.host, img.filename, { outputRevision: img.outputRevision, origin: img.origin })
+      : Promise.reject(new Error("Output or source changed; close and review the current image"))));
     const okIds = new Set();
     results.forEach((r, i) => {
       if (r.status === "fulfilled") {
-        okIds.add(images[i].id);
+        if (stillCurrent(images[i])) okIds.add(images[i].id);
       } else {
-        console.error(`delete failed: ${images[i].filename}: ${r.reason?.message ?? r.reason}`);
+        actions.status.error(`Delete failed: ${images[i].filename}: ${r.reason?.detail || r.reason?.message || r.reason}`);
       }
     });
     if (okIds.size === 0) return false; // nothing succeeded
@@ -1207,8 +1227,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     isCurrent: source => !disposed && sourceRecords.get(source.id) === source.record,
     read: confirmDelete, publish: setConfirmDelete,
     preview: (source, options) => api.deleteDownVoted(source.id, { preview: true }, source.origin, options),
-    remove: (source, names) => api.deleteDownVoted(source.id, { names }, source.origin),
-    apply: (source, names) => applyDeletedImages(names.map(filename => ({ id: `${source.id}:${filename}`, host: source.id, filename }))),
+    remove: (source, targets) => api.deleteDownVoted(source.id, { targets }, source.origin),
+    apply: (source, names, targets) => {
+      const revisions = new Map(targets.map(target => [target.name, target.outputRevision]));
+      applyDeletedImages(names.flatMap(filename => {
+        const id = `${source.id}:${filename}`, live = st.images[imageIdx(id)];
+        return !live || live.outputRevision === revisions.get(filename) ? [{ id, host: source.id, filename }] : [];
+      }));
+    },
     status: message => actions.status.info(message), closeMenu: () => setMenuOpen(false),
   });
 
@@ -1228,8 +1254,35 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     a.remove();
   }
   // note autosave: one timer per note key, owned by the store 
-  const noteTimers = {};
+  const noteDrafts = new Map(), retiredNoteDrafts = new Set();
   const NOTE_SAVE_MS = 500;
+  function clearNoteDraft(key, draft) {
+    if (!draft || noteDrafts.get(key) !== draft) return;
+    clearTimeout(draft.timer);
+    noteDrafts.delete(key);
+    setSt("drafts", key, undefined);
+    judgments.release(draft.id, key, draft.record);
+  }
+  function retireNoteDraft(key, draft) {
+    // Retain unsent text for the page lifetime without making it a draft on
+    // any new output revision. In-flight saves keep their captured record.
+    retiredNoteDrafts.add({ id: draft.id, sign: draft.sign, text: draft.text, outputRevision: draft.record.outputRevision });
+    clearNoteDraft(key, draft);
+    actions.status.error(`Feedback not carried forward for ${draft.record.filename}: the output or source changed`);
+  }
+  function retireStaleDrafts() {
+    for (const [key, draft] of noteDrafts) {
+      if (!judgments.current(draft.id, draft.record)) retireNoteDraft(key, draft);
+    }
+  }
+  async function saveNoteDraft(key, draft, save) {
+    if (noteDrafts.get(key) !== draft || disposed) return;
+    clearTimeout(draft.timer);
+    if (!judgments.current(draft.id, draft.record)) { retireNoteDraft(key, draft); return; }
+    const result = await save?.(draft.text, draft.id, draft.record);
+    if (result?.ok && judgments.current(draft.id, draft.record)) clearNoteDraft(key, draft);
+    return result;
+  }
 
   // : every card's size is DATA before it renders — listing dims →
   // meta dims → off-DOM measurement (sizes store). The virtualizer's item
@@ -1272,7 +1325,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     srcFor: (id) => {
       if (inlineTargets.has(id)) return inlineTargets.get(id).src;
       const img = st.images[imageIdxById().get(id)];
-      return img ? api.entryBytesUrl(img.host, img.filename) : null;
+      return img ? outputDisplayUrl(img) : null;
     },
     imageAt: (i) => st.images[i],
     entryFor: (id) => st.images[imageIdxById().get(id)],
@@ -1333,8 +1386,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     entryAt: feedEntryAt,
     count: () => entriesWithKnownSize().length,
     admit: (entry, onStart, { valid, nonce }) => {
-      const s = sourceSession, hash = entry.hash;
-      const live = () => ownsSession(s) && valid() && st.images[imageIdx(entry.id)]?.hash === hash;
+      const s = sourceSession, hash = entry.hash, revision = entry.outputRevision;
+      const live = () => {
+        const image = st.images[imageIdx(entry.id)];
+        return ownsSession(s) && valid() && image?.hash === hash && image?.outputRevision === revision;
+      };
       acquisition.submit({ key: Symbol("feed-src-admission"), id: entry.id, resource: false, valid: live,
         run: () => {
           const interest = { onStart, valid: live, nonce };
@@ -1710,6 +1766,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     resolveMembership();
     runtimeIdentity.dispose();
     downVotedDeletion.dispose();
+    for (const draft of noteDrafts.values()) clearTimeout(draft.timer);
+    noteDrafts.clear(); retiredNoteDrafts.clear();
     sourceDiscovery.dispose();
     for (const disposeFeature of featureDisposals) disposeFeature();
     featureDisposals.clear();
@@ -2120,33 +2178,26 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     notes: {
       setDraft(id, cls, text, save) {
         const key = `${id}:${cls}`;
-        judgments.retain(id, key);
+        const previous = noteDrafts.get(key);
+        if (previous && !judgments.current(id, previous.record)) retireNoteDraft(key, previous);
+        const { ok, record } = judgments.retain(id, key);
+        if (!ok) return;
+        clearTimeout(previous?.timer);
+        const draft = { id, sign: cls, text, record, timer: setTimeout(() => saveNoteDraft(key, draft, save), NOTE_SAVE_MS) };
+        noteDrafts.set(key, draft);
         setSt("drafts", key, text);
-        clearTimeout(noteTimers[key]);
-        noteTimers[key] = setTimeout(async () => {
-          delete noteTimers[key];
-          const result = await save?.(text, id);
-          if (result?.ok && st.drafts[key] === text) actions.notes.clearDraft(id, cls);
-        }, NOTE_SAVE_MS);
       },
-      async flushDraft(id, cls, save) {
+      flushDraft(id, cls, save, outputRevision) {
         const key = `${id}:${cls}`;
-        const text = st.drafts[key];
-        clearTimeout(noteTimers[key]);
-        delete noteTimers[key];
-        if (text === undefined) return;
-        judgments.retain(id, key);
-        const result = await save?.(text, id);
-        if (result?.ok && st.drafts[key] === text) actions.notes.clearDraft(id, cls);
-        return result;
+        const draft = noteDrafts.get(key);
+        if (!draft || outputRevision != null && outputRevision !== draft.record.outputRevision) return;
+        return saveNoteDraft(key, draft, save);
       },
       clearDraft(id, cls) {
         const key = `${id}:${cls}`;
-        clearTimeout(noteTimers[key]);
-        delete noteTimers[key];
-        setSt("drafts", key, undefined);
-        judgments.release(id, key);
+        clearNoteDraft(key, noteDrafts.get(key));
       },
+      save: judgments.saveNote,
     },
 
     ui: {
@@ -2240,7 +2291,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     },
 
     confirm: {
-      open(req) { if (confirmDelete()?.kind === "down-voted" && !downVotedDeletion.cancel()) return false; setConfirmDelete(req); },
+      open(req) {
+        if (confirmDelete()?.kind === "down-voted" && !downVotedDeletion.cancel()) return false;
+        const capture = image => {
+          const live = st.images[imageIdx(image.id)], source = sourceRecords.get(image.host);
+          return { ...image, source, origin: sourceOrigin(image.host, source?.host), outputRevision: live?.outputRevision ?? 0 };
+        };
+        setConfirmDelete(req.image ? { image: capture(req.image) } : { images: req.images.map(capture) });
+      },
       close() { if (confirmDelete()?.kind === "down-voted") return downVotedDeletion.cancel(); setConfirmDelete(null); },
     },
 

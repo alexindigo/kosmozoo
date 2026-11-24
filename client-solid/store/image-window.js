@@ -56,12 +56,12 @@ export function makeImageWindow({ entryAt, count, admit, rippleMs = RIPPLE_MS })
 
   function addEntry(e, nonce) {
     if (!e || errored.has(e.id)) return;
-    const owner = generation;
+    const owner = generation, identity = e.hash;
     admit(e, request => {
       if (owner !== generation) return;
       const previous = requests.get(e.id);
-      requests.set(e.id, { ...request, identity: e.hash });
-      if (!members.has(e.id) || previous?.src !== request.src || previous?.identity !== e.hash || nonce) { members.add(e.id); bump(); }
+      requests.set(e.id, { ...request, identity });
+      if (!members.has(e.id) || previous?.src !== request.src || previous?.identity !== identity || nonce) { members.add(e.id); bump(); }
     }, { valid: () => owner === generation, nonce });
   }
 
@@ -174,5 +174,11 @@ export function makeImageWindow({ entryAt, count, admit, rippleMs = RIPPLE_MS })
     requests.clear();
   };
 
-  return { getSrc, markStarted, markLoaded, markError, retry, clear, settle, coverRange, freeze, recompute: bump };
+  function replace(entry) {
+    const id = entry.id, wanted = members.delete(id);
+    startedIds.delete(id); loadedIds.delete(id); errored.delete(id); retryNonce.delete(id); requests.delete(id);
+    if (wanted) { bump(); addEntry(entry); }
+  }
+
+  return { getSrc, markStarted, markLoaded, markError, retry, clear, settle, coverRange, freeze, replace, recompute: bump };
 }

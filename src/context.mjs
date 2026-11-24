@@ -68,6 +68,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   const inventory = remember("inventory", fakes.inventory ?? backings.makeCollectionInventory(hosts, {
     incarnationOf: (id, address) => store.collectionIncarnation(id, address),
     bindingFactory: scopedBackings.createBindingFor,
+    reconcileSnapshot: (token, snapshot, current) => ingest.reconcileInventory?.(token, snapshot, current),
     onSnapshot: (id, _address, snapshot, token) => store.arrivals.observe(id, snapshot.items.map(item => item.name), token),
     onRetire: token => store.arrivals.forget(token.id),
   }), fakes.inventory != null);
@@ -75,6 +76,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
     cache,
     backingFor: scopedBackings.backingFor, lifetime,
     capture: inventory.capture, isCurrent: inventory.isCurrent,
+    observedInventory: inventory.peek,
     // the default lives in ingest.mjs; the env override is the only knob
     ...(env.KOZMOZOO_REVALIDATE_MS == null ? {} : { revalidateMs: Number(env.KOZMOZOO_REVALIDATE_MS) }),
   });

@@ -1,4 +1,4 @@
-// src/store.mjs - the engine store: content / collection / entry (schema v11)
+// src/store.mjs - the engine store: content / collection / entry (schema v12)
 // + the discovered-node registry.
 //
 // content — what the bytes ARE: hash → meta, dims, workflow flag
@@ -18,7 +18,7 @@ import { splitHostKey } from "./collections.mjs";
 import { SourceArrivals } from "./source-arrivals.mjs";
 import { isResourceRoot } from "./parameters.mjs";
 
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 const CORE_JUDGMENT_FIELDS = new Set(["vote", "favorite", "bookmark", "notes"]);
 
 // @db/sqlite int64 reads already return Number for safe INTEGERs. Keep the
@@ -247,6 +247,25 @@ MIGRATIONS.push(db => db.transaction(() => {
   assignMissingIncarnations(db);
 })());
 
+// v11 -> v12: version the current output and preserve its displaced feedback.
+MIGRATIONS.push(db => db.transaction(() => {
+  if (!prepare(db, "PRAGMA table_info(entry)").all().some(column => column.name === "output_revision")) {
+    db.exec("ALTER TABLE entry ADD COLUMN output_revision INTEGER NOT NULL DEFAULT 0");
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS output_feedback (
+    incarnation TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL REFERENCES content(hash),
+    vote TEXT, favorite INTEGER, bookmark INTEGER, notes TEXT, plugin_fields TEXT,
+    PRIMARY KEY(incarnation, name, hash)
+  );
+  CREATE TRIGGER IF NOT EXISTS guard_output_hash_revision
+    BEFORE UPDATE OF hash ON entry
+    WHEN OLD.kind = 'output' AND OLD.hash IS NOT NULL AND NEW.hash IS NOT OLD.hash
+      AND (typeof(NEW.output_revision) <> 'integer' OR NEW.output_revision <= OLD.output_revision)
+    BEGIN
+      SELECT RAISE(ABORT, 'output hash change requires revision advance');
+    END;`);
+})());
+
 // Every recurring statement is prepared ONCE (audit D9: a prepare per call
 // is a compile per call — a 3000-file listing compiled ~10k statements).
 // The registry is prepared eagerly in open right after the migrations.
@@ -317,16 +336,17 @@ const STATEMENTS = {
          hash = excluded.hash, stamp = excluded.stamp, state = 'ingested', last_seen = excluded.last_seen`,
   hashFor: "SELECT hash FROM entry WHERE collection = ? AND name = ? AND kind = 'output'",
   fileInfo: "SELECT hash, stamp FROM entry WHERE collection = ? AND name = ? AND kind = 'output'",
+  outputVersion: "SELECT hash, stamp, output_revision AS revision, state FROM entry WHERE collection = ? AND name = ? AND kind = 'output'",
   entryGet: "SELECT collection, name, kind, hash, stamp, state, vote, favorite, bookmark, notes, hidden, plugin_fields, width, height, first_seen, last_seen FROM entry WHERE collection = ? AND name = ? AND kind = ?",
   // one joined row per entry (entry ⟕ content) — judgment, dims and byte
   // size arrive in the SAME row, so a listing never queries per entry
-  entryJoined: `SELECT e.name, e.hash, e.state, e.hidden, e.vote, e.favorite, e.bookmark, e.notes, e.plugin_fields,
+  entryJoined: `SELECT e.name, e.hash, e.stamp, e.output_revision, e.state, e.hidden, e.vote, e.favorite, e.bookmark, e.notes, e.plugin_fields,
        CASE WHEN e.hash IS NULL THEN e.width ELSE c.width END AS width,
        CASE WHEN e.hash IS NULL THEN e.height ELSE c.height END AS height,
        c.bytes, c.meta
      FROM entry e LEFT JOIN content c ON c.hash = e.hash
      WHERE e.collection = ? AND e.name = ? AND e.kind = 'output'`,
-  entriesForCollection: `SELECT e.name, e.hash, e.state, e.hidden, e.vote, e.favorite, e.bookmark, e.notes, e.plugin_fields,
+  entriesForCollection: `SELECT e.name, e.hash, e.stamp, e.output_revision, e.state, e.hidden, e.vote, e.favorite, e.bookmark, e.notes, e.plugin_fields,
        CASE WHEN e.hash IS NULL THEN e.width ELSE c.width END AS width,
        CASE WHEN e.hash IS NULL THEN e.height ELSE c.height END AS height,
        c.bytes, c.meta
@@ -342,15 +362,26 @@ const STATEMENTS = {
        ON CONFLICT(hash) DO UPDATE SET bytes = COALESCE(excluded.bytes, content.bytes),
          width = COALESCE(excluded.width, content.width),
          height = COALESCE(excluded.height, content.height)`,
-  contentRefs: "SELECT COUNT(*) FROM entry WHERE hash = ?",
-  contentDelete: "DELETE FROM content WHERE hash = ?",
   entriesByHash: "SELECT collection, name FROM entry WHERE hash = ? AND kind = 'output'",
   entryOutputIngest: `INSERT INTO entry (collection, name, kind, hash, stamp, state, first_seen, last_seen)
        VALUES (?, ?, 'output', ?, ?, 'ingested', ?, ?)
        ON CONFLICT(collection, name, kind) DO UPDATE SET
          width = NULL, height = NULL,
-         hash = excluded.hash, stamp = excluded.stamp, state = 'ingested', last_seen = excluded.last_seen`,
-  touchFileStamp: "UPDATE entry SET stamp = ? WHERE collection = ? AND name = ? AND kind = 'output'",
+         hash = excluded.hash, stamp = excluded.stamp,
+         state = CASE WHEN entry.state = 'gone' THEN 'gone' ELSE 'ingested' END, last_seen = excluded.last_seen`,
+  archiveOutputFeedback: `INSERT OR REPLACE INTO output_feedback (incarnation, name, hash, vote, favorite, bookmark, notes, plugin_fields)
+       SELECT c.incarnation, e.name, e.hash, e.vote, e.favorite, e.bookmark, e.notes, e.plugin_fields
+       FROM entry e JOIN collection c ON c.id = e.collection
+       WHERE e.collection = ? AND e.name = ? AND e.kind = 'output'`,
+  remapOutput: `UPDATE entry SET hash = ?1, stamp = ?2, last_seen = ?3,
+        width = NULL, height = NULL,
+        state = CASE WHEN state = 'gone' THEN 'gone' ELSE 'ingested' END,
+        output_revision = output_revision + 1,
+        (vote, favorite, bookmark, notes, plugin_fields) = (
+          SELECT f.vote, f.favorite, f.bookmark, f.notes, f.plugin_fields
+          FROM output_feedback f JOIN collection c ON f.incarnation = c.incarnation
+          WHERE c.id = entry.collection AND f.name = entry.name AND f.hash = ?1
+        ) WHERE collection = ?4 AND name = ?5 AND kind = 'output'`,
   metaStateJoin: `SELECT c.meta FROM entry e JOIN content c ON c.hash = e.hash
        WHERE e.collection = ? AND e.name = ? AND e.kind = 'output'`,
   metaPut: `INSERT INTO content (hash, meta, has_workflow, ext, updated_at)
@@ -1072,33 +1103,30 @@ export class Store {
 
   // Called when bytes are ingested: the entry points at the (new) hash.
   // opts.stamp — the source-content stamp at ingestion (null when unknown).
-  // opts.changed — this is a RE-ingest of a file whose content changed:
-  // the OLD hash's meta belongs to the old bytes; it is dropped only when
-  // no other entry still references it (shared content keeps its meta).
-  async ingestFile(host, filename, hash, size, { stamp = null, changed = false, dims = null } = {}) {
+  // Ingest's source/observation fence runs immediately before this call. The
+  // hash/stamp compare and swap, archive and restore have one SQL boundary.
+  async ingestFile(host, filename, hash, size, { stamp = null, dims = null, expected } = {}) {
     this.#ensureCollection(host);
     const now = Date.now();
-    const old = this.#q.hashFor.value(host, filename)?.[0] ?? null;
-
-    // the content row exists as soon as the bytes do (meta filled by metaPut;
-    // inserted BEFORE the entry — entry.hash references content.hash). Dims
-    // land when the bytes yield them; never wiped by a dimless re-ingest.
-    const changedDims = this.#ingestContent(hash, size, dims, now);
-
-    this.#q.entryOutputIngest.run(host, filename, hash, stamp, now, now);
-
-    if (changed && old && old !== hash) {
-      const refs = this.#q.contentRefs.value(old)[0];
-      if (refs === 0) this.#q.contentDelete.run(old);
-    }
-    this.#bumpMeta(host, filename, hash, { aliasMeta: false,
-      aliasDims: changedDims });
+    const committed = this.#db.transaction(() => {
+      const old = this.outputVersion(host, filename);
+      if (expected && (old.hash !== expected.hash || old.stamp !== expected.stamp || old.revision !== expected.revision ||
+        (old.state === "gone") !== (expected.state === "gone"))) return null;
+      const remapped = !!old.hash && old.hash !== hash;
+      if (remapped) this.#q.archiveOutputFeedback.run(host, filename);
+      const changedDims = this.#ingestContent(hash, size, dims, now);
+      if (remapped) this.#q.remapOutput.run(hash, stamp, now, host, filename);
+      else this.#q.entryOutputIngest.run(host, filename, hash, stamp, now, now);
+      return { changedDims, remapped };
+    })();
+    if (!committed) return false;
+    if (committed.remapped) this.arrivals.changed(host);
+    this.#bumpMeta(host, filename, hash, { aliasMeta: false, aliasDims: committed.changedDims });
+    return true;
   }
 
-  // Same content, newer source stamp (a touch, or a new ETag over identical
-  // bytes): refresh the stamp only.
-  touchFileStamp(host, filename, stamp) {
-    this.#q.touchFileStamp.run(stamp, host, filename);
+  outputVersion(host, filename) {
+    return this.#q.outputVersion.get(host, filename) ?? { hash: null, stamp: null, revision: 0, state: null };
   }
 
   // --- hidden (delete fallback on hosts that can't delete) ----------------
@@ -1243,7 +1271,10 @@ export class Store {
 
   // Whitelisted, deep-pruned, ONE statement. Fields: vote | favorite | bookmark | notes
   // | plugins.<ns>.<field>; null/"" values prune (defaults store as absent).
-  judgmentPatch(host, filename, patch) {
+  judgmentPatch(host, filename, patch, { expectedRevision } = {}) {
+    if (expectedRevision !== undefined && this.outputVersion(host, filename).revision !== expectedRevision) {
+      return { ok: false, stale: true, error: "Output changed before saving feedback; refresh and review the current image" };
+    }
     const cur = this.#readJudgment(host, filename) ?? {};
     const next = {
       vote: cur.vote ?? null,
