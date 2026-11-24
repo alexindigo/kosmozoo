@@ -1351,8 +1351,13 @@ returns a plain cleanup promise draining known leases and every already-admitted
 open. Each lease joins one serial DELETE transaction, with at most one retry in
 that retirement pass. Concurrent disposal shares the drain; acknowledged leases
 cannot be re-enrolled. Terminal failures remain retained with rejected cleanup
-outcomes and an error; a later explicit pass may retry them. Open POSTs, uploads
-and Runs never retry through cleanup. Store teardown is not an awaited contract.
+outcomes; a later explicit pass may retry them. In the active page, failed,
+unacknowledged releases share one warning: `Couldn't confirm saved-run cleanup.
+Your jobs are unaffected.` Both History surfaces offer `Retry cleanup`; the
+feature clears only its own notice when the last failed release is acknowledged.
+This does not imply resource retention, change an original recall result or
+introduce persisted recovery. Open POSTs, uploads and Runs never retry through
+cleanup. Store teardown is not an awaited contract.
 
 Dialog recall overlays compatible active contributors onto its current targets.
 Unrelated and dormant buffers remain intact; overlapping unsent changes use the

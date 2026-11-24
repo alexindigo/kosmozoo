@@ -83,12 +83,14 @@ Deno.test("silent row 185: folder traversal returns exact skipped symlink/unsupp
 
 Deno.test("silent rows 114,177: finish refresh failure reaches Run; disposed cleanup remains observable and retryable", async () => {
   const notices = [], client = makeHistoryClient({ api: { historyFinish: async () => ({ effects: { confirmed: 2 } }), historyList: () => { throw new Error("HTTP 503"); },
-    historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }), historyRelease: async () => { throw new Error("HTTP 503"); } }, notifyProblem: problem => notices.push(problem) });
+    historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }), historyRelease: async () => { throw new Error("HTTP 503"); } },
+    notifyProblem: problem => notices.push(problem), notifyCleanup: problem => notices.push(problem) });
   const finished = await client.finish("saved-a", null);
   assertEquals(finished.refreshProblem.code, "history-refresh");
   await client.open("saved-a"); await client.dispose();
-  assertEquals(client.state().pendingCleanup, 1); assertEquals(client.state().problems.at(-1).code, "history-cleanup");
-  assert(notices.length > 0); await client.activate(); assertEquals(client.state().pendingCleanup, 1);
+  assertEquals(client.state().cleanupProblem?.code, "history-cleanup");
+  await client.activate(); assertEquals(client.state().cleanupProblem?.code, "history-cleanup");
+  assertEquals(notices, [], "retired UI does not receive warnings from disposal retries");
 });
 
 Deno.test("silent row 112: progress retains last sample in explicit failure feedback without replay", async () => {
@@ -105,9 +107,9 @@ Deno.test("silent row 177: explicit cleanup recovery publishes removal of the no
   const owner = makeHistoryClient({ api: { historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }),
     historyRelease: async () => { if (failed) throw new Error("offline"); } }, changed: () => changes++ });
   const record = await owner.open("saved-a"); await owner.release(record).catch(() => {});
-  assertEquals(owner.state().pendingCleanup, 1); assert(owner.state().error.includes("offline"));
+  assertEquals(problemText(owner.state().cleanupProblem), "Couldn't confirm saved-run cleanup. Your jobs are unaffected. Retry in Variations history.");
   const before = changes; failed = false; await owner.retryCleanup();
-  assert(changes > before); assertEquals(owner.state().pendingCleanup, 0);
+  assert(changes > before); assertEquals(owner.state().cleanupProblem, null);
   assertEquals(owner.state().error, ""); assertEquals(owner.state().problems, []); await owner.dispose();
 });
 

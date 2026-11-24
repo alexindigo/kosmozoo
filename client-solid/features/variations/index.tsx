@@ -9,7 +9,7 @@ import { makeVariationSession } from "./session.js";
 import { variationCommands } from "./commands.js";
 import { sourceOrigin, validOrigin, sameOrigin } from "/shared/source-origin.mjs";
 import { judgmentVisible } from "/js/image-visibility-model.mjs";
-import { createRoot, createSignal } from "solid-js";
+import { createRoot, createSignal, onCleanup } from "solid-js";
 import { makeHistoryClient } from "./history-client.js";
 import { HistoryPanel } from "./HistoryPanel.js";
 import { makePexelsServices } from "./pexels-services.js";
@@ -21,8 +21,14 @@ import { problemText } from "/shared/features/variations/problems.mjs";
 export function install(store) {
   return createRoot(disposeRoot => {
   const [historyRevision, setHistoryRevision] = createSignal(0);
-   const report = problem => store.reportError(problemText(problem));
-   const history = makeHistoryClient({ api, changed: () => setHistoryRevision(n => n + 1), notifyProblem: report });
+  const report = problem => store.reportError(problemText(problem));
+  let clearCleanup;
+  const history = makeHistoryClient({ api, changed: () => setHistoryRevision(n => n + 1), notifyProblem: report,
+    notifyCleanup(problem) {
+      if (problem) clearCleanup = store.reportWarning(problemText(problem));
+      else { clearCleanup?.(); clearCleanup = undefined; }
+    } });
+  onCleanup(() => clearCleanup?.());
   const historyState = () => { historyRevision(); return history.state(); };
   const activate = () => history.activate();
   window.addEventListener("focus", activate); window.addEventListener("pageshow", activate);
@@ -99,11 +105,15 @@ export function install(store) {
         async execute({ id }) {
           const opening = broker.captureOpening();
           const record = await history.open(id);
-          let result;
-          try { result = await broker.openHistory(record, opening); }
-          catch (error) { try { await history.release(record); } catch { /* retained by history owner */ } throw error; }
-          if (result.status !== "applied") await history.release(record);
-          return result;
+          let transferred = false;
+          try {
+            const result = await broker.openHistory(record, opening);
+            transferred = result.status === "applied";
+            return result;
+          } finally {
+            // The history owner retains cleanup failures; they are not recall results.
+            if (!transferred) await history.release(record).catch(() => {});
+          }
         } }],
     ports: {
       services,

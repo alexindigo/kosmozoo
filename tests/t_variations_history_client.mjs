@@ -3,6 +3,7 @@ import { makeHistoryClient } from "../client-solid/features/variations/history-c
 import { editorRig } from "./helpers/variation-editor.mjs";
 import { createRunId } from "../client-solid/features/variations/draft.js";
 import { makeVariationSession } from "../client-solid/features/variations/session.js";
+import { problemText, variationProblem } from "../src/features/variations/problems.mjs";
 
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 for (const permanent of [false, true]) Deno.test(`history disposal: admitted late opens drain bounded serial cleanup (${permanent})`, async () => {
@@ -19,7 +20,7 @@ for (const permanent of [false, true]) Deno.test(`history disposal: admitted lat
   const results = await drain; await rejected;
   assertEquals(calls, 2); assertEquals(results.map(r => r.status), [permanent ? "rejected" : "fulfilled"]);
   assertEquals(!!owner.retained("a", "late"), permanent);
-  if (permanent) assert(owner.state().error.includes("still offline"));
+  if (permanent) assertEquals(owner.state().cleanupProblem?.code, "history-cleanup");
   else { await owner.release(record); assertEquals(calls, 2, "acknowledged lease cannot be re-enrolled"); }
 });
 Deno.test("history disposal: multiple acquisitions, POST rejection, joined release and a later retry pass", async () => {
@@ -82,6 +83,37 @@ Deno.test("history client: failed releases remain owned, coalesce and retry at d
   assert(owner.retained("a", "owned"), "failed release cannot forget the lease");
   fail = false; await owner.dispose();
   assertEquals(calls, 2); assertEquals(owner.retained("a", "owned"), null);
+});
+
+Deno.test("history cleanup: one warning from the first failure until the last affected lease is acknowledged", async () => {
+  const gates = [deferred(), deferred()], fail = new Set(["lease-a", "lease-b"]), attempts = [], transitions = [], otherNotices = [];
+  const cleanup = variationProblem("history-cleanup", { severity: "warning", phase: "cleanup" });
+  const owner = makeHistoryClient({ api: {
+    historyOpen: async id => ({ id, leaseId: `lease-${id}` }),
+    async historyRelease(_id, leaseId) {
+      attempts.push(leaseId);
+      if (attempts.length <= 2) await gates[attempts.length - 1].promise;
+      if (fail.has(leaseId)) throw new Error(`HTTP 503 ${leaseId}`);
+    },
+  }, notifyProblem: problem => otherNotices.push(problem), notifyCleanup: problem => transitions.push(problem) });
+  const [a, b, active] = await Promise.all([owner.open("a"), owner.open("b"), owner.open("active")]);
+  const releasing = [owner.release(a), owner.release(b)].map(p => assertRejects(() => p, Error, "HTTP 503"));
+  assertEquals(owner.state().cleanupProblem, null, "in-flight first attempts do not warn");
+  assertEquals(transitions, []);
+  gates[0].resolve(); await releasing[0];
+  assertEquals(problemText(owner.state().cleanupProblem), "Couldn't confirm saved-run cleanup. Your jobs are unaffected. Retry in Variations history.");
+  assertEquals(transitions, [cleanup]);
+  gates[1].resolve(); await releasing[1];
+  const unrelated = variationProblem("run-retired"); owner.notice("other", unrelated);
+  assertEquals(owner.state().problems, [unrelated]); assertEquals(otherNotices, [unrelated]);
+  fail.delete("lease-a"); await owner.activate();
+  assertEquals(owner.retained(a.id, a.leaseId), null);
+  assertEquals(owner.state().cleanupProblem, cleanup); assertEquals(transitions, [cleanup]);
+  fail.clear(); await owner.retryCleanup();
+  assertEquals(owner.state().cleanupProblem, null); assertEquals(transitions, [cleanup, null]);
+  assertEquals(attempts, [a.leaseId, b.leaseId, a.leaseId, b.leaseId, b.leaseId]);
+  assertEquals(owner.state().problems, [unrelated]); assertEquals(owner.retained(active.id, active.leaseId), active);
+  await owner.dispose();
 });
 
 Deno.test("history opening: Store composition containers never alias the exact-JSON leased read model", async () => {

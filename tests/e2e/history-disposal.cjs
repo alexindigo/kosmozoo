@@ -43,11 +43,11 @@ module.exports = async ({ page, evaluate, E, original, permanent }) => {
     await page.send('Fetch.continueRequest', { requestId: held }); held = null;
     await page.poll('Array.isArray(window.disposalResult)', 20000);
     const result = await evaluate(`(async()=>({id:${JSON.stringify(original.id)},leaseId:${JSON.stringify(leaseId)},open:await window.disposalOpen,
-      results:window.disposalResult,retained:!!window.disposalHistory.retained(${JSON.stringify(original.id)},${JSON.stringify(leaseId)}),error:window.disposalHistory.state().error}))()`);
+      results:window.disposalResult,retained:!!window.disposalHistory.retained(${JSON.stringify(original.id)},${JSON.stringify(leaseId)}),cleanup:window.disposalHistory.state().cleanupProblem?.message ?? null}))()`);
     assert.equal(deletes, 2, 'bounded initial DELETE plus one retry');
     assert.equal(result.open.error, 'History entry unavailable'); assert.equal(result.retained, permanent);
     assert.deepEqual(result.results, [permanent ? 'rejected' : 'fulfilled']);
-    if (permanent) assert(result.error.includes('injected release failure'));
+    assert.equal(result.cleanup, permanent ? "Couldn't confirm saved-run cleanup. Your jobs are unaffected." : null);
     fs.writeFileSync(E + '/disposal.json', JSON.stringify({ ...result, deletes, permanent }));
     await Promise.all(tasks);
     console.log('PASS feature disposal late acquisition, bounded DELETE and retained client outcome');

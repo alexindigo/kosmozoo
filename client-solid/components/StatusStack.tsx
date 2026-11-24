@@ -34,7 +34,7 @@ export function StatusStack() {
         {(chip) => (
           <StatusChip kind={chip.kind} msg={chip.msg} role="status" action={chip.action}
             onAction={() => store.actions.status.run(chip.slot)}
-            onDismiss={() => store.actions.status.dismiss(chip.slot)} registerOccluder={store.actions.feed.occluder} />
+            onDismiss={chip.kind === "warning" ? undefined : () => store.actions.status.dismiss(chip.slot)} registerOccluder={store.actions.feed.occluder} />
         )}
       </For>
       <Show when={store.state.inventory.skipped?.count}>

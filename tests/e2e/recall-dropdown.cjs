@@ -11,6 +11,8 @@ const LONG_SOURCE = 'remote-render-source-archived-before-the-historical-product
 const KZ = `(await import('/store/instance.js')).appStore`;
 const LONG = 'portrait-studio-session-2026-11-18-golden-hour-backlit-subject-final-retouch-v3-upscaled-4x.png';
 const OTHER = 'landscape_mountain_lake_reflection_dawn_mist_panorama_stitched_12_frames_export.png';
+const CLEANUP = "Couldn't confirm saved-run cleanup. Your jobs are unaffected.";
+const RETRY_FROM_HISTORY = 'Retry in Variations history.';
 const clone = value => JSON.parse(JSON.stringify(value));
 (async () => {
   const page = await CDP.launch(19474, { windowSize: '1600,1000' });
@@ -23,6 +25,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
     const { data } = await page.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(`${E}/${name}.png`, Buffer.from(data, 'base64'));
     const selectors = { menu: '.vh-menu:popover-open', header: '.vz-header', sources: '.vh-menu [role=listbox]',
+      ...(name.startsWith('cleanup-') ? { status: '#statusStack', historyStatus: '.vh-menu-status', panel: '.vh-panel', catalogue: '.vz-catalogue', editor: '.vz-sliders', summary: '.vz-right', gallery: '#grid', workspace: '#workspace', chrome: '#chrome' } : {}),
       ...(name === 'few-runs-open' ? { catalogue: '.vz-catalogue', editor: '.vz-sliders', summary: '.vz-right', gallery: '#grid', workspace: '#workspace', chrome: '#chrome' } : {}) };
     const regions = await page.evaluate(`(()=>{const out=[];for(const [name,selector] of Object.entries(${JSON.stringify(selectors)})){const e=document.querySelector(selector);if(!e)continue;const r=e.getBoundingClientRect(),x=Math.max(0,r.left),y=Math.max(0,r.top),width=Math.min(innerWidth,r.right)-x,height=Math.min(innerHeight,r.bottom)-y;if(width>0&&height>0)out.push({name,clip:{x,y,width,height,scale:2}})}return out})()`);
     fs.mkdirSync(`${E}/review/${name}`, { recursive: true });
@@ -123,15 +126,23 @@ const clone = value => JSON.parse(JSON.stringify(value));
     assert.equal(refused.summary.error, null, 'aggregate editor result must not duplicate saved target causes');
     assert.equal(refused.summary.problems.length, 1, JSON.stringify(refused.summary));
     let items = [clone(refused), clone(bulk), clone(single)], fail = false, delay = 0, more = false, holdRecall = false, heldRecall = null;
+    let loseCleanupReplies = false;
+    const leaseReplies = [];
     // Same-minute runs must show seconds even when their changed values coincide.
     const stamp = new Date(); stamp.setHours(19, 15, 20, 0);
     items.forEach((item, i) => { item.createdAt = stamp.getTime() + i * 11000; });
     page.ws.addEventListener('message', async event => {
       const message = JSON.parse(event.data); if (message.method !== 'Fetch.requestPaused') return;
-      const { requestId, request } = message.params;
+      const { requestId, request, responseStatusCode } = message.params;
       try {
+      if (request.method === 'DELETE' && new URL(request.url).pathname.includes('/leases/')) {
+        const lost = loseCleanupReplies;
+        await page.send(lost ? 'Fetch.failRequest' : 'Fetch.continueRequest', { requestId, ...(lost ? { errorReason: 'ConnectionReset' } : {}) });
+        leaseReplies.push({ url: request.url, lost, status: responseStatusCode });
+        return;
+      }
       if (holdRecall && new URL(request.url).pathname.endsWith('/open')) { heldRecall = requestId; return; }
-      if (new URL(request.url).pathname !== '/api/features/variations/history') { await page.send('Fetch.continueRequest', { requestId }); return; }
+      if (request.method !== 'GET' || new URL(request.url).pathname !== history) { await page.send('Fetch.continueRequest', { requestId }); return; }
       if (delay) await new Promise(r => setTimeout(r, delay));
       const body = fail ? { error: 'History store unavailable (database is locked).' }
         : { format: 1, items: request.url.includes('before=') ? [] : items, nextCursor: more && !request.url.includes('before=') ? btoa(JSON.stringify({ at: 1, id: 'x' })) : null };
@@ -142,7 +153,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
         if (!/Invalid InterceptionId|CDP.*closed|websocket.*closed/i.test(error.message)) errors.push(String(error));
       }
     });
-    await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/features/variations/history', requestStage: 'Request' }, { urlPattern: '*/api/features/variations/history\\?*', requestStage: 'Request' }, { urlPattern: '*/api/features/variations/history/*/open', requestStage: 'Request' }] });
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/features/variations/history', requestStage: 'Request' }, { urlPattern: '*/api/features/variations/history\\?*', requestStage: 'Request' }, { urlPattern: '*/api/features/variations/history/*/open', requestStage: 'Request' }, { urlPattern: '*/api/features/variations/history/*/leases/*', requestStage: 'Response' }] });
     await dialog();
     const detail = await (await fetch(`${ENGINE}${history}/${single.id}`)).json();
     assert.equal(detail.targets[0].host, 'fake');
@@ -270,6 +281,73 @@ const clone = value => JSON.parse(JSON.stringify(value));
     assert(narrow.every(row => row.time.right === narrow[0].time.right));
     await shot('narrow-source-pills'); await close(); await closeDialog(); items = few;
     await viewport(1280, 800); await dialog(true); await open(); await shot('bulk-dialog-open'); await close(); await closeDialog();
+    const chipTexts = () => page.evaluate(`[...document.querySelectorAll('#statusStack .statuschip-message')].map(e => e.textContent)`);
+    const cleanupChips = async () => (await chipTexts()).filter(text => /cleanup for saved run|saved-run cleanup/i.test(text));
+    const band = selector => page.evaluate(`document.querySelector(${JSON.stringify(selector)}).innerText`);
+    const retry = '.vh-menu-status .btn';
+    const panelBand = '.vh-panel > [role=status]';
+    const waitForReplies = async count => {
+      for (let i = 0; i < 100 && leaseReplies.length < count; i++) await new Promise(r => setTimeout(r, 30));
+      assert.equal(leaseReplies.length, count, JSON.stringify(leaseReplies)); await settle();
+    };
+    await page.poll(`document.querySelector('#statusStack .statuschip.error') === null`);
+    await dialog(); await open(); await press('End'); await press('Enter');
+    await page.poll('!document.querySelector(".vh-menu")');
+    assert.equal(await page.evaluate('document.querySelector(".vz-prefix").value'), 'history_');
+    const start = leaseReplies.length;
+    loseCleanupReplies = true; await closeDialog(); await waitForReplies(start + 1);
+    const firstWarning = await cleanupChips();
+    await evaluate(`${KZ}.handles.invoke('workspace.select',{space:'variation-history'})`);
+    await page.poll('document.querySelectorAll(".vh-panel .vh-entry").length===3 && !document.querySelector(".vh-panel .vh-status")');
+    const panelWarning = await band(panelBand); await shot('cleanup-panel-warning');
+    await dialog(); await open(); await page.poll(`!!document.querySelector('${retry}') && !document.querySelector('.vh-menu-status .vh-status')`);
+    const menuWarning = await band('.vh-menu-status'); await shot('cleanup-warning');
+    await page.clickAt(retry); await waitForReplies(start + 2);
+    const repeatedWarning = await cleanupChips();
+    const unrelated = await evaluate(`${KZ}.actions.status.error('Unrelated status for cleanup verification')`);
+    loseCleanupReplies = false; await page.clickAt(retry); await waitForReplies(start + 3);
+    await page.poll(`!document.querySelector('${retry}')`);
+    const recovered = await cleanupChips(), recoveredBand = await band('.vh-menu-status');
+    const unrelatedSurvives = (await chipTexts()).includes('Unrelated status for cleanup verification');
+    await evaluate(`(${KZ}.actions.status.dismiss(${JSON.stringify(unrelated)}), true)`);
+    await shot('cleanup-recovered');
+    const replies = leaseReplies.slice(start);
+    const cleanupFacts = { firstWarning, panelWarning, menuWarning, repeatedWarning, recovered, recoveredBand, unrelatedSurvives,
+      sameLease: replies.every(r => r.url === replies[0].url), replies: replies.map(({ lost, status }) => ({ lost, status })) };
+    fs.writeFileSync(E + '/cleanup-facts.json', JSON.stringify(cleanupFacts, null, 1));
+    assert.deepEqual(cleanupFacts, { firstWarning: [`${CLEANUP} ${RETRY_FROM_HISTORY}`], panelWarning: `${CLEANUP}\nRetry cleanup`,
+      menuWarning: `${CLEANUP}\nRetry cleanup`, repeatedWarning: [`${CLEANUP} ${RETRY_FROM_HISTORY}`], recovered: [], recoveredBand: '', unrelatedSurvives: true,
+      sameLease: true, replies: [{ lost: true, status: 200 }, { lost: true, status: 200 }, { lost: false, status: 200 }] });
+    await close(); await closeDialog();
+    await page.poll('document.querySelectorAll(".vh-panel .vh-entry").length===3');
+    assert.equal(await band(panelBand), '');
+
+    // A stale original recall and its unused lease are independent outcomes.
+    holdRecall = true; heldRecall = null;
+    await evaluate(`(window.originalRecall = ${KZ}.handles.invoke('variations.history.open', {id:${JSON.stringify(single.id)}}).catch(error => ({error:error.message})), true)`);
+    for (let i = 0; i < 100 && !heldRecall; i++) await new Promise(r => setTimeout(r, 30));
+    assert(heldRecall, 'original recall reached the lease acquisition');
+    await dialog();
+    holdRecall = false; loseCleanupReplies = true;
+    const originalStart = leaseReplies.length;
+    await page.send('Fetch.continueRequest', { requestId: heldRecall });
+    await waitForReplies(originalStart + 1);
+    assert.deepEqual(await evaluate('window.originalRecall'), { status: 'stale' });
+    assert.deepEqual(await cleanupChips(), [`${CLEANUP} ${RETRY_FROM_HISTORY}`]);
+    loseCleanupReplies = false; await page.poll('!!document.querySelector(".vz-panel")'); await closeDialog();
+    // Exercise native keyboard activation in the workspace, in addition to
+    // pointer activation in the dropdown above.
+    await page.evaluate(`document.querySelector('${panelBand} .btn').focus()`);
+    await press('Enter'); await waitForReplies(originalStart + 2);
+    assert.deepEqual(await cleanupChips(), []);
+    assert.equal(await band(panelBand), '');
+    assert((await chipTexts()).some(text => /session changed|editor changed/i.test(text)), 'stale original recall feedback survives cleanup');
+    await post(FAKE, '/__test/activity', { captureEnqueue: true });
+    await dialog(); await open(); await press('End'); await press('Enter');
+    await page.poll('!document.querySelector(".vh-menu")');
+    assert((await page.evaluate('document.querySelector(".vh-trigger").textContent')).includes('flux-controlnet.png'));
+    await run(1);
+    console.log('PASS saved-run cleanup: one notice, both Retry controls, acknowledged recovery, unrelated status and original recall preserved; recalled Run submitted 1/1');
     assert.deepEqual(errors, []);
     fs.writeFileSync(E + '/facts.json', JSON.stringify({ facts, visible, geometry, sources, narrow, historyRequests }, null, 1));
     console.log('PASS: option content, keyboard/focus, AX names/roles, whole-row recall, selected caption, fixed error/loading bands, 34 runs, long names, outcomes, 760/1024/1920 geometry');

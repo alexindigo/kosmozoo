@@ -1838,6 +1838,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         if (registeredFeatures.some((x) => x.name === f.name)) return;
         const installed = f.install?.({ state: stateObj, handles, setSt, reconcile, surfaceDisplay,
           reportError: message => { if (!disposed) return actions.status.error(message); },
+          reportWarning: message => { if (!disposed) return actions.status.warning(message); },
           comparison: { context: comparisonContext, accepted: () => displayReader()?.() ?? {} } });
         if (installed) {
           spaces.register(installed.workspaceSpaces ?? []); setSpacesRevision(n => n + 1);
@@ -2581,7 +2582,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // --- status stack ----------------------------------------------------------
     // transient: one shared chip, fades 6s after its last update. active:
     // pinned chips keyed by slot, visible for the activity's duration.
-    // error: sticky. ALL chips dismiss on click.
+    // error: sticky. Warning chips clear through their producer's handle.
     status: {
       info(msg) {
         setSt("chips", (chips) => {
@@ -2619,6 +2620,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const slot = `err-${++errSeq}`;
         setSt("chips", (chips) => [...chips, { slot, kind: "error", msg }]);
         return slot;
+      },
+      warning(msg) {
+        const slot = `warning-${++errSeq}`;
+        setSt("chips", chips => [...chips, { slot, kind: "warning", msg }]);
+        return () => actions.status.dismiss(slot);
       },
       clear(slot) {
         actions.status.dismiss(slot);

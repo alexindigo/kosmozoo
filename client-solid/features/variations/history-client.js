@@ -7,7 +7,8 @@ import { variationProblem, problemFrom, problemError, problemText } from "/share
 // Transport failures keep their HTTP status beside the server's reason.
 const withStatus = error => error?.problem || !error?.status || String(error.detail ?? "").includes(`HTTP ${error.status}`) ? error
   : { message: `${error.detail || error.message} (HTTP ${error.status})` };
-export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () => {} }) {
+const cleanupProblem = variationProblem("history-cleanup", { phase: "cleanup", severity: "warning" });
+export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () => {}, notifyCleanup = () => {} }) {
   let alive = true, generation = 0, reading = null, interests = 0, nextCursor = null;
   let items = [], error = "", loaded = false;
   const removed = new Set(), details = new Map(), leases = new Map(), deleting = new Set();
@@ -42,11 +43,13 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     if (releasing.has(key)) return releasing.get(key);
     leases.set(key, record); pendingRelease.add(key);
     const task = Promise.resolve().then(() => api.historyRelease(record.id, key)).then(() => {
-      acknowledged.add(key); leases.delete(key); pendingRelease.delete(key); releaseErrors.delete(key); notices.delete(`cleanup:${key}`);
-    }).catch(problem => {
+      acknowledged.add(key); leases.delete(key); pendingRelease.delete(key);
+      if (releaseErrors.delete(key) && !releaseErrors.size && alive) notifyCleanup(null);
+    }, problem => {
+      const firstFailure = releaseErrors.size === 0;
       releaseErrors.set(key, problem);
-      const notice = variationProblem("history-cleanup", { phase: "cleanup", runId: record.id, detail: problem.message });
-      notices.set(`cleanup:${key}`, notice); notifyProblem(notice); notify(); throw problem;
+      if (firstFailure && alive) notifyCleanup(cleanupProblem);
+      throw problem;
     })
       .finally(() => { if (releasing.get(key) === task) releasing.delete(key); notify(); });
     releasing.set(key, task); return task;
@@ -70,8 +73,8 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     return task;
   };
   return {
-    state: () => ({ items, listError: error, error: error || [...notices.values()].filter(problem => problem.code === "history-cleanup").map(problemText).join("\n"),
-      problems: [...notices.values()], pendingCleanup: pendingRelease.size, pending: !!reading, loaded, more: !!nextCursor, deleting: new Set(deleting) }),
+    state: () => ({ items, error, problems: [...notices.values()], cleanupProblem: releaseErrors.size ? cleanupProblem : null,
+      pending: !!reading, loaded, more: !!nextCursor, deleting: new Set(deleting) }),
     notice(id, problem) { notices.set(id, problem); notifyProblem(problem); notify(); },
     retryCleanup: () => Promise.allSettled([...pendingRelease].map(key => release(leases.get(key)))),
     refresh, more: () => refresh(true),
