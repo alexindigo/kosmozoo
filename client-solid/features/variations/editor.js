@@ -23,6 +23,7 @@ import { staleSource, sourceFailure } from "./source-message.js";
 import { judgmentVisible } from "/js/image-visibility-model.mjs";
 import { judgmentMarkers } from "../../store/card-state.js";
 import { matchesPickerJudgments } from "./picker-judgments.js";
+import { pickerImage } from "./picker-media.js";
 import { isEntryLeaf } from "/shared/entry-path.mjs";
 import { makeVariationRecipe, validRecipeValue as validValue, freezeRecipe as freeze, moveRecipeImage, recipeField } from "./recipe.js";
 export { RECIPE_FIELDS as EDITOR_FIELDS } from "./recipe.js";
@@ -508,11 +509,12 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       // Readonly discovery reprojects retained facts through the live injected
       // authority. It never edits the recipe or the independent input evidence.
       let files = record.files;
-      let visible = files.length;
+      let visible = files.length, excluded = 0;
       const markers = new Map();
       if (root === "output") {
         visible = 0;
         const eligible = record.entries.filter(entry => {
+          if (!pickerImage(entry.name)) { excluded++; return false; }
           const candidate = services.outputCandidate?.(origin, entry) ?? { judgment: entry.judgment, visible: judgmentVisible(entry.judgment) };
           if (!candidate.visible) return false;
           visible++;
@@ -524,8 +526,13 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         if (!record.eligible || record.eligible.length !== eligible.length || eligible.some((name, i) => record.eligible[i] !== name))
           record.eligible = Object.freeze(eligible);
         files = record.eligible;
+      } else {
+        if (record.pickableFrom !== files) { record.pickableFrom = files; record.pickable = Object.freeze(files.filter(pickerImage)); }
+        excluded = files.length - record.pickable.length;
+        files = record.pickable; visible = files.length;
       }
-      const listed = record.listed ?? visible, invalid = record.invalid ?? 0, hidden = Math.max(0, listed - invalid - visible);
+      // Excluded image types are not candidates, so they are not reported as hidden.
+      const listed = record.listed != null ? record.listed - excluded : visible, invalid = record.invalid ?? 0, hidden = Math.max(0, listed - invalid - visible);
       const notices = hidden || invalid ? [variationProblem("listing-filtered", { severity: "warning", phase: "acquisition", source: origin.source, root,
         numbers: { visible, listed, hidden, invalid } })] : [];
       return { files, markers, pending: record.pending, error: record.error, loaded: record.loaded, notices };
