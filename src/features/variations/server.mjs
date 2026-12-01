@@ -12,11 +12,11 @@
 import {
   generatePermutations, permutationAxes, permutationPlan, resolveRelativeRanges,
   parameterIndex, parameterCurrent, catalogueParams, parameterAliases, validRunAcknowledgement, runOperationFields, targetRunPlan,
-  composeOutputName, variationOutputName, reproducesOriginal, MAX_JOBS_PER_IMAGE,
+  composeOutputName, variationOutputName, validateNamingBase, reproducesOriginal, MAX_JOBS_PER_IMAGE,
 } from "./shared.mjs";
 import { validEntryName, backingFor as defaultBackingFor } from "../../backings/index.mjs";
 import { sourceOrigin, sameOrigin, validOrigin, validContext, expectedOrigin } from "../../source-origin.mjs";
-import { dependencyClosure } from "../../graph.mjs";
+import { dependencyClosure, isGraphLink } from "../../graph.mjs";
 import { sha256 } from "../../cache.mjs";
 import { IMAGE_EXTENSIONS, mediaExtension } from "../../backings/mime.mjs";
 import { listImages, readImage, folderError } from "./folder-images.mjs";
@@ -110,6 +110,34 @@ function survivingAxes(graph, writes, inspection, namingProofs = []) {
   });
 }
 
+// Partition final-graph checks by whether mutation, branch selection or output
+// narrowing can change that fact. A link also depends on its destination node
+// surviving narrowing, even where the input holding it is itself unchanged.
+function jobValidation(graph, parameters, schema, axes, producing, outputClasses, namingTargets) {
+  const changed = new Map(), dynamic = new Set();
+  let canChangeEdges = false;
+  for (const p of parameters) if (axes.has(p.id)) for (const id of p.nodeIds) {
+    if (!changed.has(id)) changed.set(id, new Set());
+    changed.get(id).add(p.key);
+    if ([...schema.dynamicCombos?.keys() ?? []].some(name => name.startsWith(`${graph[id]?.class_type}.`))) dynamic.add(id);
+    canChangeEdges ||= p.valueKind === "connection" || isGraphLink(graph[id]?.inputs?.[p.key]);
+  }
+  const base = { ...graph }, maybeRemoved = new Set();
+  if (producing) {
+    const keep = canChangeEdges || dynamic.size ? null : dependencyClosure(graph, producing.id);
+    for (const id of outputNodeIndex(graph, outputClasses)) {
+      if (!keep && id !== producing.id) maybeRemoved.add(id);
+      else if (keep && !keep.has(id)) delete base[id];
+    }
+  }
+  const named = new Set(namingTargets.map(target => target.nodeId));
+  const input = (id, key) => dynamic.has(id) || changed.get(id)?.has(key) || named.has(id) && key === "filename_prefix" || maybeRemoved.has(id);
+  const link = (id, key, edge) => input(id, key) || maybeRemoved.has(String(edge[0]));
+  const value = p => input(p.nodeIds[0], p.key);
+  validateFinalGraph(base, parameters, schema, { link: (...args) => !link(...args), value: p => !value(p) });
+  return final => validateFinalGraph(final, parameters, schema, { link, value });
+}
+
 // --- output nodes ----------------------------------------------------------------
 
 function writeOutputNames(graph, targets, pfx, sfx, { values = {}, proofs = [] } = {}) {
@@ -161,11 +189,11 @@ export function lineageTag(source, params) {
 
 // app: { store, cache, hosts, ingest, comfy, backings, paths } — the engine surface
 // for features.
-export function register(app) {
+export function register(app, historyOptions) {
   app = problemRoutes(app);
   const backingFor = app.backings?.backingFor ?? defaultBackingFor;
   const pexels = registerPexels(app);
-  const history = registerHistory(app, { pexels, executeTarget });
+  const history = registerHistory(app, { ...historyOptions, pexels, executeTarget });
   app.route("POST", "/plan", async req => {
     try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }), { signal: req.signal })); }
     catch (error) { return exactResponse({ error: error.message, ...(error.problem ? { problem: error.problem } : {}) }, { status: error.status ?? 400 }); }
@@ -294,7 +322,7 @@ export function register(app) {
       effectivePlan = targetRunPlan({ ...body, imageParams: imageParams ?? {} }, catalogue);
       axes = permutationAxes(effectivePlan.payload.ranges, imageParams ?? {});
       const selectedRanges = Object.fromEntries(axes.enabled);
-      selectedValues = compileDiscreteAxes(Object.fromEntries(axes.imgEnabled), fullInspection);
+      selectedValues = compileDiscreteAxes(Object.fromEntries(axes.imgEnabled), fullInspection, null, { deferValidation: true });
       resolvedRanges = relative ? resolveRelativeRanges(selectedRanges, currentValues) : selectedRanges;
       if (Object.keys(selectedRanges).some(id => !Object.hasOwn(resolvedRanges, id))) throw new Error("Every applicable relative range needs clamp bounds");
       const count = permutationPlan(resolvedRanges, currentValues, selectedValues, { sameHost }).total;
@@ -328,7 +356,6 @@ export function register(app) {
     const errors = [];
     const accepted = [];
     let submitted = 0, uncertain = false, retired = false;
-    const prepared = [];
     const rejectPlan = error => {
       const problem = problemFrom(error, { phase: "preflight", target: { id, name: filename, source: host }, destination: context.origin.source, numbers: { planned: permutations.length }, effects: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: permutations.length } });
       const message = typeof error === "string" ? error : error.message ?? problem.message;
@@ -336,54 +363,45 @@ export function register(app) {
         errors: permutations.map(permutation => ({ permutation, error: `Plan rejected: ${message}`, problem })),
         acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context, accepted: [] } }, { status: 400 });
     };
-    for (const [index, perm] of permutations.entries()) {
-      if (!app.backings.isCurrent(token)) {
-        return rejectPlan(problemError(variationProblem("dispatch-retired", { phase: "preflight", destination: context.origin.source, stage: "before", effects: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: permutations.length } })));
-      }
-      let mutation;
-      try { mutation = mutateGraph(graph, perm, fullInspection, r.dynamicCombos, { rangeIds: new Set(Object.keys(resolvedRanges)) }); }
-      catch (error) { return rejectPlan(error); }
-      const { graph: mutated, applied, writes } = mutation;
+    if (!app.backings.isCurrent(token)) return rejectPlan(problemError(variationProblem("dispatch-retired", { phase: "preflight", destination: context.origin.source, stage: "before", effects: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: permutations.length } })));
+    const rangeIds = new Set(Object.keys(resolvedRanges));
+    let validateJob;
+    try {
+      if (!firstNamingTarget) throw problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source }));
+      validateNamingBase(namingRequest, currentValues, labelMap, fullInspection);
+      validateJob = jobValidation(graph, fullInspection, r, new Set([...rangeIds, ...Object.keys(selectedValues)]), producing,
+        outputClasses, producing ? [firstNamingTarget] : namingTargets);
+    } catch (error) { return rejectPlan(error); }
+
+    const prepareJob = perm => {
+      const { graph: mutated, applied, writes } = mutateGraph(graph, perm, fullInspection, r.dynamicCombos, { rangeIds });
       // Only the kernel's empty identity tuple on another destination needs no
       // graph-axis writes. Naming/final graph/off-selection proofs still follow.
       if (applied.length === 0 && (sameHost || Object.keys(perm).length > 0)) {
-        return rejectPlan(problemError(variationProblem("mutation-empty", { phase: "mutation", names: Object.keys(perm), numbers: { planned: permutations.length } })));
+        throw problemError(variationProblem("mutation-empty", { phase: "mutation", names: Object.keys(perm), numbers: { planned: permutations.length } }));
       }
 
-      let namingWrites;
       const namingProofs = [];
-      try {
-        if (!firstNamingTarget) return rejectPlan(problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source })));
-        // Validate every explicit output prefix, including retained dependencies,
-        // without giving those dependencies new sidebar-affix writes.
-        for (const target of namingTargets) if (Object.hasOwn(perm, target.parameterId)) {
-          composeOutputName(target, perm, "", "", { preliminary: !producing || target.nodeId === producing.id });
-        }
-        const naming = variationOutputName(firstNamingTarget, namingRequest, perm, currentValues, labelMap, fullInspection, { sameHost });
-        if (!naming.complete) return rejectPlan(problemError(naming.problems[0]));
-        const { prefix: pfx, suffix: sfx } = naming;
-        const options = { targets: namingTargets, values: perm, proofs: namingProofs };
-        if (producing) {
-          namingWrites = narrowToOneOutputNode(mutated, producing.id, originalBasename, pfx, sfx, outputClasses, options).written;
-        } else {
-          namingWrites = wrapAllOutputPrefixes(mutated, pfx, sfx, outputClasses ?? new Set(), options);
-          if (!namingWrites.length) {
-            return rejectPlan(problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source })));
-          }
-        }
-      } catch (error) { return rejectPlan(error); }
-
-      try { validateFinalGraph(mutated, fullInspection, r); }
-      catch (e) {
-        return rejectPlan(e);
+      // Validate every explicit output prefix, including retained dependencies,
+      // without giving those dependencies new sidebar-affix writes.
+      for (const target of namingTargets) if (Object.hasOwn(perm, target.parameterId)) {
+        composeOutputName(target, perm, "", "", { preliminary: !producing || target.nodeId === producing.id });
       }
+      const projection = variationOutputName(firstNamingTarget, namingRequest, perm, currentValues, labelMap, fullInspection, { sameHost });
+      if (!projection.complete) throw problemError(projection.problems[0]);
+      const { prefix: pfx, suffix: sfx } = projection;
+      const options = { targets: namingTargets, values: perm, proofs: namingProofs };
+      const namingWrites = producing
+        ? narrowToOneOutputNode(mutated, producing.id, originalBasename, pfx, sfx, outputClasses, options).written
+        : wrapAllOutputPrefixes(mutated, pfx, sfx, outputClasses, options);
+      validateJob(mutated);
 
       const surviving = survivingAxes(mutated, writes, fullInspection, namingProofs);
       // Only writer-owned targets certify naming. outputName guarantees whole
       // affixes by construction; retained dependency outputs are not targets.
       const naming = namingWrites.length ? ["prefix", "suffix"] : [];
       const missing = Object.keys(perm).filter(id => !surviving.includes(id));
-      if (missing.length) return rejectPlan(problemError(variationProblem("mutation-lost", { phase: "mutation", names: missing, numbers: { planned: permutations.length } })));
+      if (missing.length) throw problemError(variationProblem("mutation-lost", { phase: "mutation", names: missing, numbers: { planned: permutations.length } }));
       const appliedPlan = {
         ranges: surviving.filter(id => resolvedRanges[id]?.enabled && !imageParams?.[id]?.enabled),
         imageParams: surviving.filter(id => imageParams?.[id]?.enabled && !resolvedRanges[id]?.enabled),
@@ -391,27 +409,33 @@ export function register(app) {
       const selections = Object.fromEntries(["ranges", "imageParams"].map(channel => [channel,
         [...appliedPlan[channel], ...axes.excluded[channel].filter(id => !Object.hasOwn(perm, id))]]));
       const outputNames = namingWrites.map(nodeId => ({ nodeId, value: mutated[nodeId].inputs.filename_prefix }));
-      prepared.push({ index, perm, mutated, applied: appliedPlan, selections, naming, outputNames });
-    }
-    // All final prompts and their exact write coverage are prepared before the
-    // first irreversible enqueue. A failure in a later tuple cannot leak jobs.
+      return { mutated, applied: appliedPlan, selections, naming, outputNames };
+    };
     const responses = [];
     let issueFailure;
     try {
       await journal?.beforeSends({ operations: effectivePlan.operations,
-        acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context }, total: prepared.length });
-    for (const { index, perm, mutated, applied, selections, naming, outputNames } of prepared) {
-      if (!app.backings.isCurrent(token)) {
-        retired = true; errors.push({ permutation: perm, error: "source changed; remaining jobs were not submitted", problem: variationProblem("dispatch-retired", { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source, stage: "during" }) }); break;
+        acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context }, total: permutations.length });
+      for (const [index, perm] of permutations.entries()) {
+        // A promise-only yield would starve timers and HTTP with an immediate backing.
+        if (index > 0) await new Promise(resolve => setTimeout(resolve, 0));
+        if (!app.backings.isCurrent(token) || journal && !journal.isCurrent()) {
+          retired = true; errors.push({ index, permutation: perm, error: "source changed; remaining jobs were not submitted", problem: variationProblem("dispatch-retired", { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source, stage: "during" }) }); break;
+        }
+        let prepared;
+        try { prepared = prepareJob(perm); }
+        catch (error) {
+          const problem = problemFrom(error, { phase: "preflight", target: { id, name: filename, source: host }, destination: context.origin.source, numbers: { index: index + 1, total: permutations.length } });
+          errors.push({ index, permutation: perm, error: error.message ?? problem.message, problem });
+          await journal?.skip({ index, perm, problem });
+          continue;
+        }
+        const { mutated, applied, selections, naming, outputNames } = prepared;
+        const job = { prompt: mutated, extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) } };
+        const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
+        responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
+        await request.sent;
       }
-      const job = {
-        prompt: mutated,
-        extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) },
-      };
-      const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
-      responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
-      await request.sent;
-    }
     } catch (error) { issueFailure = error; }
     finally { journal?.sendsDone(); }
     const results = await Promise.all(responses);
@@ -440,13 +464,16 @@ export function register(app) {
       }
     }
 
+    errors.sort((a, b) => a.index - b.index);
     if (errors.length) console.error(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}, ${errors.length} failed`);
     else console.log(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}`);
     const result = { submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations,
       outcome: retired ? "retired" : uncertain ? "uncertain-effects" : errors.length ? submitted ? "partial-effects" : "rejected" : "accepted-plan",
       acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context, accepted },
     };
-    return journal ? result : exactResponse(result);
+    if (journal) return result;
+    if (!retired && !responses.length && errors.length) return exactResponse({ ...result, error: errors[0].error, problem: errors[0].problem }, { status: 400 });
+    return exactResponse(result);
   }
   app.route("POST", "/run", async req => {
     let body;

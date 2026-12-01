@@ -103,7 +103,8 @@ export function projectLocalRecall(graph, context, name, recipe, unavailable) {
   const view = projectInspection({ graph, context }, name), locations = parameterIndex(view.parameters, graph);
   for (const { id, domain, entry } of capturedInputs(recipe)) {
     const parameter = locations.get(id);
-    if (!parameter || parameter.recallDomain) throw new Error(`Invalid saved graph location: ${id}`);
+    if (!parameter) continue; // The recipe retains rows absent from this recalled graph.
+    if (parameter.recallDomain) throw new Error(`Invalid saved graph location: ${id}`);
     parameter.recallDomain = domain;
     if (domain === "enums") parameter.values = [...new Set([parameterCurrent(parameter), ...entry.baseline.picks, ...entry.values.picks])];
     if (domain === "images") {

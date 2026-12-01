@@ -8,7 +8,7 @@ import { isVariationProblem, variationProblem, problemFrom, problemError } from 
 import { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
 import { burnGraphReader } from "./burn-graph.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
-  generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, namingProblems, parameterAliases, templateReplaceWithProof } from "./shared.mjs";
+  generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, validateNamingBase, parameterAliases } from "./shared.mjs";
 
 export function bindCohortRecipe(recipe, catalogue) {
   const bound = snapshotDraft(recipe), parameters = parameterIndex(catalogue.parameters ?? catalogueParams(catalogue));
@@ -92,7 +92,7 @@ function burnEvidence(target, recipe, permutations, groupLimit) {
 
 // Shared by admission and receipt-backed preparation. Traversal is checked with
 // the actual kernel, after the cap, so count and generation cannot diverge.
-export function planTarget({ target, cohortMode, recipe, destination, resourceValues, resourceIdentities, includeBurn, burnGroupLimit }) {
+export function planTarget({ target, cohortMode, recipe, destination, resourceValues, resourceIdentities, includeBurn, burnGroupLimit, previewNames = includeBurn }) {
   const catalogue = target.catalogue, bound = bindCohortRecipe(recipe, catalogue);
   for (const entry of Object.values(bound.numeric)) if (entry.values.enabled && entry.values.mode === "range") {
     const step = numericText(entry.values.rawIncrement);
@@ -129,33 +129,27 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
     if (range.min === range.max && range.min == values[id]) notices.push(variationProblem("relative-clamped", { severity: "warning", phase: "plan", parameter: { id, label: recipe.numeric[id]?.metadata.label ?? id }, numbers: { from: String(requested.min), to: String(requested.max), current: String(values[id]), lo: String(range.min), hi: String(range.max), min: String(requested.clamp[0]), max: String(requested.clamp[1]), jobs: count } }));
   }
   if (count <= 0) throw Object.assign(problemError(variationProblem("no-work", { phase: "plan", destination: destination?.source ?? target.host, names: kernel.axes.map(axis => recipe.numeric[axis.id]?.metadata.label ?? Object.values(recipe).map(rows => rows[axis.id]?.metadata.label).find(Boolean) ?? axis.id), numbers: { excluded: kernel.excluded } })), { counts, notices });
-  const permutations = generatePermutations(ranges, values, plan.payload.imageParams, options);
-  // Count admission also checks every final name whose inputs are known. Transfer
-  // identities remain count-only; receipt-backed planning repeats this check.
+  // Sealed admission counts tuples; only execution decides whether a tuple's
+  // final output name is valid. Preview may still collect shortening notices.
   const parameters = catalogue.parameters ?? catalogueParams(catalogue), aliases = parameterAliases(parameters);
   const naming = catalogue.outputNaming;
   const pendingNames = Object.keys(bound.images).some(id => plan.payload.imageParams[id]?.enabled && plan.payload.imageParams[id].values.some(value => typeof value !== "string"));
-  if (naming) for (const permutation of permutations) {
-    const request = { ...plan.payload, ranges };
-    try {
-      const projection = pendingNames ? (() => {
-        const proofs = [["Prefix", request.prefix], ["Suffix", request.suffix]].map(([field, text]) => [field, templateReplaceWithProof(String(text ?? ""), permutation, values, aliases, parameters)]);
-        return { complete: proofs.every(([, proof]) => proof.complete), notices: [], problems: namingProblems(proofs) };
-      })()
-        : variationOutputName(naming, request, permutation, values, aliases, parameters, options);
-      if (!projection.complete) throw problemError(projection.problems?.[0] ?? variationProblem("naming", { phase: "naming", parameter: { id: "root", label: "Prefix/Suffix" }, detail: "Unresolved naming token: check Prefix and Suffix" }));
-      notices.push(...projection.notices);
-    } catch (error) {
-      error.problem = problemFrom(error, { phase: "naming", parameter: { id: "root", label: "Prefix/Suffix" }, numbers: { jobs: count } });
-      throw Object.assign(error, { counts: { ...counts, admitted: 0 }, notices });
-    }
+  if (naming) try { validateNamingBase(plan.payload, values, aliases, parameters); }
+  catch (error) {
+    error.problem = problemFrom(error, { phase: "naming", parameter: { id: "root", label: "Prefix/Suffix" }, numbers: { jobs: count } });
+    throw Object.assign(error, { counts: { ...counts, admitted: 0 }, notices });
+  }
+  const permutations = includeBurn || previewNames && naming && !pendingNames ? generatePermutations(ranges, values, plan.payload.imageParams, options) : null;
+  if (previewNames && naming && !pendingNames) for (const permutation of permutations) {
+    try { notices.push(...variationOutputName(naming, { ...plan.payload, ranges }, permutation, values, aliases, parameters, options).notices); }
+    catch { /* Per-job naming failures are recorded by dispatch, not admission. */ }
   }
   return { count, plan, compiled, notices, counts, ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit) } : {}) };
 }
 
 // Fold one target to reply/admission facts only. Neither the catalogue nor a
 // compiled plan crosses this boundary.
-export function foldCohortTarget(target, index, { cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE }) {
+export function foldCohortTarget(target, index, { cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE, previewNames = includeBurn }) {
   const identity = { index, source: target.host, name: target.filename };
   const withTarget = problem => problemFrom({ problem }, { target: identity });
   try {
@@ -170,7 +164,7 @@ export function foldCohortTarget(target, index, { cohortMode, recipe, destinatio
       const entry = Object.values(bound).map(rows => rows[id]).find(Boolean);
       if (!entry?.values.enabled) throw problemError(variationProblem("destination-value", { phase: "destination", destination: destination?.source ?? "destination", parameter: { id, label: entry?.metadata.label ?? id }, value: conflict.current, numbers: { options: conflict.choices?.length ?? 0 } }));
     }
-    const { count, counts, notices, burn } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit });
+    const { count, counts, notices, burn } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit, previewNames });
     return { index, count, problem: null, counts, notices: notices.map(withTarget), ...(burn ? { burn } : {}) };
   } catch (error) {
     const problem = problemFrom(Object.assign(error, { code: error.problem?.code ?? error.code ?? (/work budget/.test(error.message) ? "work-budget" : "invalid-plan") }), {
@@ -181,5 +175,5 @@ export function foldCohortTarget(target, index, { cohortMode, recipe, destinatio
 }
 
 export function planCohort({ targets, ...options }) {
-  return targets.map((target, index) => foldCohortTarget(target, index, options));
+  return targets.map((target, index) => foldCohortTarget(target, index, { previewNames: true, ...options }));
 }

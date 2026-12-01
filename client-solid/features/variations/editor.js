@@ -66,6 +66,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const report = (key, code, context = {}) => problems.report(key, variationProblem(code, context));
   let submission = null, stopProgress = null, cancelled = false;
   const capturedTargets = freeze(snapshotDraft(targets));
+  let anchorTarget = capturedTargets[0], recallBlock = null;
   // Opening facts and recipe basis stay stable; only the private Run cohort shrinks.
   let selectedTargets = capturedTargets;
   // Where the Run executes, chosen independently of the targets' sources. Its
@@ -111,7 +112,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const heldRecords = new Map();
   const row = recipe.row;
   const evidence = (id, item) => imageChecks.get(id)?.get(imageIdentity(item));
-  const imageView = (id, item, metadata, lookup = evidence) => recipeImageView(item, metadata, lookup(id, item), capturedTargets[0], batch);
+  const imageView = (id, item, metadata, lookup = evidence) => recipeImageView(item, metadata, lookup(id, item), anchorTarget, batch);
   // A count plan belongs to one cohort. Retire it before any synchronous
   // problem/status publication can expose changed membership, even during Run.
   const retirePlan = () => {
@@ -153,7 +154,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   // settlement while a user scrolls an unrelated image picker.
   const rowViews = new WeakMap();
   const viewEntry = (domain, id, entry) => {
-    const inputs = [entry.metadata, catalogues.get(capturedTargets[0].id)?.nodes, ...Object.values(entry.values)];
+    const inputs = [entry.metadata, catalogues.get(anchorTarget.id)?.nodes, ...Object.values(entry.values)];
     const previous = rowViews.get(entry);
     if (domain !== "images" && previous && inputs.length === previous.inputs.length && inputs.every((value, i) => value === previous.inputs[i]))
       return freeze({ ...previous.value, problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
@@ -162,7 +163,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
      freeze({ ...entry.metadata, ...snapshotDraft(entry.values), ...(domain === "numeric" ? { increment: increment(entry),
         numbers: Object.fromEntries(["min", "max", "value"].map(name => [name, numberText(entry.values[name])])),
         sliderSafe: [...entry.metadata.clamp, entry.metadata.current, increment(entry), ...["min", "max", "value"].map(name => numberText(entry.values[name]))].filter(value => value !== null).every(sliderNumber) } : {}),
-         ...(domain === "candidates" ? { connectionProblem: entry.metadata.candidateKind === "connection" ? connectionProblem(entry.metadata, catalogues.get(capturedTargets[0].id)?.nodes ?? []) : null, choices: candidateChoices(entry), candidateViews: entry.values.candidates.map((raw, index) => {
+         ...(domain === "candidates" ? { connectionProblem: entry.metadata.candidateKind === "connection" ? connectionProblem(entry.metadata, catalogues.get(anchorTarget.id)?.nodes ?? []) : null, choices: candidateChoices(entry), candidateViews: entry.values.candidates.map((raw, index) => {
           let value = null, error = "";
           try { value = parseExactJson(raw); parseCandidate(entry.metadata, raw); } catch (problem) { error = problem.message; }
           return { raw, index, error, label: raw,
@@ -188,11 +189,11 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     return { ...conflict, host: destination?.source ?? "", parameter: parameter(id), target: targetIdentity(capturedTargets[0]) };
   };
   const unresolvedConflicts = () => locations.filter(entry => conflictFor(entry.id)).length;
-  const catalogueProblem = () => catalogueError;
+  const catalogueProblem = () => recallBlock ?? catalogueError;
   const conflictMessage = count => problemText(variationProblem("destination-conflicts", { phase: "destination", target: targetIdentity(capturedTargets[0]), destination: destination?.source, numbers: { conflicts: count }, names: locations.filter(entry => conflictFor(entry.id)).map(entry => parameter(entry.id).label) }));
   const destinationMessage = () => unchecked.length ? problemText(variationProblem("destination-unchecked", { severity: "warning", phase: "destination", target: targetIdentity(capturedTargets[0]), destination: destination?.source, names: unchecked.map(id => parameter(id).label) })) : "";
   const dirty = () => acceptedRevision === null ? restoredWork || selectedTargets.length !== capturedTargets.length || recipe.dirty() : recipe.revision() !== acceptedRevision;
-  const parseCandidate = (parameter, raw) => parseRecipeCandidate(parameter, raw, catalogues.get(capturedTargets[0].id)?.nodes);
+  const parseCandidate = (parameter, raw) => parseRecipeCandidate(parameter, raw, catalogues.get(anchorTarget.id)?.nodes);
   const candidateChoices = entry => (entry.metadata.options ?? []).map(value => ({ text: stringifyExactJson(value),
     label: stringifyExactJson(value),
     on: entry.values.candidates.some(raw => { try { return sameJsonValue(parseExactJson(raw), value); } catch { return false; } }) }));
@@ -207,7 +208,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   // ticket admits an async edit; ordinary recipe revisions and browsing do not.
   const membershipGenerations = new Map();
   const membershipTicket = id => ({ id, decision: decisionGeneration, row: membershipGenerations.get(id) });
-  const admitsMembership = ticket => alive && !deciding && originCurrent(capturedTargets[0]) &&
+  const admitsMembership = ticket => alive && !deciding && originCurrent(anchorTarget) &&
     ticket.decision === decisionGeneration && ticket.row === membershipGenerations.get(ticket.id);
   const retireMembership = id => { membershipGenerations.set(id, (membershipGenerations.get(id) ?? 0) + 1); };
   const check = (ticket, target) => {
@@ -251,7 +252,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         const file = await (rotationSources.get(key)?.bytes ?? originalBytes(original));
         [meta, , graph] = await metaFromBytes(new Uint8Array(await file.arrayBuffer()), originalName(original));
       } catch { /* a burn lookup is never a Run failure */ }
-      if (!alive || burnReads.get(key) !== read || !originCurrent(capturedTargets[0]) || !sameOrigin(origin, currentOrigin(origin.source))) return;
+      if (!alive || burnReads.get(key) !== read || !originCurrent(anchorTarget) || !sameOrigin(origin, currentOrigin(origin.source))) return;
       const facts = burnGraphReader(graph)();
       const display = output && !facts.model && !meta?.model ? (() => {
         const entry = sourceRecord(inputCatalogues, origin, null, "output")?.entries?.find(entry => entry.name === ref.name);
@@ -262,7 +263,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     })().catch(() => {});
   }
   function burnProjection() {
-    if (!burnPlan || burnPlan.plan !== enginePlan || enginePlanPending || enginePlanError || catalogueError || running || destinationPending || !originCurrent(capturedTargets[0]) ||
+    if (!burnPlan || burnPlan.plan !== enginePlan || enginePlanPending || enginePlanError || catalogueProblem() || running || destinationPending || !originCurrent(anchorTarget) ||
       selectedTargets.some(target => !originCurrent(target)) || destination && !sameOrigin(destination, currentOrigin(destination.source))) return null;
     retireBurnReads();
     if (burnCache?.plan === burnPlan) return burnCache;
@@ -357,7 +358,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     pumpInspections();
   };
   const compile = (snapshot, uploadReceipts = null, preview = false, lookup = evidence, target = capturedTargets[0]) =>
-    compileRecipe(snapshot, { catalogue: catalogues.get(capturedTargets[0].id), target, batch, lookup, uploadReceipts, confirmedUploads, preview });
+    compileRecipe(snapshot, { catalogue: catalogues.get(anchorTarget.id), target, batch, lookup, uploadReceipts, confirmedUploads, preview });
   const validationProblems = () => {
     if (validationCache) return validationCache;
     const found = (enginePlan ?? []).flatMap(target => [target.problem, ...(target.notices ?? [])]).filter(problem => problem?.action);
@@ -562,11 +563,24 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     },
     restoreHistory(record) {
       if (!alive || catalogueReady || recipe.revision()) throw new Error("History requires a fresh editor");
-      for (const target of record.targets) catalogues.set(target.id, freeze(snapshotDraft({ ...target.catalogue, context: target.context })));
+      const saved = decodeHistoryRecipe(record);
+      const index = record.catalogueAnchor === undefined ? 0 : record.catalogueAnchor;
+      const anchor = index === null ? null : record.targets[index];
+      if (index !== null && (!anchor?.catalogue || anchor.id !== capturedTargets[index]?.id)) throw new Error("Invalid history catalogue anchor");
+      if (anchor) anchorTarget = capturedTargets[index];
+      recallBlock = anchor?.inspectionOnly ?? (anchor ? null : "No saved target can supply a workflow. Saved recipe values remain inspectable, but cannot run.");
+      for (const target of record.targets) if (target.catalogue) catalogues.set(target.id, freeze(snapshotDraft({ ...target.catalogue, context: target.context })));
       // Archived catalogues are readonly facts, not fresh authority. The explicit
       // opening's matched contexts fence Run independently, including offline use.
-      this.installCatalogue({ ...record.targets[0].catalogue, context: record.targets[0].context }, true, true);
-      recipe.restore(decodeHistoryRecipe(record));
+      if (anchor) this.installCatalogue({ ...anchor.catalogue, context: anchor.context }, true, true);
+      // When inspection cannot declare a saved row, its captured metadata can
+      // render the recipe but must not be installed as a workflow declaration.
+      if (!anchor || anchor.catalogue.recallUnavailable) for (const [domain, entries] of Object.entries(saved)) for (const [id, entry] of Object.entries(entries)) {
+        if (recipe.row(domain, id)) continue;
+        recipe.seed(domain, id, entry.metadata, entry.baseline);
+        locations.push({ id, domain });
+      }
+      recipe.restore(saved);
       restoredWork = true; heldRecords.set(record.leaseId, record); notify();
     },
     catalogue: catalogueRows,
@@ -591,7 +605,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       const values = entry.values.candidates.filter(text => { try { return !sameJsonValue(parseExactJson(text), value); } catch { return true; } });
       if (on) values.push(raw); return this.edit("candidates", id, "candidates", values);
     },
-    connectionNodes: id => connectionPresentation(row("candidates", id).metadata, catalogues.get(capturedTargets[0].id)?.nodes ?? []),
+    connectionNodes: id => connectionPresentation(row("candidates", id).metadata, catalogues.get(anchorTarget.id)?.nodes ?? []),
     connection(id, index, node, slot) {
       return this.candidate(id, index, stringifyExactJson({ node, slot }));
     },
@@ -677,7 +691,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       return selected;
     },
     async toggleSourceInput(id, origin, name, root = "input") {
-      if (!alive || deciding || !["input", "output"].includes(root) || !resourceName(name) || !validOrigin(origin) || !originCurrent(capturedTargets[0]) ||
+      if (!alive || deciding || !["input", "output"].includes(root) || !resourceName(name) || !validOrigin(origin) || !originCurrent(anchorTarget) ||
         !sameOrigin(origin, currentOrigin(origin.source))) return false;
       const item = sourceImage(origin, name, root);
       const selected = row("images", id).values.items.find(other => sameImage(item, other) || sameOrigin(origin, capturedTargets[0].origin) && localImageReference(other, capturedTargets[0]) && sameImage(reference(name, root), other));
@@ -691,7 +705,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     pexelsState(id, service, photo, url) { return { selected: row("images", id).values.items.some(item => item.kind === "pexels" && item.service === service && item.photo === photo && (!url || item.url === url)), pending: false, error: "" }; },
     // The engine already owns this service's trusted photo records and bytes.
     togglePexels(id, service, photo, url, name = service) {
-      if (!alive || deciding || typeof service !== "string" || typeof photo !== "string" || typeof url !== "string" || !row("images", id) || !originCurrent(capturedTargets[0])) return false;
+      if (!alive || deciding || typeof service !== "string" || typeof photo !== "string" || typeof url !== "string" || !row("images", id) || !originCurrent(anchorTarget)) return false;
       const item = { kind: "pexels", service, photo, url, name: `Photo ${photo}` };
       const selected = row("images", id).values.items.find(other => sameImage(item, other));
       return selected ? this.removeImage(id, selected) : this.addImages(id, [item]);
@@ -824,7 +838,10 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     },
     installCatalogue(data, archived = false, restoring = false) {
       if (!alive) return;
-      const target = capturedTargets[0];
+      // Archive-only reinspection cannot turn a digest-verified display graph
+      // into a live declaration, or replace the already restored recipe rows.
+      if (archived && !restoring && data.recallUnavailable) { catalogueError = data.recallUnavailable; notify(); return; }
+      const target = anchorTarget;
       if (!archived && (!validContext(data?.context) || !sameOrigin(data.context.origin, target.origin))) {
         const problem = report("catalogue", "catalogue-stale", { phase: "catalogue", target: targetIdentity(target), source: target.host });
         catalogueError = problemText(problem); notify(); return;
@@ -867,7 +884,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       catalogueReady = true; notify();
     },
     installInputs(data) {
-      if (!alive || data?.root && data.root !== "input" || !sameOrigin(data?.origin, capturedTargets[0].origin) || !Array.isArray(data.files)) return;
+      if (!alive || data?.root && data.root !== "input" || !sameOrigin(data?.origin, anchorTarget.origin) || !Array.isArray(data.files)) return;
       const files = data.files.map(file => typeof file === "string" ? file : file.name).filter(resourceName);
       const record = sourceRecord(inputCatalogues, data.origin, () => ({}));
       Object.assign(record, { files, loaded: true, pending: false, error: "" });
@@ -877,10 +894,10 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       const unavailable = (status, message) => ({ n: null, display: "—", fullCount: message, perImage: 0, busy: status === "reading",
         anyEnabled: false, exact: false, status, message, breakdown: "", axes: [], excluded: 0, naming: { example: "", complete: false }, timeEstimate: estimateGenerationTime(null, []) });
       if (services.runDestinations && !services.runDestinations().some(origin => origin.source === (destination?.source ?? capturedTargets[0].host))) return unavailable("failed", problemText(variationProblem("no-destination", { phase: "destination" })));
-      if (catalogueError !== null) return unavailable("failed", catalogueProblem());
+      if (catalogueProblem() !== null) return unavailable("failed", catalogueProblem());
       if (!catalogueReady) return unavailable("reading", problemText(variationProblem("workflow-pending", { phase: "catalogue", target: targetIdentity(capturedTargets[0]) })));
       if (destinationPending) return unavailable("reading", problemText(variationProblem("destination-pending", { phase: "destination", destination: destination.source, numbers: { images: selectedTargets.length } })));
-      const snapshot = captureRows(), first = catalogues.get(capturedTargets[0].id);
+      const snapshot = captureRows(), first = catalogues.get(anchorTarget.id);
       for (const [id, entry] of Object.entries(snapshot.numeric)) if (entry.values.enabled && entry.values.mode === "range" && increment(entry) === null) {
         return unavailable("invalid", problemText(variationProblem("numeric-step", { phase: "compile", target: targetIdentity(capturedTargets[0]), parameter: parameter(id), field: "Step", value: entry.values.rawIncrement, numbers: { minimum: entry.metadata.minIncrement } })));
       }
@@ -959,7 +976,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (!alive) return { status: "stale" };
       if (running || deciding) { report("busy", "busy", { phase: "run", detail: running ? "submission" : "confirmation" }); return { status: "busy" }; }
       problems.clear("busy");
-      if (catalogueError !== null) { publish({ text: `${catalogueProblem()} Nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
+      if (catalogueProblem() !== null) { publish({ text: `${catalogueProblem()} Nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (!catalogueReady) { publish({ text: "Inspecting source context; your edits have been kept.", ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (destinationPending) { publish({ text: `Still checking ${destination.source}; nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (services.plan ? !canRun() : unresolvedConflicts()) { publish({ text: `${services.plan ? withCohort({}).message || "No image has work to submit." : conflictMessage(unresolvedConflicts())} Nothing was sent.`, ok: false, state: "invalid" }); return { status: "invalid" }; }
@@ -1051,7 +1068,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         const prepared = new Map();
         for (const target of ticket.targets) {
           check(ticket, target);
-          const data = target.id === capturedTargets[0].id ? catalogues.get(target.id) : await services.probe(target);
+          const data = target.id === anchorTarget.id ? catalogues.get(target.id) : await services.probe(target);
           check(ticket, target);
           if (!validContext(data?.context) || !sameOrigin(data.context.origin, target.origin)) throw new Error(staleSource(target.host));
           parameterIndex(catalogueParams(data));

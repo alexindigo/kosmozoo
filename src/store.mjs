@@ -397,6 +397,10 @@ const STATEMENTS = {
     ORDER BY t.target_index LIMIT 16`,
   variationLogEffectPrepare: `INSERT INTO variation_effect(run_id,target_index,effect_id,kind,request_json,request_hash,state,created_at,updated_at)
     VALUES(?,?,?,?,?,?,'prepared',?,?)`,
+  variationLogEffectSkip: `INSERT INTO variation_effect(run_id,target_index,effect_id,kind,request_json,request_hash,state,result_json,created_at,updated_at)
+    VALUES(?,?,?,'permutation',?,?,'rejected',?,?,?)`,
+  variationLogTargetExpire: `INSERT INTO variation_effect(run_id,target_index,effect_id,kind,request_json,request_hash,state,result_json,created_at,updated_at)
+    VALUES(?,?,?,'target',?,?,'rejected',?,?,?)`,
   variationLogExecutionPin: `INSERT INTO variation_lease(lease_id,run_id,target_index,kind,created_at) VALUES(?,?,?,'editor',?)`,
   variationRecoveryLogCaptures: `UPDATE variation_run_log SET capture_state = 'interrupted',outcome = 'interrupted',updated_at = ?
     WHERE legacy = 0 AND capture_state = 'preparing'`,
@@ -410,6 +414,8 @@ const STATEMENTS = {
   variationLegacyRead: `SELECT id,created_at,format,summary_json,capture_state,outcome,planned_count,submitted_count,total_count,
     deleted_at,updated_at,recipe_json,targets_json,snapshot_hash FROM variation_run WHERE id = ?`,
   variationLegacySnapshot: "SELECT snapshot_json FROM variation_run WHERE id = ? AND NOT EXISTS (SELECT 1 FROM variation_run_log WHERE run_id = ?)",
+  variationLegacyRecovery: `SELECT r.snapshot_json, r.snapshot_hash FROM variation_run r
+    JOIN variation_run_log l ON l.run_id = r.id AND l.legacy = 1 WHERE r.id = ?`,
   variationArchiveCounts: "SELECT COUNT(*) AS total,COUNT(hash) AS saved FROM variation_asset_ref WHERE run_id = ?",
   variationArchiveMissing: "SELECT resource_id,descriptor_json FROM variation_asset_ref WHERE run_id = ? AND hash IS NULL ORDER BY resource_id LIMIT 16",
   ...Object.fromEntries([false, true].map(scoped => [scoped ? "variationTargetEffectCounts" : "variationEffectCounts",
@@ -676,6 +682,7 @@ export class Store {
   variationLogGet(id) { return this.#q.variationLogGet.get(id); }
   variationLegacyRead(id) { return this.#q.variationLegacyRead.get(id); }
   variationLegacySnapshot(id) { return this.#q.variationLegacySnapshot.value(id, id); }
+  variationLegacyRecovery(id) { return this.#q.variationLegacyRecovery.get(id); }
   variationArchiveCounts(id) { return this.#q.variationArchiveCounts.get(id); }
   variationEffectCounts(id, total, targetIndex = null) {
     const { attempted, ...counts } = targetIndex === null ? this.#q.variationEffectCounts.get(id) : this.#q.variationTargetEffectCounts.get(id, targetIndex);
@@ -887,6 +894,23 @@ export class Store {
   variationArchiveMissing(id) { return this.#q.variationArchiveMissing.all(id); }
   variationLogDispositions(id) { return this.#q.variationLogDispositions.get(id); }
   variationLogAdmittedIndices(id) { return this.#q.variationLogAdmittedIndices.all(id).map(row => row.target_index); }
+  variationLogExpireTargets(id, manifestDigest, indices, problemFor) {
+    this.#db.transaction(() => {
+      const row = this.#variationLogLive(id);
+      if (row.capture_state !== "complete" || row.manifest_digest !== manifestDigest) throw historyFailure("manifest mismatch or unavailable");
+      const now = Date.now();
+      for (const index of indices) {
+        const target = this.#q.variationLogTarget.get(id, index);
+        if (!(target?.admitted_count > 0) || !runLogTargetMatches(target)) throw historyFailure("target not admitted or invalid");
+        const request = { id, targetIndex: index, manifestDigest, expectedTotal: target.admitted_count };
+        const requestJson = JSON.stringify(request);
+        const result = { ...request, state: "rejected", effectCounts: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: target.admitted_count },
+          problem: problemFor(target) };
+        this.#q.variationLogTargetExpire.run(id, index, logEffectKey(index, "target"), requestJson, runLogRecipeHash(requestJson), JSON.stringify(result), now, now);
+      }
+      this.#q.variationBump.run();
+    })();
+  }
   variationLogUploadReuse(id, reuseKey) { return this.#q.variationLogUploadReuse.get(id, reuseKey); }
   variationLogEffectSlice(id, index, effectId, field, offset, size) {
     return this.#q.variationLogEffectSlice.get(field, offset + 1, size, id, index, logEffectKey(index, effectId))?.bytes;
@@ -1093,6 +1117,14 @@ export class Store {
       const leaseId = crypto.randomUUID();
       this.#q.variationLogExecutionPin.run(leaseId, id, index, Date.now());
       return leaseId;
+    })();
+  }
+  variationLogSkipJob(id, index, effectId, requestJson, requestHash, resultJson, leaseId) {
+    this.#db.transaction(() => {
+      this.#variationLogPinned(id, index, leaseId);
+      const now = Date.now();
+      this.#q.variationLogEffectSkip.run(id, index, logEffectKey(index, effectId), requestJson, requestHash, resultJson, now, now);
+      this.#q.variationBump.run();
     })();
   }
   variationLogClaimEffect(id, index, effectId, leaseId) {

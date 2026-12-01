@@ -130,6 +130,15 @@ export function composeOutputName(target, values = {}, prefix = "", suffix = "",
 // Preview and Run use this same projection; automatic contributions are derived,
 // never assigned over manual Prefix/Suffix or over the selected parameter value.
 export const namingProblems = proofs => proofs.flatMap(([field, proof]) => (proof.unresolved ?? []).map(issue => variationProblem("naming-token", { phase: "naming", parameter: { id: "root", label: field }, field, token: issue.token, detail: issue.detail })));
+export function validateNamingBase(request, currentValues, aliases, parameters) {
+  const prefix = String(request.prefix ?? ""), suffix = String(request.suffix ?? "");
+  const problems = namingProblems([["Prefix", templateReplaceWithProof(prefix, {}, currentValues, aliases, parameters)],
+    ["Suffix", templateReplaceWithProof(suffix, {}, currentValues, aliases, parameters)]]);
+  if (problems.length) throw problemError(problems[0]);
+  // Literal bytes cannot be recovered by any tuple, unlike expanded tokens.
+  const literal = text => text.replace(/\{[^{}]*\}/g, "");
+  outputName({ prefix: literal(prefix), suffix: literal(suffix) });
+}
 export function variationOutputName(target, request, permutation, currentValues, aliases = {}, parameters = [], { sameHost = true } = {}) {
   const automatic = request.automaticNaming === true ? automaticNaming(request.ranges ?? {}, currentValues, request.imageParams ?? {}, { sameHost }).suffix : "";
   const prefix = templateReplaceWithProof(String(request.prefix ?? ""), permutation, currentValues, aliases, parameters);

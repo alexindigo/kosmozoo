@@ -17,7 +17,7 @@ export function compileValue(parameter, value) {
   return cloneJsonValue(assignmentValue(parameter, exact));
 }
 
-export function compileDiscreteAxes(imageParams, parameters, nodes = null) {
+export function compileDiscreteAxes(imageParams, parameters, nodes = null, { deferValidation = false } = {}) {
   const index = parameterIndex(parameters);
   return Object.fromEntries(Object.entries(imageParams).map(([id, axis]) => {
     if (!axis.enabled) return [id, axis];
@@ -27,7 +27,11 @@ export function compileDiscreteAxes(imageParams, parameters, nodes = null) {
     // Normalize the whole assignment first, then preserve its first occurrence.
     // The generic tuple kernel consumes this sequence without changing multiplicity.
     for (const candidate of cloneJsonValue(axis.values)) {
-      const value = validateEditorValue(parameter, candidate, nodes);
+      let value;
+      if (deferValidation) {
+        try { value = compileValue(parameter, candidate); }
+        catch { value = candidate; } // Preserve the original index for per-job diagnosis.
+      } else value = validateEditorValue(parameter, candidate, nodes);
       if (!values.some(prior => sameJsonValue(prior, value))) values.push(value);
     }
     return [id, { ...axis, values }];
@@ -86,9 +90,9 @@ export function admitResourceTransfer(parameter) {
   return contract;
 }
 
-export function validateFinalGraph(graph, parameters, schema = {}) {
-  try { validateGraphLinks(graph, schema); } catch (error) { graphProblem(error); }
+export function validateFinalGraph(graph, parameters, schema = {}, { link, value = () => true } = {}) {
+  try { validateGraphLinks(graph, schema, link); } catch (error) { graphProblem(error); }
   for (const parameter of parameters) {
-    if (Object.hasOwn(graph[parameter.nodeIds[0]]?.inputs ?? {}, parameter.key)) validateParameterValue(graph, parameter, schema);
+    if (value(parameter) && Object.hasOwn(graph[parameter.nodeIds[0]]?.inputs ?? {}, parameter.key)) validateParameterValue(graph, parameter, schema);
   }
 }

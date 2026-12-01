@@ -75,7 +75,9 @@ export function VariationsModal() {
 function ModalBody(props) {
   const store = useAppStore();
   const services = store.actions.variations.services;
-  const image = props.images[0];
+  const original = props.historyRef ? services.history.retained(props.historyRef.id, props.historyRef.leaseId) : null;
+  const anchorIndex = original ? original.catalogueAnchor === undefined ? 0 : original.catalogueAnchor : 0;
+  const image = props.images[anchorIndex ?? 0];
   // batch = more than one image: ranges become RELATIVE offsets from each
   // image's own current value (resolved by the plugin at run time), and the
   // count shows the total across the whole selection.
@@ -106,7 +108,6 @@ function ModalBody(props) {
     selectionChanged: () => setSelectionVersion(value => value + 1), defer: deferEditor,
     close: () => store.handles.invoke("variations.close", { automatic: true, session: props.session }) });
   onMount(() => { editor.loadGenerationTimes(); });
-  const original = props.historyRef ? services.history.retained(props.historyRef.id, props.historyRef.leaseId) : null;
    if (original) {
      try { editor.restoreHistory(original); }
      catch (error) { editor.reportProblem("restore", variationProblem("restore-failed", { phase: "recall", runId: original.id, detail: error.message })); }
@@ -318,8 +319,8 @@ function ModalBody(props) {
   let catalogueGeneration = 0;
   const loadCatalogue = () => {
     const ticket = ++catalogueGeneration, chosen = editor.destination();
-    if (original && !chosen) return;
-    const request = original ? services.historyCatalogue(original.id, original.leaseId, 0, chosen) : services.probe(image, chosen);
+    if (original && (!chosen || anchorIndex === null)) return;
+    const request = original ? services.historyCatalogue(original.id, original.leaseId, anchorIndex, chosen) : services.probe(image, chosen);
      Promise.resolve(request).then(data => { if (alive && ticket === catalogueGeneration) editor.installCatalogue(data, !!original); })
        .catch(error => { if (alive && ticket === catalogueGeneration) editor.catalogueFailure(error); });
   };
@@ -331,11 +332,11 @@ function ModalBody(props) {
    const inputSources = createMemo(() => services.inputSources().sort((a, b) => Number(b.source === image.host) - Number(a.source === image.host)));
    const destinationProblem = createMemo(() => !services.runDestinations().some(origin => origin.source === destination()?.source)
      ? variationProblem("no-destination", { phase: "destination" }) : null);
-  const targetThumbnail = () => original ? services.historyThumbnail({ runId: original.id, resourceId: "target-0", leaseId: original.leaseId }) : services.inputThumbnail(image.host, image.filename, image.origin, "output");
+  const targetThumbnail = () => original ? batchThumbnail(image) : services.inputThumbnail(image.host, image.filename, image.origin, "output");
   const batchThumbnail = target => original ? services.historyThumbnail({ runId: original.id,
     resourceId: `target-${props.images.findIndex(image => image.id === target.id)}`, leaseId: original.leaseId })
     : services.inputThumbnail(target.host, target.filename, target.origin, "output");
-  const currentThumbnail = row => original ? services.historyThumbnail({ runId: original.id, resourceId: original.targets[0].graphResources[row.id], leaseId: original.leaseId }) : services.inputThumbnail(image.host, row.current, image.origin, row.currentRoot);
+  const currentThumbnail = row => original ? services.historyThumbnail({ runId: original.id, resourceId: original.targets[anchorIndex]?.graphResources?.[row.id], leaseId: original.leaseId }) : services.inputThumbnail(image.host, row.current, image.origin, row.currentRoot);
   const unavailable = () => {
     const missing = targets().filter(target => target.unavailable);
     return missing.length ? problemText(variationProblem("saved-unavailable", { phase: "history", numbers: { unavailable: missing.length, total: targets().length }, names: missing.map(target => `${target.filename}: ${target.unavailable}`) })) : original ? read(() => editor.sourceProblem()) : null;

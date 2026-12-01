@@ -9,6 +9,9 @@ import { parameterCurrent, parseExactJson, stringifyExactJson } from "../src/par
 import { snapshotDraft } from "../src/features/variations/recipe-model.mjs";
 import { isEntryPath } from "../src/entry-path.mjs";
 import { sha256 } from "../src/cache.mjs";
+import { register as registerVariations } from "../src/features/variations/server.mjs";
+import { makeVariationEditor, validateHistoryOpening } from "../client-solid/features/variations/editor.js";
+import { Database } from "@db/sqlite";
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
 Deno.test("history list projects only captured destination names, including old pages without live sources", async () => {
@@ -143,6 +146,214 @@ Deno.test("history HTTP: newline text variations queue only addressable prefixes
   } finally { await engine.close(); await fake.shutdown(); }
 });
 
+Deno.test("history job streaming: invalid middle job has durable unsent evidence and no accepted proof", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-history-job-stream-" }), jobs = [];
+  const graph = { text: { class_type: "Text", inputs: { value: "original" } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["text", 0] } } };
+  const png = testPng(10, 10, undefined, graph);
+  const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
+    const path = new URL(req.url).pathname;
+    if (path === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
+    if (path === "/api/view") return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
+    if (path === "/api/prompt") {
+      jobs.push(await req.json());
+      return Response.json({ prompt_id: `stream-${jobs.length}`, node_errors: {} });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir,
+    KOZMOZOO_CACHE: `${dir}/cache`, KOZMOZOO_HOSTS: `fake=127.0.0.1:${fake.addr.port}`, KOZMOZOO_PLUGINS: `${dir}/no-plugins` } });
+  const call = (path, body) => engine.router.handle(new Request(`http://localhost/api/features/variations${path}`, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body),
+  }));
+  try {
+    const filename = "source_00001_.png";
+    await engine.ctx.ingest.ensure("fake", filename);
+    const probe = parseExactJson(await (await call(`/probe/fake%3A${filename}`)).text());
+    const recipe = makeVariationRecipe(), oversized = "x".repeat(450);
+    recipe.seed("naming", "root", {}, { prefix: "", suffix: "{text.value}".repeat(12) });
+    recipe.seed("texts", "text.value", probe.parameters.find(p => p.id === "text.value"),
+      { enabled: true, text: "{{choice}}", tpl: { choice: `short;${oversized};last` } });
+    const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
+    const target = { id: `fake:${filename}`, host: "fake", filename, origin: probe.context.origin, context: probe.context };
+    const saved = await call("/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources });
+    assertEquals(saved.status, 200, await saved.text());
+    const prepared = await call(`/history/${runId}/prepare`, {}), prep = await prepared.json();
+    assertEquals(prepared.status, 200, stringifyExactJson(prep));
+    const runPath = `/history/${runId}/targets/0`;
+    const response = await call(`${runPath}/run`, { destination: target.origin, manifestDigest: prep.manifestDigest }), result = await response.json();
+    assertEquals(jobs.map(job => job.prompt.text.inputs.value), ["short", "last"], stringifyExactJson(result));
+    assertEquals(result.state, "partial");
+    assertEquals(result.effectCounts, { sent: 2, confirmed: 2, partial: 0, unknown: 0, unsent: 1 });
+    const effect = engine.ctx.store.variationLogEffect(runId, 0, "job-1");
+    assertEquals(effect.state, "rejected");
+    const terminal = parseExactJson(effect.result_json);
+    assertEquals(terminal.sent, false);
+    assert(terminal.problem.message.includes("Shorten Prefix or Suffix"));
+    assertEquals(parseExactJson(effect.request_json).changes, { "text.value": oversized });
+    for (const [job, status, promptId] of [[0, 200, "stream-1"], [1, 410], [2, 200, "stream-2"]]) {
+      const proof = await call(`${runPath}/proof?${new URLSearchParams({ manifestDigest: prep.manifestDigest, handle: result.proofHandle, job })}`);
+      const body = await proof.json();
+      assertEquals(proof.status, status, stringifyExactJson(body));
+      if (promptId) assertEquals([body.index, body.promptId], [job, promptId]);
+    }
+  } finally { await engine.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
+});
+
+async function recallFixture(work) {
+  const dir = await Deno.makeTempDir({ prefix: "kz-history-recovery-" }), jobs = [];
+  const graph = { text: { class_type: "Text", inputs: { value: "original" } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["text", 0] } } };
+  const png = testPng(10, 10, undefined, graph), filename = "source_00001_.png";
+  const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/object_info") return Response.json({
+      SaveImage: { output_node: true, input: {} },
+      Text: { input: { required: { value: ["STRING", { multiline: true }] } } },
+    });
+    if (url.pathname === "/api/view" && url.searchParams.get("filename") === filename)
+      return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
+    if (url.pathname === "/api/prompt") { jobs.push(await req.json()); return Response.json({ prompt_id: "accepted", node_errors: {} }); }
+    return new Response(null, { status: 404 });
+  });
+  let engine;
+  const reopen = async () => {
+    await engine?.close();
+    engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`,
+      KOZMOZOO_HOSTS: `fake=127.0.0.1:${fake.addr.port}`, KOZMOZOO_PLUGINS: `${dir}/no-plugins` } });
+    return engine.ctx;
+  };
+  const call = async (method, path, body) => {
+    const r = await engine.router.handle(new Request(`http://localhost/api/features/variations${path}`, {
+      method, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body) }),
+    }));
+    return { status: r.status, data: parseExactJson(await r.text()) };
+  };
+  try {
+    const ctx = await reopen();
+    await ctx.ingest.ensure("fake", filename);
+    const { data: probe } = await call("GET", `/probe/fake%3A${filename}`);
+    const recipe = makeVariationRecipe();
+    recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+    recipe.seed("texts", "text.value", probe.parameters.find(p => p.id === "text.value"), { enabled: true, text: "edited", tpl: {} });
+    const target = { id: `fake:${filename}`, host: "fake", filename, origin: probe.context.origin, context: probe.context };
+    const capture = async (targets, activeDestination = target.origin) => {
+      const id = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), id);
+      const start = await call("POST", "/history", { runId: id, format: encoded.format, recipe: encoded.recipe, resources: encoded.resources,
+        cohortMode: "bulk", targets, destination: activeDestination });
+      assertEquals(start.status, 200, stringifyExactJson(start));
+      const prepared = await call("POST", `/history/${id}/prepare`, {});
+      assertEquals(prepared.status, 200, stringifyExactJson(prepared));
+      return prepared.data;
+    };
+    const catalogue = (record, index, destination) => call("GET", `/history/${record.id}/catalogue?${new URLSearchParams({ lease: record.leaseId, target: index, destination: JSON.stringify(destination) })}`);
+    const run = (prepared, index, destination) => call("POST", `/history/${prepared.id}/targets/${index}/run`, { manifestDigest: prepared.manifestDigest, destination });
+    const editorFor = (record, destination) => makeVariationEditor({ targets: record.targets, cohortMode: record.cohortMode,
+      destination, services: {}, currentOrigin: () => destination });
+    await work({ ctx, dir, graph, png, target, recipe, call, capture, run, catalogue, editorFor, reopen, jobs });
+  } finally { await engine?.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
+}
+
+Deno.test("recall: archive failure at ordinal zero does not hide confirmed later targets or recipe-only runs", () => recallFixture(async f => {
+  const { target, call, jobs } = f, missing = { ...target, id: "fake:missing.png", filename: "missing.png" };
+  for (const targets of [[missing, target], [missing]]) {
+    const sealed = await f.capture(targets);
+    assertEquals(sealed.admittedTotal, targets.length - 1);
+    if (targets.length > 1) assertEquals((await f.run(sealed, 1, target.origin)).data.effectCounts.confirmed, 1);
+    assertEquals((await call("POST", `/history/${sealed.id}/finish`, {})).status, 200);
+    const { status, data: opened } = await call("POST", `/history/${sealed.id}/open`);
+    assertEquals(status, 200, stringifyExactJson(opened));
+    assertEquals(opened.catalogueAnchor, targets.length > 1 ? 1 : null);
+    assertEquals(opened.targets.map(t => [t.id, t.historyRef.targetIndex]), targets.map((t, i) => [t.id, i]));
+    assert(opened.targets[0].unavailable.includes("missing.png"), stringifyExactJson(opened.targets[0]));
+    assertEquals(opened.summary.effects.confirmed, targets.length - 1);
+    validateHistoryOpening(opened);
+    const editor = f.editorFor(opened, target.origin);
+    try {
+      editor.restoreHistory(opened);
+      assertEquals(editor.catalogue().find(row => row.id === "text.value").text, "edited");
+      if (targets.length > 1) {
+        const inspected = await f.catalogue(opened, opened.catalogueAnchor, target.origin);
+        assertEquals(inspected.status, 200, stringifyExactJson(inspected.data));
+        editor.installCatalogue(inspected.data, true);
+        assertEquals(editor.catalogue().find(row => row.id === "text.value").text, "edited");
+      } else {
+        assertEquals(editor.canRun(), false);
+        await editor.run();
+      }
+    } finally { editor.dispose(); }
+  }
+  assertEquals(jobs.map(job => job.prompt.text.inputs.value), ["edited"]);
+}));
+
+Deno.test("recall: converted snapshot fallback is digest checked and cannot supply Run bytes", () => recallFixture(async f => {
+  const { call, target, ctx, graph, png, recipe } = f;
+  const archive = new ContentArchive(`${f.dir}/archives`);
+  const mismatchPng = testPng(10, 10, undefined, { ...graph, text: { ...graph.text, inputs: { value: "different" } } });
+  // The converted log hashes the raw graph span in the original canonical snapshot.
+  const sort = value => Array.isArray(value) ? value.map(sort) : value !== null && typeof value === "object"
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sort(value[key])])) : value;
+  const ids = {};
+  for (const mode of ["missing", "corrupt", "mismatch", "bad-snapshot"]) {
+    const id = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), id), bytes = mode === "mismatch" ? mismatchPng : png;
+    const retained = mode !== "missing" && mode !== "bad-snapshot";
+    const hash = retained ? await sha256(bytes) : await sha256(new Uint8Array([...bytes, mode === "missing" ? 1 : 2]));
+    const doc = { format: 1, cohortMode: "single", recipe: encoded.recipe, resources: [] };
+    ctx.store.variationBegin({ id, format: 1, recipeJson: stringifyExactJson(doc),
+      targetsJson: stringifyExactJson([{ ...target, context: { ...target.context, graphHash: hash } }]), summaryJson: "{}", resources: [] });
+    const descriptor = { id: "target-0", kind: "target", name: target.filename, host: target.host, root: "output" };
+    ctx.store.variationReserve(id, descriptor.id, stringifyExactJson(descriptor));
+    const attach = record => ctx.store.variationAttach(id, descriptor.id, record);
+    if (retained) await archive.retain(bytes, attach);
+    else attach({ hash, bytes: bytes.length, mime: "image/png" });
+    const snapshot = stringifyExactJson(sort({ ...doc, resources: [{ ...descriptor, hash }], targets: [{ id: target.id, host: target.host,
+      filename: target.filename, hash, source: { address: target.origin.address, kind: target.origin.kind }, graph,
+      catalogue: { parameters: [] }, graphResources: {} }] }));
+    ctx.store.variationSeal(id, snapshot, await sha256(new TextEncoder().encode(snapshot)), "{}");
+    ids[mode] = { id, hash };
+  }
+  const converted = await f.reopen();
+  const corruptHash = ids.corrupt.hash;
+  await Deno.writeFile(`${f.dir}/archives/${corruptHash.slice(0, 2)}/${corruptHash}`, new Uint8Array([1, 2, 3]));
+  const db = new Database(`${f.dir}/metadata.db`);
+  try { db.prepare("UPDATE variation_run SET snapshot_json = snapshot_json || ' ' WHERE id = ?").run(ids["bad-snapshot"].id); }
+  finally { db.close(); }
+  for (const [mode, { id }] of Object.entries(ids)) {
+    const log = converted.store.variationLogGet(id);
+    assertEquals(log.legacy, 1, mode);
+    // Reopening the app changes the source incarnation. Probe the actual current origin.
+    const { data: probe } = await call("GET", `/probe/${encodeURIComponent(target.id)}`), destination = probe.context.origin;
+    const opened = await call("POST", `/history/${id}/open`);
+    assertEquals(opened.status, 200, `${mode}: ${stringifyExactJson(opened.data)}`);
+    const record = opened.data; validateHistoryOpening(record);
+    const validRecovery = mode !== "bad-snapshot";
+    assertEquals(record.catalogueAnchor, validRecovery ? 0 : null, `${mode}: ${record.targets[0].unavailable}`);
+    const text = record.targets[0].catalogue?.parameters.find(p => p.id === "text.value");
+    assertEquals(text && parameterCurrent(text), validRecovery ? "original" : undefined);
+    const inspected = await f.catalogue(record, 0, destination);
+    assertEquals(inspected.status, validRecovery ? 200 : 409, stringifyExactJson(inspected.data));
+    if (validRecovery) assert(inspected.data.recallUnavailable);
+    const editor = f.editorFor(record, destination);
+    try {
+      editor.restoreHistory(record);
+      if (validRecovery) editor.installCatalogue(inspected.data, true);
+      assertEquals(editor.canRun(), false);
+    } finally { editor.dispose(); }
+    assertEquals((await f.run({ id, manifestDigest: log.manifest_digest }, 0, destination)).status, 410);
+    const { historyRef } = record.targets[0];
+    const prepared = await f.capture([{ ...target, origin: destination, context: probe.context, historyRef }], destination);
+    assertEquals(prepared.admittedTotal, 0, mode);
+    const rejected = await f.run(prepared, 0, destination);
+    assertEquals([rejected.status, rejected.data.problem?.code, rejected.data.problem?.state],
+      [409, "history-admission", "not-admitted"], `${mode}: ${stringifyExactJson(rejected.data)}`);
+    const finished = await call("POST", `/history/${prepared.id}/finish`, {});
+    assertEquals(finished.status, 200, mode);
+    assertEquals(finished.data.effects.sent, 0, mode);
+    assertEquals(finished.data.leftovers.map(target => target.index), [0], mode);
+  }
+  assertEquals(f.jobs.length, 0);
+}));
+
 function recipeFor(catalogue) {
   const r = makeVariationRecipe();
   r.seed("naming", "root", {}, { prefix: "", suffix: "" });
@@ -159,7 +370,7 @@ function recipeFor(catalogue) {
   return r;
 }
 
-Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and idempotent exact final effects", async () => {
+Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and idempotent exact final effects", async t => {
   const dir = await Deno.makeTempDir({ prefix: "kz-history-run-" });
   const graph = { load: { class_type: "LoadImage", inputs: { image: "original.png" } },
     n: { class_type: "Test", inputs: { seed: JSON.rawJSON("18446744073709551615"), images: ["load", 0] } },
@@ -568,6 +779,70 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       assertEquals(parseExactJson(effect.result_json).origin, nextTarget.origin);
     } finally { engine.ctx.hosts.fake = address; }
     await call("DELETE", `/history/${fencedId}`);
+    await engine.close();
+    engine = await buildContext({ env, start: false, fakes: { features: [{ name: "variations",
+      register: app => registerVariations(app, { streamIdleMs: 200 }),
+    }] } });
+    const http = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, req => engine.router.handle(req));
+    const sendHttp = async ({ id, prepared }, index, signal = AbortSignal.timeout(1500)) => {
+      const response = await fetch(`http://127.0.0.1:${http.addr.port}/api/features/variations/history/${id}/targets/${index}/run`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal,
+        body: stringifyExactJson({ destination: nextTarget.origin, manifestDigest: prepared.manifestDigest }),
+      });
+      return { status: response.status, data: await response.json() };
+    };
+    const waitForOutcome = async (id, outcome) => {
+      const stop = AbortSignal.timeout(1500);
+      for (;;) {
+        const detail = (await call("GET", `/history/${id}`)).data;
+        if (detail.outcome === outcome) return detail;
+        assert(!stop.aborted, `stream did not settle as ${outcome}: ${detail.outcome}`);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    };
+    const timeoutEffects = ({ id }, indices) => {
+      for (const index of indices) {
+        const effect = engine.ctx.store.variationLogEffect(id, index, "target");
+        assertEquals(effect.state, "rejected");
+        const receipt = parseExactJson(effect.result_json);
+        assertEquals(receipt.effectCounts, { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: 1 });
+        assertEquals(receipt.problem.state, "idle-expired");
+      }
+    };
+    try {
+      await t.step("prepared Run expires durably without a browser request or finish", async () => {
+        const a = await start([nextTarget, nextTarget]), before = jobs.length;
+        const detail = await waitForOutcome(a.id, "rejected");
+        assertEquals(detail.summary.effects.unsent, 2);
+        timeoutEffects(a, [0, 1]);
+        assertEquals((await sendHttp(a, 0)).status, 409);
+        assertEquals(jobs.length, before);
+      });
+      await t.step("parked HTTP reply releases; browser abort does not stop admitted target", async () => {
+        const a = await start([nextTarget, nextTarget, nextTarget]), before = jobs.length;
+        const gate = { entered: deferred(), release: deferred() }, browser = new AbortController();
+        promptGates.push(gate);
+        const first = sendHttp(a, 0, AbortSignal.any([browser.signal, AbortSignal.timeout(1500)])).catch(error => error.name);
+        try {
+          await Promise.race([gate.entered.promise, first.then(result => { throw new Error(`target never entered fake: ${stringifyExactJson(result)}`); })]);
+          browser.abort();
+          assertEquals(await first, "AbortError");
+          const parked = await sendHttp(a, 2).catch(error => { throw new Error("parked HTTP handler did not release", { cause: error }); });
+          assertEquals(parked.status, 409);
+          assertEquals(parked.data.problem.state, "idle-expired");
+          timeoutEffects(a, [1, 2]);
+          assertEquals((await sendHttp(a, 1)).status, 409);
+        } finally { gate.release.resolve(); browser.abort(); await first; }
+        const detail = await waitForOutcome(a.id, "partial");
+        assertEquals(detail.summary.effects, { sent: 1, confirmed: 1, partial: 0, unknown: 0, unsent: 2 });
+        assertEquals(jobs.slice(before).map(body => parseExactJson(body).extra_data.extra_pnginfo.kz.source), [bulkTargets[0].id]);
+        const finished = await call("POST", `/history/${a.id}/finish`, { error: "Browser disconnected" });
+        assertEquals(finished.data.leftovers.map(({ problem }) => problem.state), ["idle-expired", "idle-expired"]);
+        assertEquals((await call("POST", `/history/${a.id}/prepare`)).data, a.prepared);
+        assertEquals((await sendHttp(a, 2)).status, 409);
+        assertEquals(jobs.length, before + 1);
+      });
+    } finally { await engine.close({ drainHttp: () => http.shutdown() }); }
     const beforeFailure = { jobs: jobs.length, uploads: uploads.length };
     await engine.close();
     const FailingArchive = class extends ContentArchive { retain() { throw new Error("fixture disk full"); } };

@@ -62,7 +62,7 @@ export function historySummary(recipe, targets, resources = []) {
   return { targets: targets.map(t => t.filename), parameters, plannedCount: null, submitted: 0, total: null, error: null };
 }
 
-export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
+export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs = 60_000 } = {}) {
   const store = app.store, pending = new Map(), streams = new Map(), closing = new Set(), targetPool = makeTargetPool();
   const current = target => {
     const token = app.backings.capture(target.host), origin = sourceOrigin(target.host, app.backings.source(target.host));
@@ -140,11 +140,11 @@ export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
   };
   // Legacy snapshot fallback cannot be used for writes. One digest check also
   // catches corrupt legacy bytes that failed conversion due to a hash mismatch.
-  const legacyRecall = async row => {
-    const raw = store.variationLegacySnapshot(row.id);
-    if (raw == null || await sha256(new TextEncoder().encode(raw)) !== row.snapshot_hash) throw reject("history-integrity", { runId: row.id }, 409);
+  const verifiedSnapshot = async (id, raw, hash) => {
+    if (raw == null || await sha256(new TextEncoder().encode(raw)) !== hash) throw reject("history-integrity", { runId: id }, 409);
     return data(raw);
   };
+  const legacyRecall = row => verifiedSnapshot(row.id, store.variationLegacySnapshot(row.id), row.snapshot_hash);
   const archivedTarget = async ({ row, target }, index) => {
     if (!target) {
       const targets = (await legacyRecall(row)).targets, saved = targets[index];
@@ -165,6 +165,29 @@ export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
     if (ref.hash !== saved.hash) throw reject("history-integrity", { runId, target: targetContext(target) }, 409);
     return { ...saved, bytes: await app.archive.read(ref.hash) };
   };
+  // Only inspection may read a converted snapshot. This reader is not passed
+  // to planning or execution, and returns no substitute bytes or bindings.
+  const inspectArchivedTarget = async (held, index, recovery) => {
+    try { return await archivedTarget(held, index); }
+    catch (error) {
+      const { row, target } = held;
+      if (!row.legacy || !target) throw error;
+      const id = row.run_id, expected = logReference(target), snapshot = await recovery();
+      const saved = snapshot.targets?.[index];
+      if (!saved?.graph || saved.id !== expected.id || saved.host !== expected.host || saved.filename !== expected.filename ||
+          saved.hash !== expected.hash || saved.source?.address !== expected.source.address || saved.source?.kind !== expected.source.kind ||
+          await digest(saved.graph) !== target.graph_hash) throw reject("history-integrity", { runId: id, target: targetContext(expected) }, 409);
+      return { ...expected, graph: saved.graph, graphResources: saved.graphResources,
+        inspectionOnly: "The saved archive cannot supply this workflow. The original snapshot is available for inspection only." };
+    }
+  };
+  const convertedRecovery = id => {
+    let snapshot;
+    return () => snapshot ??= (() => {
+      const saved = store.variationLegacyRecovery(id);
+      return verifiedSnapshot(id, saved?.snapshot_json, saved?.snapshot_hash);
+    })();
+  };
   const recalledBinding = ({ runId, leaseId }, saved, parameter, value) => {
     const binding = saved.bindings?.get(parameter.id);
     const resourceId = saved.bindings ? binding?.resourceId : saved.graphResources[parameter.id];
@@ -180,8 +203,9 @@ export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
     return origin?.address === saved.source.address && origin.kind === saved.source.kind ? origin : null;
   };
   const originCatalogue = async (saved, origin, recipe) => {
-    const context = origin ? { origin, graphHash: saved.hash } : null;
+    const context = origin && !saved.inspectionOnly ? { origin, graphHash: saved.hash } : null;
     const local = unavailable => ({ catalogue: projectLocalRecall(saved.graph, context, saved.filename, recipe, unavailable), context, unavailable });
+    if (saved.inspectionOnly) return local(saved.inspectionOnly);
     if (!origin) return local("The original source is missing or its address changed. Saved values remain inspectable.");
     let r;
     try {
@@ -502,7 +526,21 @@ export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
         for (const descriptor of raw.resources) if (["input", "reference"].includes(descriptor.kind)) current(referenceTarget(descriptor, [first]));
         const sealed = store.variationLogSeal(id, row.summary_json, canonical({ ...raw, resources }));
         const indices = store.variationLogAdmittedIndices(id);
-        if (indices.length) streams.set(id, makeTargetStream(indices, targetPool, signal, () => staleStream(id), () => streams.delete(id)));
+        if (indices.length) {
+          const manifest = sealed.manifest_digest;
+          streams.set(id, makeTargetStream(indices, targetPool, signal, () => staleStream(id), expiry => {
+            streams.delete(id);
+            if (expiry) {
+              try { logOutcome(store.variationLogGet(id)); }
+              catch (error) { console.error(`Unable to settle expired Run ${id}`, error); }
+            }
+          }, { idleMs: streamIdleMs, onExpire(next, remaining) {
+            const detail = `Target ${next + 1} did not arrive before the admission deadline; remaining targets were not sent`;
+            const expired = target => reject("history-admission", { runId: id, state: "idle-expired", detail, ...(target ? { target } : {}) }, 409);
+            store.variationLogExpireTargets(id, manifest, remaining, target => expired({ index: target.target_index, name: target.filename, source: target.source }).problem);
+            return expired();
+          } }));
+        }
         return captureReply(sealed);
       } catch (error) {
         error.problem = problemFrom(error, { code: "history-io", phase: "archive", runId: id, ...(error.problem ? {} : { operation: "prepare the archive" }) });
@@ -517,24 +555,40 @@ export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
       store.variationLeaseAcquire(id, "editor", leaseId);
       try {
         const raw = captured(row), recipe = snapshotDraft(raw.recipe);
-        const targets = (snapshot?.targets ?? store.variationLogTargetRefs(id).map(logReference)).map((target, targetIndex) => {
+        const refs = row.run_id ? store.variationLogTargetRefs(id) : null;
+        const targets = (snapshot?.targets ?? refs.map(logReference)).map((target, targetIndex) => {
           const origin = matchSource(target);
-          const { graph: _graph, ...facts } = target;
+          const { graph: _graph, catalogue: _catalogue, ...facts } = target;
+          const problem = refs ? data(refs[targetIndex].evidence_json)?.problem : null;
           return { ...facts, origin, unavailable: origin ? null : "The original source is missing or its address changed. Saved values remain inspectable.",
+            ...(problem ? { problem } : {}),
             historyRef: { runId: id, targetIndex, leaseId }, context: origin ? { origin, graphHash: target.hash } : null };
         });
-        Object.assign(targets[0], await targetPool.run(async () => {
-          const saved = snapshot?.targets[0] ?? await archivedTarget(readTarget(id, 0, leaseId), 0);
-          return { ...await originCatalogue(saved, matchSource(saved), recipe),
-            graphResources: saved.bindings ? Object.fromEntries([...saved.bindings].map(([id, binding]) => [id, binding.resourceId])) : saved.graphResources };
-        }, app.lifetime.signal));
+        const recovery = convertedRecovery(id);
+        let catalogueAnchor = null;
+        for (const [index, target] of targets.entries()) {
+          try {
+            await targetPool.run(async () => {
+              const saved = snapshot?.targets[index] ?? await inspectArchivedTarget(readTarget(id, index, leaseId), index, recovery);
+              Object.assign(target, await originCatalogue(saved, matchSource(saved), recipe), {
+                ...(saved.inspectionOnly ? { inspectionOnly: saved.inspectionOnly } : {}),
+                graphResources: saved.bindings ? Object.fromEntries([...saved.bindings].map(([id, binding]) => [id, binding.resourceId])) : saved.graphResources });
+            }, app.lifetime.signal);
+            catalogueAnchor = index;
+            break;
+          } catch (error) {
+            app.lifetime.signal.throwIfAborted();
+            target.unavailable = target.problem?.message ?? error.problem?.message ?? `Saved workflow for ${target.filename} is unavailable.`;
+            target.context = null;
+          }
+        }
         for (const entry of Object.values(recipe.images)) for (const values of [entry.values, entry.baseline]) for (const item of values.items) {
           if (item.kind !== "archive") continue;
           item.leaseId = leaseId;
           item.hash = store.variationResource(id, item.resourceId)?.hash;
         }
         const resources = snapshot?.resources ?? store.variationResources(id).map(descriptorOf);
-        return { id, format: row.format, cohortMode: raw.cohortMode, ...(raw.destination ? { destination: raw.destination } : {}), recipe, leaseId, targets, resources,
+        return { id, format: row.format, cohortMode: raw.cohortMode, ...(raw.destination ? { destination: raw.destination } : {}), recipe, leaseId, targets, resources, catalogueAnchor,
           snapshotHash: row.manifest_digest ?? row.snapshot_hash, summary: summaryOf(row), captureState: row.capture_state, outcome: row.outcome };
       } catch (error) {
         await api.release(id, leaseId);
@@ -543,14 +597,15 @@ export function makeVariationHistory(app, { pexels, executeTarget } = {}) {
     },
     // A held saved run as a chosen destination sees it; readonly, no effects.
     catalogue(id, leaseId, targetIndex, destination) { return targetPool.run(async () => {
-      const held = readTarget(id, targetIndex, leaseId), saved = await archivedTarget(held, targetIndex);
+      const held = readTarget(id, targetIndex, leaseId), saved = await inspectArchivedTarget(held, targetIndex, convertedRecovery(id));
+      const recipe = captured(held.row).recipe;
+      if (saved.inspectionOnly) return projectLocalRecall(saved.graph, null, saved.filename, recipe, saved.inspectionOnly);
       const origin = sourceOrigin(saved.host, app.backings.source(saved.host));
       const originContext = origin?.address === saved.source.address && origin?.kind === saved.source.kind ? { origin, graphHash: saved.hash } : null;
       const original = saved.catalogue ?? projectInspection({ graph: saved.graph, context: originContext }, saved.filename);
       const catalogue = throwInspection(await inspectDestination(app, { graph: saved.graph, hash: saved.hash, name: saved.filename, original, originContext, destination }));
-      // Target zero owns the editor rows. Keep the local view if this
-      // destination cannot install the captured editor shape.
-      const missing = targetIndex === 0 && missingRecallDeclaration(catalogue, captured(held.row).recipe);
+      // This endpoint rebinds the editor catalogue at the supplied anchor.
+      const missing = missingRecallDeclaration(catalogue, recipe);
       if (missing) throw reject("declarations-unavailable", { target: targetContext(saved), destination: destination?.source ?? saved.host,
         detail: `Current node definitions do not describe saved location ${missing}` }, 409);
       return catalogue;

@@ -184,6 +184,11 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
           requireCurrent();
         },
         sendsDone,
+        isCurrent: () => app.backings.isCurrent(inspection.token) && app.backings.isCurrent(sourceToken),
+        async skip({ index: jobIndex, perm, problem }) {
+          const request = { ...base, planHash, jobIndex, changes: perm };
+          store.variationLogSkipJob(id, index, `job-${jobIndex}`, canonical(request), await digest(request), canonical({ sent: false, problem }), leaseId);
+        },
         submit(job, { index: jobIndex, perm, applied, selections, naming, outputNames }) {
           const effectId = `job-${jobIndex}`, proof = { index: jobIndex, applied, selections, naming };
           let claimed = false, sent = false;

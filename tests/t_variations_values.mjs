@@ -36,10 +36,25 @@ Deno.test("typed Run: exact final request bytes preserve originals and whole ass
   if (directory) { await Deno.mkdir(directory, { recursive: true }); await Deno.writeTextFile(`${directory}/actual-prompt.json`, rig.bytes[0]); }
 });
 
-Deno.test("typed Run: a later invalid known candidate prepares no enqueues, partial/uncertain never certify", async () => {
-  const rig = typedRunRig({ graph, schema: { declarations: new Map([["Custom.flag", { type: "BOOLEAN" }]]) } });
-  const result = await rig.run(await rig.request({ "node.flag": { enabled: true, values: [true, "false"] } }));
-  assertEquals(result.status, 400); assertEquals(rig.bytes, []);
+Deno.test("typed Run: an invalid known candidate is unsent; partial/uncertain never certify", async () => {
+  const schema = { declarations: new Map([["Custom.flag", { type: "BOOLEAN" }]]) };
+  const rig = typedRunRig({ graph, schema });
+  const body = await rig.request({ "node.flag": { enabled: true, values: [true, "false"] } });
+  const result = await rig.run(body);
+  assertEquals(result.status, 200);
+  assertEquals(rig.bytes.map(text => values.parseExactJson(text).prompt), [{
+    node: { ...graph.node, inputs: { ...graph.node.inputs, flag: true } },
+    save: { ...graph.save, inputs: { ...graph.save.inputs, filename_prefix: "manual_source_00001_" } },
+  }]);
+  assertEquals(result.data.outcome, "partial-effects");
+  assertEquals(result.data.effectCounts.unsent, 1);
+  assertEquals(result.data.errors.map(({ index, permutation, problem }) => [index, permutation["node.flag"], problem.code]), [[1, "false", "value-type"]]);
+  assertEquals(result.data.acknowledgement.accepted.map(({ index, promptId }) => [index, promptId]), [[0, "typed-1"]]);
+  assertEquals(shared.acknowledgedFields(body, result.data), null);
+
+  const onlyInvalid = typedRunRig({ graph, schema });
+  const failed = await onlyInvalid.run(await onlyInvalid.request({ "node.flag": { enabled: true, values: ["false"] } }));
+  assertEquals(failed.status, 400); assertEquals(onlyInvalid.bytes, []);
   for (const acceptance of ["partial", "uncertain"]) {
     const rig = typedRunRig({ graph, acceptance });
     const body = await rig.request({ "node.flag": { enabled: true, values: [true] } });

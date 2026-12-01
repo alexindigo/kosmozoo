@@ -147,14 +147,29 @@ Deno.test("selected output name: retained dependency writes stay exact; selected
   assertEquals(emptyDependency.bytes, [], "retained dependency outputs do not receive affixes, so their empty names are final and invalid");
 });
 
-Deno.test("selected output name: late unsupported types, paths or lossy names enqueue nothing", async () => {
+Deno.test("selected output name: unsupported types, paths or lossy names are unsent; valid siblings continue", async () => {
   const graph = { node: { class_type: "Custom", inputs: {} }, save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["node", 0] } } };
   for (const invalid of [null, false, .5, {}, [], "other/chosen", "../escape", "/absolute", "a\\b", "a\u0000b", "x".repeat(201)]) {
     const rig = typedRunRig({ graph });
-    const body = await rig.request({ "save.filename_prefix": { enabled: true, values: ["chosen", invalid] } });
+    const body = await rig.request({ "save.filename_prefix": { enabled: true, values: ["chosen", invalid, "later"] } });
     body.prefix = "v_"; body.suffix = "_s";
     const result = await rig.run(body);
-    assertEquals(result.status, 400, String(invalid)); assertEquals(rig.bytes, []); assertEquals(result.data.acknowledgement.accepted, []);
+    assertEquals(result.status, 200, String(invalid));
+    assertEquals(rig.bytes.map(text => parseExactJson(text).prompt), ["v_chosen_s", "v_later_s"].map(filename_prefix => ({
+      ...graph, save: { ...graph.save, inputs: { ...graph.save.inputs, filename_prefix } },
+    })));
+    assertEquals(result.data.outcome, "partial-effects");
+    assertEquals(result.data.effectCounts.unsent, 1);
+    assertEquals(result.data.errors.map(({ index }) => index), [1]);
+    assert(result.data.errors[0].problem?.code);
+    assertEquals(result.data.acknowledgement.accepted.map(({ index, promptId }) => [index, promptId]), [[0, "typed-1"], [2, "typed-2"]]);
+    assertEquals(naming.acknowledgedFields(body, result.data), null);
+
+    const onlyInvalid = typedRunRig({ graph });
+    const rejected = await onlyInvalid.request({ "save.filename_prefix": { enabled: true, values: [invalid] } });
+    rejected.prefix = body.prefix; rejected.suffix = body.suffix;
+    const failure = await onlyInvalid.run(rejected);
+    assertEquals(failure.status, 400, String(invalid)); assertEquals(onlyInvalid.bytes, []); assertEquals(failure.data.acknowledgement.accepted, []);
   }
   const nested = structuredClone(graph); nested.save.inputs.filename_prefix = "folder/source";
   const rig = typedRunRig({ graph: nested, filename: "folder/source_00001_.png" });
