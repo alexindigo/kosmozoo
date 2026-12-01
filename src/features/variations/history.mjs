@@ -286,7 +286,7 @@ export function makeVariationHistory(app, { pexels } = {}) {
           return countingTarget({ ...target, graph: r.graph, catalogue, graphResources }, recipe, targetResources, body.destination, index);
         } catch (error) { return { ...target, problem: problemFrom(error, { target: { ...targetContext(target), index }, phase: "counting" }) }; }
       }));
-      return planCohort({ targets, cohortMode: body.cohortMode, recipe, destination: body.destination });
+      return planCohort({ targets, cohortMode: body.cohortMode, recipe, destination: body.destination, includeBurn: true });
     },
     begin(body) {
       if (!body || body.format !== 1 || !historyId(body.runId) || !["single", "bulk"].includes(body.cohortMode) ||

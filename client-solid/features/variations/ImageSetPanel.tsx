@@ -227,6 +227,14 @@ function ImageTile(props) {
     <div class="vz-image-preview" {...peek}><Thumbnail src={url()} name={name()} local={!!file()} lazy register={props.registerThumbnail} rememberFocus={props.rememberFocus} /></div>
     <Show when={props.item()?.sameCurrent}><span class="vz-image-same" aria-hidden="true" /></Show>
     <Show when={props.item()?.each}><span class="vz-image-each">each</span></Show>
+    <Show when={props.item()?.burnRisk}>{risk =>
+      <span class="vz-image-burn" classList={{ "is-red": risk().level === "red" }} role="img" aria-label={risk().text} title={risk().text}>
+        <svg viewBox="0 0 13 13" aria-hidden="true">
+          <path class="vz-image-burn-shape" d="M6.5 1 12 11.5H1Z" />
+          <path class="vz-image-burn-mark" d="M6.5 4.25v3m0 1.9v.25" />
+        </svg>
+      </span>}
+    </Show>
     <div class="vz-image-remove">
       <IconButton chrome variant="overlay" icon={iconSvg("x")} title={`Remove ${props.item()?.name}`} onAction={props.onRemove} />
     </div>

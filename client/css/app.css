@@ -922,14 +922,14 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 /* vertical divider */
 .vz-divider { width: 1px; background: var(--foreground-dim); flex: 0 0 auto; }
 
-/* Text cannot resize these tracks. Only the body scrolls; the status and Run
-   allocations stay reserved even when empty or replaced by submission progress. */
-.vz-right { display: grid; grid-template-rows: minmax(0, 1fr) 3lh 38px;
+/* The body uses the remaining space above the status and Run. The burn row
+   consumes space upward, without moving the body start or the Run slot. */
+.vz-right { display: grid; grid-template-rows: minmax(0, 1fr) auto 38px;
   gap: 10px; min-height: 0; line-height: 16px; }
 .vz-sidebar-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
 .vz-sidebar-body > * { flex: 0 0 auto; }
 .vz-count-group, .vz-naming-group { display: grid; gap: 4px; align-content: start; }
-.vz-messages { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px;
+.vz-messages { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 3lh auto; column-gap: 4px;
   min-height: 0; min-width: 0; font: 12px/16px system-ui; }
 .vz-message-content { min-width: 0; overflow: hidden; display: -webkit-box;
   -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
@@ -1050,6 +1050,13 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-image-tile:focus-visible { outline: 2px solid var(--secondary); }
 .vz-image-preview { position: absolute; inset: 0; background: var(--background-stage); border-radius: inherit; overflow: hidden; }
 .vz-image-tile > .vz-image-same { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 2px var(--attention); pointer-events: none; }
+.vz-image-burn { position: absolute; inset: 4px auto auto 4px; display: grid; place-items: center;
+  width: 16px; height: 16px; color: var(--warning); }
+.vz-image-burn.is-red { color: var(--negative); }
+.vz-image-burn svg { width: 13px; height: 13px; }
+.vz-image-burn-shape { fill: currentColor; stroke: var(--background-stage); stroke-width: 1px;
+  stroke-linejoin: round; paint-order: stroke; }
+.vz-image-burn-mark { fill: none; stroke: var(--background-stage); stroke-width: 1.25; stroke-linecap: round; }
 .vz-image-remove { position: absolute; top: 4px; right: 4px; opacity: 0; }
 .vz-image-rotate { position: absolute; inset: auto 4px 4px auto; opacity: 0; }
 .vz-image-tile:hover :is(.vz-image-remove, .vz-image-rotate), .vz-image-tile:focus-within :is(.vz-image-remove, .vz-image-rotate) { opacity: 1; }
@@ -1240,6 +1247,8 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-range-fields > .vz-range-field:last-child { margin-left: auto; }
 .vz-range-field .vz-row-inc { display: flex; gap: 4px; align-self: stretch; }
 .vz-field-help { margin: 0; color: var(--foreground-mid); font: 12px/16px system-ui; overflow-wrap: anywhere; }
+.vz-burn-summary { grid-column: 1 / -1; grid-row: 2; margin: 4px 0 0; color: var(--warning); overflow-wrap: anywhere; }
+.vz-burn-summary.is-red { color: var(--negative); }
 .vz-parameter .vz-imgrow-body { padding-left: 0; }
 .vz-parameter .vz-rangewrap { margin-top: 0; }
 .vz-input-summary { margin: 0; color: var(--foreground); }

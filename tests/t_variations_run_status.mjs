@@ -21,7 +21,7 @@ Deno.test("Current failed preview precedes the labelled previous Run without cla
 });
 
 Deno.test("Empty and successful Run status preserve their presentation semantics", () => {
-  assertEquals(runStatus({ preview: { status: "ready" } }), { items: [], retry: false, fullText: "" });
+  assertEquals(runStatus({ preview: { status: "ready" } }), { items: [], burn: null, retry: false, fullText: "" });
   const status = runStatus({ preview: { status: "ready" }, result: { ok: true, submitted: 1, total: 1, text: "Closing shortly." } });
   assertEquals(status.items, [{ text: "Queued 1 of 1 jobs", class: "vz-queued vz-ok" }, { text: "Closing shortly.", class: "vz-error vz-neutral" }]);
 });

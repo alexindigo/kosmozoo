@@ -1,11 +1,12 @@
 // Effect-free, engine-owned admission. Every target supplies its own inspected
 // catalogue and resource identities. No result here is a graph/upload receipt.
-import { parameterCurrent, parameterContract } from "../../parameters.mjs";
+import { formatJsonValue, parameterCurrent, parameterContract } from "../../parameters.mjs";
 import { snapshotDraft, numericText, imageIdentity } from "./recipe-model.mjs";
 import { compileRecipe, compileNumericOperation } from "./recipe-compile.mjs";
 import { admitResourceTransfer } from "./compile.mjs";
 import { isVariationProblem, variationProblem, problemFrom, problemError } from "./problems.mjs";
 import { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
+import { burnGraphReader } from "./burn-graph.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
   generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, namingProblems, parameterAliases, templateReplaceWithProof } from "./shared.mjs";
 
@@ -56,9 +57,42 @@ export function countingTarget(target, recipe, resources, destination, index) {
   return { ...target, resourceIdentities, currentIdentities };
 }
 
+function burnEvidence(target, recipe, permutations, groupLimit) {
+  const readGraph = burnGraphReader(target.graph), axes = new Map();
+  for (const [id, entry] of Object.entries(recipe.images)) if (entry.values.enabled) {
+    const bindings = new Map();
+    for (const item of entry.values.items) {
+      const identity = target.resourceIdentities?.get(imageIdentity(item));
+      if (identity === undefined) continue;
+      const key = formatJsonValue(identity);
+      // Counting/compilation keep the first choice when aliases collapse.
+      if (!bindings.has(key)) bindings.set(key, item.kind === "target" ? "target" : item.resourceId);
+    }
+    axes.set(id, bindings);
+  }
+  const groups = new Map(), remainder = new Map();
+  const add = (rows, key, bindings, model, seed) => {
+    const existing = rows.get(key);
+    if (existing) existing.count++;
+    else rows.set(key, { bindings, model, seed, count: 1 });
+  };
+  for (const job of permutations) {
+    const bound = [];
+    for (const [id, bindings] of axes) if (Object.hasOwn(job, id)) {
+      const binding = bindings.get(formatJsonValue(job[id]));
+      if (typeof binding === "string") bound.push(binding);
+    }
+    const bindings = [...new Set(bound)].sort(), { model, seed } = readGraph(job);
+    const key = JSON.stringify([bindings, model, seed]);
+    if (groups.has(key) || groups.size < groupLimit) add(groups, key, bindings, model, seed);
+    else add(remainder, JSON.stringify([bindings, model]), bindings, model, null);
+  }
+  return { target: readGraph(), groups: [...groups.values(), ...remainder.values()], truncated: remainder.size > 0 };
+}
+
 // Shared by admission and receipt-backed preparation. Traversal is checked with
 // the actual kernel, after the cap, so count and generation cannot diverge.
-export function planTarget({ target, cohortMode, recipe, destination, resourceValues, resourceIdentities }) {
+export function planTarget({ target, cohortMode, recipe, destination, resourceValues, resourceIdentities, includeBurn, burnGroupLimit }) {
   const catalogue = target.catalogue, bound = bindCohortRecipe(recipe, catalogue);
   for (const entry of Object.values(bound.numeric)) if (entry.values.enabled && entry.values.mode === "range") {
     const step = numericText(entry.values.rawIncrement);
@@ -116,10 +150,10 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
       throw Object.assign(error, { counts: { ...counts, admitted: 0 }, notices });
     }
   }
-  return { count, plan, compiled, notices, counts };
+  return { count, plan, compiled, notices, counts, ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit) } : {}) };
 }
 
-export function planCohort({ targets, cohortMode, recipe, destination }) {
+export function planCohort({ targets, cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE }) {
   return targets.map((target, index) => {
     try {
       if (target.problem) throw Object.assign(new Error(target.problem.message), { code: target.problem.code, problem: isVariationProblem(target.problem) ? target.problem : undefined });
@@ -133,9 +167,9 @@ export function planCohort({ targets, cohortMode, recipe, destination }) {
         const entry = Object.values(bound).map(rows => rows[id]).find(Boolean);
         if (!entry?.values.enabled) throw problemError(variationProblem("destination-value", { phase: "destination", destination: destination?.source ?? "destination", parameter: { id, label: entry?.metadata.label ?? id }, value: conflict.current, numbers: { options: conflict.choices?.length ?? 0 } }));
       }
-      const { count, counts, notices } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities });
+      const { count, counts, notices, burn } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit });
       const identity = { index, source: target.host, name: target.filename };
-      return { index, count, problem: null, counts, notices: notices.map(problem => problemFrom({ problem }, { target: identity })) };
+      return { index, count, problem: null, counts, notices: notices.map(problem => problemFrom({ problem }, { target: identity })), ...(burn ? { burn } : {}) };
     } catch (error) {
       const problem = problemFrom(Object.assign(error, { code: error.problem?.code ?? error.code ?? (/work budget/.test(error.message) ? "work-budget" : "invalid-plan") }), {
         phase: "plan", destination: destination?.source ?? target.host, target: { index, source: target.host, name: target.filename }, ...(error.count !== undefined ? { numbers: { count: error.count } } : {}) });

@@ -10,5 +10,8 @@ export function RunStatus(props) {
     <Show when={status().retry}>
       <button type="button" class="vz-thumbnail-retry vz-catalogue-retry" onClick={props.onRetry}>Retry</button>
     </Show>
+    <Show when={status().burn}>{burn =>
+      <p class="vz-burn-summary" classList={{ "is-red": burn().red }}>{burn().text}</p>
+    }</Show>
   </div>;
 }

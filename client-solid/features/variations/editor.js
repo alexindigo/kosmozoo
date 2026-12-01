@@ -17,6 +17,9 @@ import { connectionPresentation, connectionProblem } from "./field-filter.js";
 import { estimateGenerationTime, knownGenerationTime } from "./time-estimate.js";
 import { observeSubmission } from "./submission-progress.js";
 import { planPresentation } from "./plan-presentation.js";
+import { burnGroups, burnSummary, burnTooltip, compareBurnRisk } from "./burn-risk.js";
+import { burnGraphReader } from "/shared/features/variations/burn-graph.mjs";
+import { metaFromBytes } from "/shared/extractor.mjs";
 import { variationProblem, problemFrom, problemText, problemError } from "/shared/features/variations/problems.mjs";
 import { makeProblemOwner } from "./problem-presentation.js";
 import { staleSource, sourceFailure } from "./source-message.js";
@@ -101,6 +104,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   let alive = true, closeGeneration = 0, decisionGeneration = 0, deciding = false, active = null, timer = null;
   let result = null, running = false, catalogueReady = false, acceptedRevision = null, restoredWork = false;
   let enginePlan = null, enginePlanPending = false, enginePlanError = "", planKey = null, planGeneration = 0, planTimer = null, planController = null;
+  let planBindings = new Map(), burnPlan = null, burnCache = null;
+  const burnReads = new Map();
   const previewId = createRunId(), runProblems = new Map(), runOutcomes = new Map();
   let queuedCohort = null;
   const heldRecords = new Map();
@@ -124,6 +129,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   };
   const notify = () => {
     if (!alive) return;
+    retireBurnReads();
     selectionChanged();
     validationCache = null;
     // The successful close countdown is still an editable session. A new raw
@@ -151,6 +157,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const previous = rowViews.get(entry);
     if (domain !== "images" && previous && inputs.length === previous.inputs.length && inputs.every((value, i) => value === previous.inputs[i]))
       return freeze({ ...previous.value, problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
+    const burnRow = domain === "images" ? burnProjection()?.tiles.get(id) : null;
     const value =
      freeze({ ...entry.metadata, ...snapshotDraft(entry.values), ...(domain === "numeric" ? { increment: increment(entry),
         numbers: Object.fromEntries(["min", "max", "value"].map(name => [name, numberText(entry.values[name])])),
@@ -161,8 +168,9 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
           return { raw, index, error, label: raw,
             node: value?.node ?? "", slot: value?.slot ?? "" };
         }) } : {}),
-         ...(domain === "images" ? { acquiring: 0, images: entry.values.items.map(item => ({ ...imageView(id, item, entry.metadata),
-          rotatable: item.kind !== "target", rotating: !!rotating.get(id)?.has(imageIdentity(item)) })) } : {}),
+         ...(domain === "images" ? { acquiring: 0, items: entry.values.items.map((item, index) => ({ ...item, ...(burnRow?.has(index) ? { burnRisk: burnRow.get(index) } : {}) })),
+           images: entry.values.items.map((item, index) => ({ ...imageView(id, item, entry.metadata),
+             rotatable: item.kind !== "target", rotating: !!rotating.get(id)?.has(imageIdentity(item)), ...(burnRow?.has(index) ? { burnRisk: burnRow.get(index) } : {}) })) } : {}),
           problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
     if (domain !== "images") rowViews.set(entry, { inputs, value });
     return value;
@@ -222,6 +230,87 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     if (item.kind === "archive") return services.readArchive(item);
     throw new Error("this image cannot be rotated");
   };
+  const burnOriginal = item => rotations.get(item.file)?.original ?? item;
+  const burnOrigin = item => burnOriginal(item).origin ?? capturedTargets[0].origin;
+  function retireBurnReads() {
+    if (!burnReads.size) return;
+    const retained = new Set([...recipe.entries("images")].flatMap(([, entry]) => entry.values.items.map(item => imageIdentity(burnOriginal(item)))));
+    for (const [key, read] of burnReads) if (!retained.has(key) || !sameOrigin(read.origin, currentOrigin(read.origin.source))) {
+      burnReads.delete(key); burnCache = null;
+    }
+  }
+  function readBurnItem(item) {
+    const original = burnOriginal(item), key = imageIdentity(original), origin = burnOrigin(item);
+    if (original.kind === "pexels" || burnReads.has(key) || !sameOrigin(origin, currentOrigin(origin.source))) return;
+    const read = { origin, facts: null };
+    burnReads.set(key, read);
+    const ref = imageReference(original), output = ref?.root === "output";
+    void (async () => {
+      let meta, graph;
+      try {
+        const file = await (rotationSources.get(key)?.bytes ?? originalBytes(original));
+        [meta, , graph] = await metaFromBytes(new Uint8Array(await file.arrayBuffer()), originalName(original));
+      } catch { /* a burn lookup is never a Run failure */ }
+      if (!alive || burnReads.get(key) !== read || !originCurrent(capturedTargets[0]) || !sameOrigin(origin, currentOrigin(origin.source))) return;
+      const facts = burnGraphReader(graph)();
+      const display = output && !facts.model && !meta?.model ? (() => {
+        const entry = sourceRecord(inputCatalogues, origin, null, "output")?.entries?.find(entry => entry.name === ref.name);
+        return services.outputCandidate?.(origin, entry ?? { name: ref.name })?.model ?? entry?.model;
+      })() : null;
+      read.facts = { model: facts.model ?? meta?.model ?? display ?? null, seed: facts.seed };
+      burnCache = null; defer(() => { if (alive) changed(); });
+    })().catch(() => {});
+  }
+  function burnProjection() {
+    if (!burnPlan || burnPlan.plan !== enginePlan || enginePlanPending || enginePlanError || catalogueError || running || destinationPending || !originCurrent(capturedTargets[0]) ||
+      selectedTargets.some(target => !originCurrent(target)) || destination && !sameOrigin(destination, currentOrigin(destination.source))) return null;
+    retireBurnReads();
+    if (burnCache?.plan === burnPlan) return burnCache;
+    const { bindings, groups } = burnPlan, risks = new Map();
+    let red = 0, yellow = 0, total = 0;
+    for (const result of enginePlan) {
+      if (result.problem) continue;
+      total += result.count;
+      const target = selectedTargets[result.index], host = destination?.source ?? target.host;
+      for (const group of groups[result.index]) {
+        let worst = null;
+        const job = { model: group.model, seed: group.seed, host };
+        for (const binding of group.bindings) {
+          const item = bindings.get(binding)?.item, original = item && burnOriginal(item);
+          const facts = binding === "target" ? result.burn.target : original && burnReads.get(imageIdentity(original))?.facts;
+          if (!facts) continue;
+          const input = { ...facts, seed: facts.seed ?? null,
+            host: binding === "target" ? target.host : imageReference(item)?.root === "output" ? burnOrigin(item).source : null };
+          const risk = compareBurnRisk(input, job);
+          if (!risk) continue;
+          if (worst !== "red") worst = risk.level;
+          let tile = risks.get(binding);
+          if (!tile || tile.level === "yellow" && risk.level === "red") risks.set(binding, tile = { level: risk.level, count: 0, sameSeed: 0, makers: new Map() });
+          if (tile.level !== risk.level) continue;
+          const same = risk.sameSeed ? group.count : 0;
+          tile.count += group.count; tile.sameSeed += same;
+          const key = JSON.stringify([input.model, input.host, input.seed, host]);
+          if (!tile.makers.has(key)) tile.makers.set(key, { input, job, sameSeed: 0 });
+          tile.makers.get(key).sameSeed += same;
+        }
+        if (worst === "red") red += group.count;
+        if (worst === "yellow") yellow += group.count;
+      }
+    }
+    const tiles = new Map();
+    for (const [id, entry] of recipe.entries("images")) if (entry.values.enabled) {
+      const rowRisks = new Map();
+      for (const [index, binding] of (burnPlan.rows.get(id) ?? []).entries()) {
+        const risk = risks.get(binding);
+        if (risk) {
+          const { makers, ...counts } = risk;
+          rowRisks.set(index, { ...counts, text: [...makers.values()].map(({ input, job, sameSeed }) => burnTooltip(input, job, risk.level, sameSeed)).join(" ") });
+        }
+      }
+      if (rowRisks.size) tiles.set(id, rowRisks);
+    }
+    return burnCache = { plan: burnPlan, tiles, summary: burnSummary(red, yellow, total) };
+  }
   const rotatedFile = async (original, degrees) => {
     const key = imageIdentity(original);
     if (!rotationSources.has(key)) rotationSources.set(key, { bytes: null, files: new Map() });
@@ -297,7 +386,15 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const publish = value => { result = Object.freeze(value); notify(); };
 
   const planInput = () => {
-    const encoded = encodeHistoryRecipe(captureRows(), previewId);
+    const snapshot = captureRows(), encoded = encodeHistoryRecipe(snapshot, previewId), bindings = new Map(), rows = new Map();
+    for (const [id, entry] of Object.entries(snapshot.images)) if (entry.values.enabled) {
+      rows.set(id, entry.values.items.map((item, index) => {
+        if (item.kind === "target") return "target";
+        const binding = encoded.recipe.images[id].values.items[index].resourceId;
+        bindings.set(binding, { item, identity: imageIdentity(item) });
+        return binding;
+      }));
+    }
     const resources = encoded.resources.map(resource => {
       const file = encoded.files.get(resource.id);
       const check = [...recipe.entries("images")].flatMap(([id, entry]) => entry.values.items.map(item => ({ item, check: evidence(id, item) })))
@@ -307,7 +404,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const targets = selectedTargets.map(target => ({ id: target.id, host: target.host, filename: target.filename, origin: target.origin,
       ...(catalogues.get(target.id)?.context ?? target.context ? { context: catalogues.get(target.id)?.context ?? target.context } : {}),
       ...(target.historyRef ? { historyRef: target.historyRef } : {}) }));
-    return { targets, cohortMode: batch ? "bulk" : "single", recipe: encoded.recipe, resources, ...(destination ? { destination } : {}) };
+    return { input: { targets, cohortMode: batch ? "bulk" : "single", recipe: encoded.recipe, resources, ...(destination ? { destination } : {}) }, bindings, rows };
   };
   function reconcilePlan() {
     if (!services.plan || !catalogueReady || destinationPending || catalogueError !== null || running) return;
@@ -319,23 +416,27 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       planTimer = null; enginePlan = null; enginePlanError = selectedImages.find(item => item.error)?.error ?? ""; enginePlanPending = !enginePlanError;
       return;
     }
-    let input, key;
-    try { input = planInput(); key = stringifyExactJson(input); }
+    let input, bindings, rows, key;
+    try { ({ input, bindings, rows } = planInput()); key = stringifyExactJson(input); }
     catch (error) { enginePlanError = problemText(problemFrom(error, { code: "plan-input", phase: "plan", numbers: { images: selectedTargets.length } })); enginePlanPending = false; return; }
-    if (key === planKey) return;
-    planKey = key; const generation = ++planGeneration;
+    if (key === planKey && bindings.size === planBindings.size && [...bindings].every(([id, binding]) => planBindings.get(id)?.identity === binding.identity)) return;
+    planKey = key; planBindings = bindings; const generation = ++planGeneration;
     planController?.abort(); if (planTimer !== null) clearTimer(planTimer);
     enginePlanPending = true; enginePlanError = ""; enginePlan = null;
-    planController = new AbortController();
+    const controller = planController = new AbortController();
     planTimer = setTimer(async () => {
       planTimer = null;
       try {
-        const planned = await services.plan(input, planController.signal);
+        const planned = await services.plan(input, controller.signal);
         if (!alive || generation !== planGeneration) return;
         if (!Array.isArray(planned) || planned.length !== input.targets.length || planned.some((target, index) => !target || target.index !== index ||
           !Number.isSafeInteger(target.count) || target.count < 0 || (target.problem ?
            typeof target.problem.message !== "string" || !target.problem.message.trim() || target.count !== 0 && target.problem.code !== "too-many" : target.count <= 0))) throw Object.assign(new Error("target length, index, count or problem shape mismatch"), { code: "plan-invalid-reply" });
         enginePlan = freeze(snapshotDraft(planned));
+        const groups = enginePlan.map(result => burnGroups(result, bindings));
+        burnPlan = { plan: enginePlan, bindings, rows, groups };
+        for (const id of new Set(groups.flatMap(groups => groups.flatMap(group => group.bindings))))
+          if (bindings.has(id)) readBurnItem(bindings.get(id).item);
       } catch (error) { if (alive && generation === planGeneration) enginePlanError = problemText(variationProblem(error.code === "plan-invalid-reply" ? error.code : "plan-failed", { phase: "plan", detail: error.message, numbers: { images: input.targets.length } })); }
       finally { if (alive && generation === planGeneration) { enginePlanPending = false; validationCache = null; changed(); } }
     }, 150);
@@ -363,7 +464,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const remoteReferences = [...recipe.entries("images")].some(([, entry]) => entry.values.enabled && entry.values.items.some(item => item.kind === "pexels" || imageReference(item) && !localImageReference(item, { origin: destination ?? capturedTargets[0].origin })));
     if (remoteReferences && !presentation.message && n !== null) presentation.message = "Image count is an estimate until Run archives and compares the referenced bytes.";
     // Reference discovery is address-only; byte dedupe becomes exact at sealing.
-    return { ...preview, ...presentation, exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
+    const burn = burnProjection()?.summary;
+    return { ...preview, ...presentation, ...(burn ? { burn } : {}), exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
       timeEstimate: estimateGenerationTime(n > 0 ? 1 : null, times) };
   };
   const canRun = () => (!services.plan || catalogueReady && catalogueError === null && !destinationPending && !enginePlanPending && !enginePlanError && enginePlan?.some(target => !target.problem && target.count > 0)) &&
@@ -549,7 +651,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         if (!sameOrigin(data?.origin, origin)) throw problemError(variationProblem("source-list-shape", { phase: "acquisition", source: origin.source, root, detail: "source origin mismatch" }));
         if (data.root !== root || !Array.isArray(data.files)) throw problemError(variationProblem("source-list-shape", { phase: "acquisition", source: origin.source, root, detail: "root or file list mismatch" }));
         if (root === "output") record.entries = freeze(data.files.map(file => typeof file === "string" ? { name: file, judgment: null }
-          : { name: file.name, outputRevision: file.outputRevision ?? 0, judgment: snapshotDraft(file.judgment ?? null) }).filter(entry => resourceName(entry.name)));
+          : { name: file.name, outputRevision: file.outputRevision ?? 0, judgment: snapshotDraft(file.judgment ?? null), model: typeof file.meta?.model === "string" ? file.meta.model : null }).filter(entry => resourceName(entry.name)));
         else record.files = data.files.map(file => typeof file === "string" ? file : file.name).filter(resourceName);
         record.listed = data.files.length; record.invalid = data.files.length - (root === "output" ? record.entries.length : record.files.length);
         record.loaded = true;
@@ -1062,6 +1164,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     },
     dispose() {
       alive = false; invalidateClose(); active = null; rotations.clear(); rotationSources.clear(); rotating.clear(); inputCatalogues.clear(); sourceLifetimes.clear();
+      burnReads.clear(); burnPlan = burnCache = null; planBindings.clear();
       stopProgress?.(); stopProgress = null;
       planGeneration++; planController?.abort(); if (planTimer !== null) clearTimer(planTimer);
       timingController.abort(); generationTimes.clear();
