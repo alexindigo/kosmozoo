@@ -557,7 +557,7 @@ outside the acknowledgement. Legacy Run requests remain compatible.
 | 10 | `/history/<id>/prepare-target` | POST | Same target/origin/snapshot binding; compile actual resource receipts to one stable requestId/planHash/expectedTotal and final v2 request. The graph remains engine-private. |
 | 11 | `/history/<id>/finish` | POST | Record a client error/end observation; outcome/counts derive from durable engine effects, never caller-invented success. |
 | 12 | `/history/<id>` | DELETE | Idempotent tombstone from history, retaining open-draft/admitted-work pins. Never deletes source images, jobs or judgments. |
-| 13 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. No archive, history row, upload or enqueue. |
+| 13 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. One engine-wide pool bounds inspection and counting across requests. The reply keeps ordered counts, problems, notices and optional burn evidence, not graphs or catalogues. No archive, history row, upload or enqueue. |
 
 List items add `summary.destinationSources`: the captured explicit Run destination's
 name, or distinct captured target-origin names in cohort order for legacy Runs.

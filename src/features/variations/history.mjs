@@ -9,7 +9,9 @@ import { historyId, decodeHistoryRecipe } from "./history-codec.mjs";
 import { imageIdentity, snapshotDraft, validImageSet, pexelsFileName } from "./recipe-model.mjs";
 import { admitResourceTransfer } from "./compile.mjs";
 import { parameterIndex } from "./shared.mjs";
-import { planCohort, planTarget, countingTarget, bindCohortRecipe } from "./cohort-plan.mjs";
+import { foldCohortTarget, planTarget, countingTarget, bindCohortRecipe } from "./cohort-plan.mjs";
+import { makeTargetPool } from "./target-pool.mjs";
+import { VARIATION_TARGET_SLOTS } from "./limits.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
 import { inspectDestination, destinationMissing } from "./destination.mjs";
 import { readImage } from "./folder-images.mjs";
@@ -20,6 +22,8 @@ import { problemEnvelope } from "./problem-transport.mjs";
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const reject = (code, context, status = 400) => Object.assign(problemError(variationProblem(code, { phase: "saved Run", ...context })), { status });
 const targetContext = target => ({ name: target?.filename, source: target?.host });
+const countingFailure = (target, index, error) => ({ host: target?.host, filename: target?.filename,
+  problem: problemFrom(error, { target: { ...targetContext(target), index }, phase: "counting" }) });
 const data = value => parseExactJson(value);
 const canonical = value => stringifyExactJson(sort(value));
 function sort(value) {
@@ -59,7 +63,7 @@ export function historySummary(recipe, targets, resources = []) {
 }
 
 export function makeVariationHistory(app, { pexels } = {}) {
-  const store = app.store, pending = new Map();
+  const store = app.store, pending = new Map(), targetPool = makeTargetPool();
   const current = target => {
     const token = app.backings.capture(target.host), origin = sourceOrigin(target.host, app.backings.source(target.host));
     if (!app.backings.accepting() || !token || !validOrigin(target.origin) || !sameOrigin(target.origin, origin) || !app.backings.isCurrent(token)) throw reject("source-retired", { target: targetContext(target), source: target.host }, 412);
@@ -187,11 +191,13 @@ export function makeVariationHistory(app, { pexels } = {}) {
     return data(effect.result_json);
   };
   const preflight = (snapshot, destination) => {
-    const targets = snapshot.targets.map((target, index) => {
-      try { return countingTarget(target, snapshot.recipe, snapshot.resources, destination, index); }
-      catch (error) { return { ...target, problem: problemFrom(error, { target: { ...targetContext(target), index }, phase: "counting" }) }; }
+    const options = { cohortMode: snapshot.cohortMode, recipe: snapshot.recipe, destination };
+    return snapshot.targets.map((target, index) => {
+      let counted;
+      try { counted = countingTarget(target, snapshot.recipe, snapshot.resources, destination, index); }
+      catch (error) { counted = countingFailure(target, index, error); }
+      return foldCohortTarget(counted, index, options);
     });
-    return planCohort({ ...snapshot, targets, destination });
   };
   const admit = async (id, row, snapshot) => {
     const prior = store.variationEffects(id).find(effect => effect.effect_id === "admission");
@@ -228,7 +234,10 @@ export function makeVariationHistory(app, { pexels } = {}) {
   const api = {
     // Read-only preview uses the same inspection and resource owners as capture,
     // but never reserves archive membership, history rows or upstream effects.
-    async plan(body) {
+    async plan(body, { signal: requestSignal } = {}) {
+      const engineSignal = app.lifetime?.signal;
+      const signal = requestSignal && engineSignal ? AbortSignal.any([requestSignal, engineSignal]) : requestSignal ?? engineSignal;
+      signal?.throwIfAborted();
       if (!body || !["single", "bulk"].includes(body.cohortMode) || !Array.isArray(body.targets) || !body.targets.length ||
            body.cohortMode === "single" && body.targets.length !== 1 || !Array.isArray(body.resources)) throw reject("history-request", { operation: "calculate", field: "cohortMode/targets/resources", detail: "Invalid cohort plan" });
       if (body.destination && (!validOrigin(body.destination) || body.destination.kind !== "comfy")) throw reject("destination-invalid", { destination: body.destination?.source });
@@ -236,7 +245,7 @@ export function makeVariationHistory(app, { pexels } = {}) {
       const resources = await Promise.all(body.resources.map(async descriptor => {
         if (descriptor.kind === "upload") return { ...descriptor, hash: /^[a-f0-9]{64}$/.test(descriptor.hash) ? descriptor.hash : null };
         if (descriptor.kind === "archive") return { ...descriptor, hash: member(descriptor.runId, descriptor.resourceId, descriptor.leaseId).hash };
-        if (descriptor.kind === "server-path") return { ...descriptor, hash: await sha256((await readImage(descriptor.path)).bytes) };
+        if (descriptor.kind === "server-path") return targetPool.run(async () => ({ ...descriptor, hash: await sha256((await readImage(descriptor.path)).bytes) }), signal);
         if (descriptor.kind === "pexels") {
           if (!validImageSet([descriptor])) throw reject("history-request", { field: descriptor.id, detail: "Invalid photo reference" });
           return { ...descriptor, hash: null };
@@ -247,7 +256,10 @@ export function makeVariationHistory(app, { pexels } = {}) {
         // not by every count recomputation. Exact same-byte dedupe follows sealing.
         return { ...descriptor, host: target.host, hash: null };
       }));
-      const targets = await Promise.all(body.targets.map(async (target, index) => {
+      const options = { cohortMode: body.cohortMode, recipe, destination: body.destination, includeBurn: true };
+      const countTarget = async (index) => {
+        const target = body.targets[index];
+        let counted;
         try {
           current(target);
           let archived = null;
@@ -259,13 +271,16 @@ export function makeVariationHistory(app, { pexels } = {}) {
           }
           if (!archived) {
             const read = await app.ingest.ensure(target.host, target.filename, "output", { priority: "high" });
+            signal?.throwIfAborted();
             if (read.status !== 200) throw reject("history-read", { target: targetContext(target), numbers: { status: read.status }, detail: "original target unavailable" }, read.status);
             current(target);
           }
           const r = throwInspection(await inspectSource(app, target.host, target.filename, target.context ?? { origin: target.origin }, archived));
+          signal?.throwIfAborted();
           const catalogue = await inspectDestination(app, { graph: r.graph, hash: r.context.graphHash, name: target.filename,
             original: projectInspection(r, target.filename), originContext: r.context, destination: body.destination });
           throwInspection(catalogue);
+          signal?.throwIfAborted();
           const graphResources = {}, targetResources = [...resources, { id: `target-${index}`, host: target.host, root: "output", name: target.filename, hash: r.context.graphHash }];
           for (const parameter of catalogue.parameters.filter(p => p.kind === "image")) {
             const value = parameterCurrent(parameter), ref = resourceReference(value);
@@ -277,16 +292,35 @@ export function makeVariationHistory(app, { pexels } = {}) {
               hash = member(target.historyRef.runId, saved.graphResources[parameter.id], target.historyRef.leaseId).hash;
             } else {
               const read = await app.ingest.ensure(target.host, ref.name, ref.root, { priority: "high" });
+              signal?.throwIfAborted();
               if (read.status !== 200) throw reject("history-read", { target: targetContext(target), parameter, resource: ref.name, root: ref.root, numbers: { status: read.status }, detail: "declared graph input unavailable" }, read.status);
               hash = read.hash;
             }
             targetResources.push({ id: resourceId, ...ref, value, host: target.host, hash }); graphResources[parameter.id] = resourceId;
           }
           current(target); if (body.destination) currentDestination(body.destination);
-          return countingTarget({ ...target, graph: r.graph, catalogue, graphResources }, recipe, targetResources, body.destination, index);
-        } catch (error) { return { ...target, problem: problemFrom(error, { target: { ...targetContext(target), index }, phase: "counting" }) }; }
-      }));
-      return planCohort({ targets, cohortMode: body.cohortMode, recipe, destination: body.destination, includeBurn: true });
+          counted = countingTarget({ ...target, graph: r.graph, catalogue, graphResources }, recipe, targetResources, body.destination, index);
+        } catch (error) {
+          signal?.throwIfAborted();
+          counted = countingFailure(target, index, error);
+        }
+        signal?.throwIfAborted();
+        return foldCohortTarget(counted, index, options);
+      };
+      const rows = new Array(body.targets.length);
+      let next = 0;
+      const work = async () => {
+        while (!signal?.aborted && next < rows.length) {
+          const index = next++;
+          rows[index] = await targetPool.run(() => countTarget(index), signal);
+        }
+      };
+      // No pending promise per target. Only these workers can queue, and they
+      // keep target indexes, not materialized graphs, between admissions.
+      const workers = await Promise.allSettled(Array.from({ length: Math.min(VARIATION_TARGET_SLOTS, rows.length) }, work));
+      signal?.throwIfAborted();
+      for (const worker of workers) if (worker.status === "rejected") throw worker.reason;
+      return rows;
     },
     begin(body) {
       if (!body || body.format !== 1 || !historyId(body.runId) || !["single", "bulk"].includes(body.cohortMode) ||
@@ -652,6 +686,9 @@ export function makeVariationHistory(app, { pexels } = {}) {
   for (const operation of Object.keys(api).filter(key => !["summary"].includes(key))) {
     const invoke = api[operation];
     const enrich = (error, args) => {
+      // A retired preview isn't a saved Run failure. Preserve its owner's
+      // cancellation reason (including DOMException's read-only message).
+      if (operation === "plan" && [args[1]?.signal, app.lifetime?.signal].some(signal => signal?.aborted && Object.is(error, signal.reason))) return error;
       const id = typeof args[0] === "string" ? args[0] : args[0]?.runId ?? args[0]?.history?.id;
       let effects;
       try { const row = historyId(id) ? store.variationGet(id) : null; effects = row ? summaryOf(row).effects : undefined; } catch { effects = undefined; }

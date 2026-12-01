@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "jsr:@std/assert";
 import { editorRig, removeRecordedImages } from "./helpers/variation-editor.mjs";
 import { countingTarget, planCohort } from "../src/features/variations/cohort-plan.mjs";
 import { parameterCatalogue } from "../src/features/variations/server.mjs";
@@ -6,6 +6,7 @@ import { objectInfoView } from "../src/backings/comfy.mjs";
 import { loadImage } from "./helpers/comfy-object-info.mjs";
 import { parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
 import { burnGraphReader } from "../src/features/variations/burn-graph.mjs";
+import { makeVariationHistory } from "../src/features/variations/history.mjs";
 import { burnSummary, burnTooltip, compareBurnRisk } from "../client-solid/features/variations/burn-risk.js";
 
 const seed = 18446744073709551614n, neighbor = seed + 1n;
@@ -155,6 +156,110 @@ Deno.test("burn evidence: varied model and adjacent 64-bit seeds stay distinct; 
   assertEquals(limited.burn.groups.filter(g => g.seed !== null).length, 1);
   assertEquals(limited.burn.groups.filter(g => g.seed === null).reduce((n, g) => n + g.count, 0), 3);
   assertEquals(limited.count, result.count, "a projection cap never caps admission");
+});
+
+// All pending inspection I/O is controlled here. One task turn lets promise
+// continuations reach the next gate; the fixture never waits on wall-clock I/O.
+const previewTurn = () => new Promise(resolve => setTimeout(resolve, 0));
+function previewFixture(recipe, size) {
+  const origin = { source: "fake", address: "fake:8188", kind: "comfy", incarnation: "preview" };
+  const source = { ...origin, sourceVersion: { incarnation: origin.incarnation } };
+  const hash = i => i.toString(16).padStart(64, "0");
+  const graphs = Array.from({ length: size }, (_, i) => {
+    const g = graph(i % 2 ? otherModel : flux, seed - BigInt(i));
+    g.image.inputs.image = `input-${i}.png`;
+    return g;
+  });
+  const reads = [], inputs = [], unexpected = [];
+  const gates = graphs.map(() => Promise.withResolvers());
+  const unexpectedPort = name => { unexpected.push(name); throw new Error(`Unexpected preview port: ${name}`); };
+  const history = makeVariationHistory({
+    backings: { accepting: () => true, capture: () => source, source: () => source, isCurrent: () => true,
+      comfy: () => ({ objectInfo: async () => schema }) },
+    store: new Proxy({ hashFor: (_host, filename) => hash(Number(filename.match(/\d+/)[0])) },
+      { get: (target, key) => target[key] ?? unexpectedPort(key) }),
+    get archive() { return unexpectedPort("archive"); },
+    ingest: {
+      async ensure(_host, name, root) {
+        const i = Number(name.match(/\d+/)[0]);
+        if (root === "output") { reads.push(i); return { status: 200, hash: hash(i) }; }
+        assertEquals(root, "input"); inputs.push(i);
+        return { status: await gates[i].promise, hash: hash(i + size) };
+      },
+      graph: async digest => graphs[parseInt(digest, 16)],
+    },
+  });
+  const body = (...indices) => ({ cohortMode: "bulk", targets: indices.map(i => ({ host: origin.source, origin, filename: `image-${i}.png` })), recipe, resources: [] });
+  return { history, body, graphs, reads, inputs, unexpected, gates, release: () => gates.forEach(g => g.resolve(200)) };
+}
+
+Deno.test("preview pool: concurrent requests share three slots through graph input reads and counting", async () => {
+  const { base } = await engineFixture();
+  const f = previewFixture(base, 8);
+  const first = f.history.plan(f.body(0, 1, 2, 3, 4)), second = f.history.plan(f.body(5, 6, 7));
+  try {
+    await previewTurn();
+    assertEquals(f.reads, [0, 1, 2], "three output reads across both requests, not three per request");
+    assertEquals(f.inputs, [0, 1, 2], "held input reads still own their graph-bearing slots");
+    f.gates[0].resolve(200);
+    await previewTurn();
+    assertEquals(f.reads.length, 4, "one input settlement returns one slot before the cohort finishes");
+    // Fixture-only poisoning after a slot is handed off: a deferred cohort fold
+    // would still read this graph and expose the changed burn evidence.
+    f.graphs[0].sample.inputs.seed = 0n;
+  } finally {
+    f.release();
+    await Promise.allSettled([first, second]);
+  }
+  assertEquals((await first)[0].burn.target, facts(flux, seed));
+  assertEquals((await second).map(p => p.count), [2, 2, 2]);
+  assertEquals(f.unexpected, []);
+});
+
+Deno.test("preview pool: out-of-order completion keeps ordered counts, problems and exact burn groups", async () => {
+  const { base } = await engineFixture();
+  const f = previewFixture(base, 3);
+  const plan = f.history.plan(f.body(0, 1, 2));
+  try {
+    await previewTurn();
+    assertEquals(f.inputs, [0, 1, 2]);
+    f.gates[2].resolve(200);
+    f.gates[1].resolve(404);
+    await previewTurn();
+  } finally { f.release(); }
+  const rows = await plan;
+  assertEquals(rows.map(p => [p.index, p.count, p.problem?.code ?? null]), [[0, 2, null], [1, 0, "history-read"], [2, 2, null]]);
+  assertEquals(rows[1].problem.target, { index: 1, source: "fake", name: "image-1.png" });
+  assertEquals(rows[1].problem.numbers.status, 404);
+  for (const i of [0, 2]) assertEquals(rows[i], {
+    index: i, count: 2, problem: null,
+    counts: { requested: 2, applicable: 2, distinct: 2, excluded: 0, admitted: 2 }, notices: [],
+    burn: { target: facts(flux, seed - BigInt(i)), groups: [group(["target"], flux, seed - BigInt(i), 2)], truncated: false },
+  });
+  assertEquals(f.unexpected, []);
+});
+
+Deno.test("preview pool: abort skips queued targets but holds the slot until an active read settles", async () => {
+  const { base } = await engineFixture();
+  const f = previewFixture(base, 6), controller = new AbortController();
+  const plan = f.history.plan(f.body(0, 1, 2, 3, 4), { signal: controller.signal });
+  const next = f.history.plan(f.body(5));
+  try {
+    await previewTurn();
+    controller.abort();
+    await previewTurn();
+    assertEquals(f.reads, [0, 1, 2], "abort does not release graph-bearing targets while their I/O is unsettled");
+    f.gates[0].resolve(200);
+    await previewTurn();
+    assertEquals(f.reads, [0, 1, 2, 5], "the next request uses the released slot, not an aborted target");
+  } finally {
+    f.release();
+    await Promise.allSettled([plan, next]);
+  }
+  const [retired] = await Promise.allSettled([plan]);
+  assertEquals(retired.status, "rejected");
+  assertStrictEquals(retired.reason, controller.signal.reason);
+  assertEquals((await next)[0].count, 2);
 });
 
 Deno.test("burn editor: exact same-seed subset, model mismatch, and live destination changes", async () => {

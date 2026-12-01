@@ -167,7 +167,7 @@ export function register(app) {
   const pexels = registerPexels(app);
   const history = registerHistory(app, { pexels });
   app.route("POST", "/plan", async req => {
-    try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }))); }
+    try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }), { signal: req.signal })); }
     catch (error) { return exactResponse({ error: error.message, ...(error.problem ? { problem: error.problem } : {}) }, { status: error.status ?? 400 }); }
   });
   app.route("GET", "/folder-chooser", async () => Response.json(await app.desktop.capability()));

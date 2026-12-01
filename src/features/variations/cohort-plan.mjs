@@ -153,28 +153,33 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   return { count, plan, compiled, notices, counts, ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit) } : {}) };
 }
 
-export function planCohort({ targets, cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE }) {
-  return targets.map((target, index) => {
-    try {
-      if (target.problem) throw Object.assign(new Error(target.problem.message), { code: target.problem.code, problem: isVariationProblem(target.problem) ? target.problem : undefined });
-      const missing = target.catalogue.destination?.missing ?? [];
-      if (missing.length) throw problemError(variationProblem("missing-class", { phase: "destination", destination: destination?.source ?? "destination", names: missing }));
-      // Unchanged closed-choice conflicts are not repaired by merely selecting a
-      // destination. Ordinary enabled edits must supply a compatible value.
-      const bound = bindCohortRecipe(recipe, target.catalogue);
-      for (const [id, conflict] of Object.entries(target.catalogue.destination?.conflicts ?? {})) {
-        if (conflict.kind === "node") continue; // covered by missing classes
-        const entry = Object.values(bound).map(rows => rows[id]).find(Boolean);
-        if (!entry?.values.enabled) throw problemError(variationProblem("destination-value", { phase: "destination", destination: destination?.source ?? "destination", parameter: { id, label: entry?.metadata.label ?? id }, value: conflict.current, numbers: { options: conflict.choices?.length ?? 0 } }));
-      }
-      const { count, counts, notices, burn } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit });
-      const identity = { index, source: target.host, name: target.filename };
-      return { index, count, problem: null, counts, notices: notices.map(problem => problemFrom({ problem }, { target: identity })), ...(burn ? { burn } : {}) };
-    } catch (error) {
-      const problem = problemFrom(Object.assign(error, { code: error.problem?.code ?? error.code ?? (/work budget/.test(error.message) ? "work-budget" : "invalid-plan") }), {
-        phase: "plan", destination: destination?.source ?? target.host, target: { index, source: target.host, name: target.filename }, ...(error.count !== undefined ? { numbers: { count: error.count } } : {}) });
-      return { index, count: error.count ?? 0, problem, ...(error.counts ? { counts: error.counts } : {}),
-        ...(error.notices?.length ? { notices: error.notices.map(problem => problemFrom({ problem }, { target: { index, source: target.host, name: target.filename } })) } : {}) };
+// Fold one target to reply/admission facts only. Neither the catalogue nor a
+// compiled plan crosses this boundary.
+export function foldCohortTarget(target, index, { cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE }) {
+  const identity = { index, source: target.host, name: target.filename };
+  const withTarget = problem => problemFrom({ problem }, { target: identity });
+  try {
+    if (target.problem) throw Object.assign(new Error(target.problem.message), { code: target.problem.code, problem: isVariationProblem(target.problem) ? target.problem : undefined });
+    const missing = target.catalogue.destination?.missing ?? [];
+    if (missing.length) throw problemError(variationProblem("missing-class", { phase: "destination", destination: destination?.source ?? "destination", names: missing }));
+    // Unchanged closed-choice conflicts are not repaired by merely selecting a
+    // destination. Ordinary enabled edits must supply a compatible value.
+    const bound = bindCohortRecipe(recipe, target.catalogue);
+    for (const [id, conflict] of Object.entries(target.catalogue.destination?.conflicts ?? {})) {
+      if (conflict.kind === "node") continue; // covered by missing classes
+      const entry = Object.values(bound).map(rows => rows[id]).find(Boolean);
+      if (!entry?.values.enabled) throw problemError(variationProblem("destination-value", { phase: "destination", destination: destination?.source ?? "destination", parameter: { id, label: entry?.metadata.label ?? id }, value: conflict.current, numbers: { options: conflict.choices?.length ?? 0 } }));
     }
-  });
+    const { count, counts, notices, burn } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit });
+    return { index, count, problem: null, counts, notices: notices.map(withTarget), ...(burn ? { burn } : {}) };
+  } catch (error) {
+    const problem = problemFrom(Object.assign(error, { code: error.problem?.code ?? error.code ?? (/work budget/.test(error.message) ? "work-budget" : "invalid-plan") }), {
+      phase: "plan", destination: destination?.source ?? target.host, target: identity, ...(error.count !== undefined ? { numbers: { count: error.count } } : {}) });
+    return { index, count: error.count ?? 0, problem, ...(error.counts ? { counts: error.counts } : {}),
+      ...(error.notices?.length ? { notices: error.notices.map(withTarget) } : {}) };
+  }
+}
+
+export function planCohort({ targets, ...options }) {
+  return targets.map((target, index) => foldCohortTarget(target, index, options));
 }
