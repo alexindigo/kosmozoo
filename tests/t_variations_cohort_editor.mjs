@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import { editorRig } from "./helpers/variation-editor.mjs";
-import { compileRecipe } from "../src/features/variations/recipe-compile.mjs";
+import { preparedRun, singleJobHistory, targetEffectCounts } from "./helpers/variation-history-stream.mjs";
 import { runStatus } from "../client-solid/features/variations/run-status.js";
 import { MAX_JOBS_PER_IMAGE } from "../src/features/variations/shared.mjs";
 const conflictMessage = names => `image.png: ${names.length} destination conflicts block Run on other: ${names.join(", ")}. Choose available values below or another destination.`;
@@ -10,15 +10,19 @@ const settle = async rig => {
   assert(timer); timer.active = false; await timer.callback();
 };
 for (const newerEdits of [false, true]) Deno.test(`cohort preparation: target causes reach the Run status and saved result with newer edits ${newerEdits}`, async () => {
-  let savedReason, calls = 0, rig;
+  let saved, finishReason, captured, calls = 0, rig;
   const problem = { code: "source-retired", message: "Captured source changed after image upload; no prompt was sent." };
   rig = editorRig({ history: {
-    capture: async () => ({}),
-    plans(ticket) {
+    capture(ticket) { captured = ticket.runId; return preparedRun(captured, 1, 0); },
+    stream(ticket) {
       if (newerEdits) rig.editor.edit("numeric", "n.denoise", "value", "0.8");
-      return { plans: [], leftovers: [{ target: ticket.targets[0], problem }] };
+      return [{ target: ticket.targets[0], problem }];
     },
-    finish(_id, reason) { savedReason = reason; },
+    finish(id, reason) {
+      assertEquals(id, captured);
+      finishReason = reason;
+      return saved = { submitted: 0, total: 0, effects: targetEffectCounts(0), problems: [problem], leftovers: [{ index: 0, problem }] };
+    },
   }, run() { calls++; throw new Error("preparation failure cannot dispatch"); } });
   rig.editor.setEnabled("n.denoise", true);
   rig.editor.edit("numeric", "n.denoise", "mode", "value");
@@ -26,7 +30,8 @@ for (const newerEdits of [false, true]) Deno.test(`cohort preparation: target ca
   assertEquals((await rig.editor.run()).status, "failed");
   assertEquals(calls, 0);
   assert(rig.editor.result().reason.includes(problem.message));
-  assert(savedReason.includes(problem.message));
+  assertEquals(finishReason, null, "the journal owns the saved cause; it does not need an editor-generated aggregate");
+  assertEquals(saved.leftovers, [{ index: 0, problem }]);
   const status = runStatus({ preview: rig.editor.preview(), result: rig.editor.result() });
   assert(status.fullText.includes(problem.message));
   assertEquals(rig.editor.rows("numeric")["n.denoise"].value, newerEdits ? "0.8" : "0.9");
@@ -113,25 +118,10 @@ Deno.test("cohort preview: actionable destination conflicts precede planner prob
 });
 
 for (const newerEdits of [false, true]) Deno.test(`cohort settlement: ${newerEdits ? "newer edits retain the captured target and queued outcome" : "unchanged revision removes the queued target"}`, async () => {
-  const baseline = editorRig(); baseline.editor.dispose();
   let enter, release;
   const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
-  const history = {
-    capture: async () => ({}),
-    plans(ticket) {
-      const target = ticket.targets[0], compiled = compileRecipe(ticket.snapshot, { catalogue: baseline.catalogue, target });
-      const request = { id: target.id, host: target.host, filename: target.filename, ...compiled.payload, context: baseline.context,
-        acknowledgement: { version: 2, runId: ticket.runId, requestId: crypto.randomUUID() },
-        history: { id: ticket.runId, snapshotHash: "a".repeat(64), targetIndex: 0, planHash: "b".repeat(64) } };
-      return { plans: [{ target, request, expectedTotal: 1 }], leftovers: [] };
-    },
-    finish() {},
-  };
-  const rig = editorRig({ history, run: async request => {
-    enter(); await gate;
-    const response = await baseline.services.run(request);
-    return { ...response, data: { ...response.data, history: request.history } };
-  } });
+  const history = singleJobHistory({ async beforeRun() { enter(); await gate; } });
+  const rig = editorRig({ history });
   rig.editor.setEnabled("n.denoise", true);
   rig.editor.edit("numeric", "n.denoise", "mode", "value"); rig.editor.edit("numeric", "n.denoise", "value", "0.9");
   const running = rig.editor.run(); await entered;
@@ -150,7 +140,7 @@ for (const newerEdits of [false, true]) Deno.test(`cohort settlement: ${newerEdi
     assertEquals(rig.editor.dirty(), true);
     assertEquals(rig.timers.filter(timer => timer.active && timer.ms === 3000).length, 0);
   }
-  rig.editor.dispose();
+  rig.editor.dispose(); await history.dispose();
 });
 
 Deno.test("cohort preview: the count is busy from the debounced request through its reply, settled otherwise", async () => {

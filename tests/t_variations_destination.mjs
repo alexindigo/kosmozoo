@@ -7,7 +7,6 @@ import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mj
 import { parameterCurrent, parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
 import { closestChoices, destinationConflicts, destinationUnchecked } from "../src/features/variations/destination.mjs";
 import { sourceOrigin } from "../src/source-origin.mjs";
-import { acknowledgedFields } from "../src/features/variations/shared.mjs";
 
 Deno.test("destination: closest choices rank similar model names and omit weak matches", () => {
   assertEquals(closestChoices("models/flux1-dev.safetensors", ["flux1-dev-fp8.safetensors", "sdxl.safetensors", "flux1-schnell.safetensors"]),
@@ -70,6 +69,7 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
       if (url.pathname === "/api/upload/image") {
         const file = (await req.formData()).get("image"), bytes = new Uint8Array(await file.arrayBuffer());
         const stored = `${name}-${state.uploads.length}-${file.name}`; state.inputs.set(stored, bytes); state.uploads.push(stored);
+        if (state.uncertainUpload) return new Response("receipt lost after write", { status: 503 });
         return Response.json({ name: stored, type: "input", subfolder: "" });
       }
       if (url.pathname === "/api/prompt") { state.jobs.push(await req.text()); return Response.json({ prompt_id: `${name}-job-${state.jobs.length}`, node_errors: {} }); }
@@ -118,24 +118,26 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     assertEquals((await call("POST", "/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources, destination: b })).status, 200);
     const prepared = await call("POST", `/history/${runId}/prepare`);
     assertEquals(prepared.status, 200, stringifyExactJson(prepared));
-    assertEquals((await call("POST", `/history/${runId}/uploads/0-${Object.values(prepared.data.targets[0].graphResources)[0]}`,
-      { targetIndex: 0, resourceId: Object.values(prepared.data.targets[0].graphResources)[0], origin: probe.context.origin, snapshotHash: prepared.data.snapshotHash })).status, 412,
+    const run = (id, prepared, destination, index = 0) => call("POST", `/history/${id}/targets/${index}/run`, { destination, manifestDigest: prepared.manifestDigest });
+    const proof = async (result, job = null) => {
+      const { id, targetIndex, manifestDigest, proofHandle } = result;
+      const path = `/history/${id}/targets/${targetIndex}/proof?manifestDigest=${manifestDigest}&handle=${proofHandle}${job === null ? "" : `&job=${job}`}`;
+      const page = await call("GET", path);
+      assertEquals(page.status, 200, stringifyExactJson(page));
+      return page.data;
+    };
+    assertEquals((await run(runId, prepared.data, probe.context.origin)).status, 409,
       "the image's own source is not this Run's destination");
-    for (const resourceId of new Set(Object.values(prepared.data.targets[0].graphResources))) {
-      const uploaded = await call("POST", `/history/${runId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: b, snapshotHash: prepared.data.snapshotHash });
-      assertEquals(uploaded.status, 200, stringifyExactJson(uploaded));
-    }
-    const plan = await call("POST", `/history/${runId}/prepare-target`, { targetIndex: 0, origin: b, snapshotHash: prepared.data.snapshotHash });
-    assertEquals(plan.status, 200, stringifyExactJson(plan));
-    assertEquals(plan.data.request.context.origin, b);
-    const submitted = await call("POST", "/run", plan.data.request);
+    assertEquals([hosts.a.jobs.length, hosts.a.uploads.length, hosts.b.jobs.length, hosts.b.uploads.length], [0, 0, 0, 0]);
+    const submitted = await run(runId, prepared.data, b);
     assertEquals(submitted.status, 200, stringifyExactJson(submitted));
-    assertEquals(submitted.data.submitted, 1);
+    assertEquals(submitted.data.effectCounts.confirmed, 1);
+    assertEquals((await proof(submitted.data)).acknowledgement.context.origin, b);
     assertEquals([hosts.a.jobs.length, hosts.a.uploads.length, hosts.b.jobs.length, hosts.b.uploads.length], [0, 0, 1, 1]);
     const job = parseExactJson(hosts.b.jobs[0]).prompt;
     assertEquals(job.ckpt.inputs.ckpt_name, "flux1-dev-fp8.safetensors");
     assertEquals(hosts.b.inputs.get(job.load.inputs.image), hosts.a.inputs.get("original.png"));
-    assertEquals(parseExactJson(engine.ctx.store.variationGet(runId).recipe_json).destination, b);
+    assertEquals(parseExactJson(engine.ctx.store.variationLogRecipe(runId)).destination, b);
 
     // Two targets sharing input bytes upload them to the destination once.
     const twinId = crypto.randomUUID(), twin = encodeHistoryRecipe(raw.capture(), twinId);
@@ -143,12 +145,24 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     const twinPrepared = await call("POST", `/history/${twinId}/prepare`);
     assertEquals(twinPrepared.status, 200, stringifyExactJson(twinPrepared));
     const uploadsBefore = hosts.b.uploads.length;
-    for (const index of [0, 1]) for (const resourceId of new Set(Object.values(twinPrepared.data.targets[index].graphResources))) {
-      const uploaded = await call("POST", `/history/${twinId}/uploads/${index}-${resourceId}`, { targetIndex: index, resourceId, origin: b, snapshotHash: twinPrepared.data.snapshotHash });
-      assertEquals(uploaded.status, 200, stringifyExactJson(uploaded));
-      assertEquals(uploaded.data.reused, index === 1);
-    }
+    const twins = await Promise.all([1, 0].map(index => run(twinId, twinPrepared.data, b, index)));
+    for (const result of twins) assertEquals(result.data.effectCounts.confirmed, 1, stringifyExactJson(result));
+    const twinEffects = (await call("GET", `/history/${twinId}`)).data.effects.filter(effect => effect.kind === "upload");
+    assertEquals(twinEffects.map(effect => effect.result.reused).sort(), [false, true]);
     assertEquals(hosts.b.uploads.length, uploadsBefore + 1);
+
+    const uncertainId = crypto.randomUUID(), uncertain = encodeHistoryRecipe(raw.capture(), uncertainId);
+    assertEquals((await call("POST", "/history", { runId: uncertainId, format: 1, cohortMode: "bulk", targets: [target, target], recipe: uncertain.recipe, resources: uncertain.resources, destination: b })).status, 200);
+    const uncertainPrepared = await call("POST", `/history/${uncertainId}/prepare`);
+    const beforeUncertain = [hosts.b.uploads.length, hosts.b.jobs.length];
+    hosts.b.uncertainUpload = true;
+    try {
+      const outcomes = await Promise.all([1, 0].map(index => run(uncertainId, uncertainPrepared.data, b, index)));
+      assertEquals(outcomes.map(result => result.status), [200, 200]);
+      assertEquals(outcomes.map(result => result.data.state).sort(), ["rejected", "uncertain"]);
+      assertEquals(outcomes.find(result => result.data.state === "rejected").data.problem.code, "history-effect");
+      assertEquals([hosts.b.uploads.length, hosts.b.jobs.length], [beforeUncertain[0] + 1, beforeUncertain[1]], "an unresolved same-byte delivery prevents a second write");
+    } finally { hosts.b.uncertainUpload = false; }
 
     // Destination alone is a parameter: all graph parameters remain off, with
     // an existing graph input still materialized through actual receipts.
@@ -160,41 +174,36 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     const dOrigin = originOf("d"), onD = unchanged(dOrigin);
     assertEquals((await call("POST", "/history", onD.body)).status, 200);
     const dPrepared = (await call("POST", `/history/${onD.runId}/prepare`)).data;
-    for (const resourceId of new Set(Object.values(dPrepared.targets[0].graphResources)))
-      assertEquals((await call("POST", `/history/${onD.runId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: dOrigin, snapshotHash: dPrepared.snapshotHash })).status, 200);
-    const dPlan = await call("POST", `/history/${onD.runId}/prepare-target`, { targetIndex: 0, origin: dOrigin, snapshotHash: dPrepared.snapshotHash });
-    assertEquals(dPlan.status, 200, stringifyExactJson(dPlan));
-    const dRun = await call("POST", "/run", dPlan.data.request);
-    assertEquals([dRun.status, dRun.data.submitted, dRun.data.total], [200, 1, 1], stringifyExactJson(dRun));
+    const dRun = await run(onD.runId, dPrepared, dOrigin);
+    assertEquals([dRun.status, dRun.data.effectCounts.confirmed, dPrepared.admittedTotal], [200, 1, 1], stringifyExactJson(dRun));
     const unchangedJob = parseExactJson(hosts.d.jobs[0]);
     assertEquals(unchangedJob.prompt.n, graph.n, "recorded numeric values and connections are unchanged");
     assertEquals(unchangedJob.prompt.ckpt, graph.ckpt, "no model replacement is invented");
     assertEquals(hosts.d.inputs.get(unchangedJob.prompt.load.inputs.image), hosts.a.inputs.get("original.png"));
     assertEquals(hosts.d.uploads.length, 1);
     assertEquals(unchangedJob.extra_data.extra_pnginfo.kz, { v: 1, source: target.id, params: {} }, "lineage retains original workflow identity without fabricated assignments");
-    assertEquals(dRun.data.acknowledgement.accepted[0].applied, { ranges: [], imageParams: [] });
-    assert(acknowledgedFields(dPlan.data.request, dRun.data), "empty graph writes still have exact acknowledgement coverage");
-    assertEquals(parseExactJson(engine.ctx.store.variationGet(onD.runId).snapshot_json).targets[0].graph, graph, "saved workflow identity stays original");
+    const header = await proof(dRun.data), accepted = await proof(dRun.data, 0);
+    assertEquals(accepted.applied, { ranges: [], imageParams: [] });
+    assertEquals(header.operations.filter(op => op.disposition === "apply").map(op => op.id), ["naming:prefix", "naming:suffix"]);
+    assertEquals(accepted.naming, ["prefix", "suffix"]);
+    assertEquals(accepted.promptId, "d-job-1");
+    assertEquals([header.acknowledgement.version, header.acknowledgement.requestId, accepted.index], [2, dRun.data.requestId, 0]);
+    assertEquals(header.acknowledgement.target, { id: target.id, host: target.host, filename: target.filename });
+    assertEquals(engine.ctx.store.variationLogTarget(onD.runId, 0, dPrepared.manifestDigest).content_hash, probe.context.graphHash, "saved workflow identity stays original");
     const own = unchanged(probe.context.origin);
     assertEquals((await call("POST", "/history", own.body)).status, 200);
     const aPreparation = await call("POST", `/history/${own.runId}/prepare`);
     assertEquals(aPreparation.status, 200, "the archive retains rejected targets and their problems");
-    assertEquals(aPreparation.data.admission[0].problem.code, "no-work");
-    assertEquals(aPreparation.data.outcome, "rejected");
+    assertEquals((await call("POST", `/history/${own.runId}/finish`, {})).status, 200);
     const aPrepared = (await call("GET", `/history/${own.runId}`)).data;
+    assertEquals(aPrepared.admission[0].problem.code, "no-work");
+    assertEquals(aPrepared.outcome, "rejected");
     // If upload were admitted it would have to write: the original name no
     // longer exists. No-op admission must happen before trying that effect.
     const original = hosts.a.inputs.get("original.png"); hosts.a.inputs.delete("original.png");
-    for (const resourceId of new Set(Object.values(aPrepared.targets[0].graphResources))) {
-      const upload = await call("POST", `/history/${own.runId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: probe.context.origin, snapshotHash: aPrepared.snapshotHash });
-      assertEquals(upload.status, 409, stringifyExactJson(upload));
-    }
+    assertEquals((await run(own.runId, aPreparation.data, probe.context.origin)).status, 409);
+    assertEquals((await run(own.runId, prepared.data, b)).status, 409, "foreign manifest cannot bypass admission");
     hosts.a.inputs.set("original.png", original);
-    const aPlan = await call("POST", `/history/${own.runId}/prepare-target`, { targetIndex: 0, origin: probe.context.origin, snapshotHash: aPrepared.snapshotHash });
-    assertEquals(aPlan.status, 409, stringifyExactJson(aPlan));
-    const noOpDispatch = await call("POST", "/run", { ...plan.data.request, acknowledgement: { ...plan.data.request.acknowledgement, runId: own.runId },
-      history: { ...plan.data.request.history, id: own.runId, snapshotHash: aPrepared.snapshotHash, targetIndex: 0 } });
-    assertEquals(noOpDispatch.status, 409, "dispatch cannot bypass admission with a foreign prepared request");
     assertEquals([hosts.a.jobs.length, hosts.a.uploads.length], [0, 0]);
 
     // Early capture preflight stays cohort-aware: a no-op target cannot reject
@@ -214,23 +223,20 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     assertEquals((await call("POST", "/history", { runId: mixedId, format: 1, cohortMode: "bulk", targets: [target, dTarget], recipe: mixed.recipe, resources: mixed.resources, destination: probe.context.origin })).status, 200);
     const mixedPrepared = await call("POST", `/history/${mixedId}/prepare`);
     assertEquals(mixedPrepared.status, 200, stringifyExactJson(mixedPrepared));
-    assertEquals(mixedPrepared.data.admission.map(target => [target.count, target.problem?.code ?? null]), [[0, "no-work"], [1, null]]);
+    assertEquals((await call("GET", `/history/${mixedId}`)).data.admission.map(target => [target.count, target.problem?.code ?? null]), [[0, "no-work"], [1, null]]);
     hosts.a.inputs.delete("original.png");
-    for (const resourceId of new Set(Object.values(mixedPrepared.data.targets[0].graphResources))) {
-      const noOpUpload = await call("POST", `/history/${mixedId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: probe.context.origin, snapshotHash: mixedPrepared.data.snapshotHash });
-      assertEquals(noOpUpload.status, 409, stringifyExactJson(noOpUpload));
-    }
+    assertEquals((await run(mixedId, mixedPrepared.data, probe.context.origin)).status, 409);
     assertEquals(hosts.a.uploads.length, 0);
-    for (const resourceId of new Set(Object.values(mixedPrepared.data.targets[1].graphResources))) {
-      assertEquals((await call("POST", `/history/${mixedId}/uploads/1-${resourceId}`, { targetIndex: 1, resourceId, origin: probe.context.origin, snapshotHash: mixedPrepared.data.snapshotHash })).status, 200);
-    }
-    const productive = await call("POST", `/history/${mixedId}/prepare-target`, { targetIndex: 1, origin: probe.context.origin, snapshotHash: mixedPrepared.data.snapshotHash });
+    const productive = await run(mixedId, mixedPrepared.data, probe.context.origin, 1);
     assertEquals(productive.status, 200, stringifyExactJson(productive));
-    assertEquals((await call("POST", "/run", productive.data.request)).data.submitted, 1);
+    assertEquals(productive.data.effectCounts.confirmed, 1);
+    assertEquals((await call("POST", `/history/${mixedId}/finish`, {})).status, 200);
     const mixedResult = (await call("GET", `/history/${mixedId}`)).data;
     assertEquals([mixedResult.outcome, mixedResult.summary.total, mixedResult.summary.submitted], ["submitted", 1, 1]);
     assertEquals(mixedResult.summary.leftovers.map(target => target.index), [0]);
-    assertEquals(mixedResult.effects.filter(effect => effect.kind === "upload").map(effect => effect.id.startsWith("upload-1-")), [true], "only admitted target resources reach materialization");
+    assertEquals(mixedResult.effects.filter(effect => effect.kind === "upload").length, 1);
+    const binding = parseExactJson(engine.ctx.store.variationLogTarget(mixedId, 1, mixedPrepared.data.manifestDigest).bindings_json)[0];
+    assertEquals(engine.ctx.store.variationLogEffect(mixedId, 1, `upload-${binding.resourceId}`).state, "confirmed", "only admitted target resources reach materialization");
     hosts.a.inputs.set("original.png", original);
 
     // A host lacking a node class rejects before any upload or job.
@@ -240,14 +246,11 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     assertEquals((await call("POST", "/history", { runId: blockedId, format: 1, cohortMode: "single", targets: [target], recipe: blockedRecipe.recipe, resources: blocked.resources, destination: c })).status, 200);
     const blockedPrepared = await call("POST", `/history/${blockedId}/prepare`);
     assertEquals(blockedPrepared.status, 200, stringifyExactJson(blockedPrepared));
-    assertEquals(blockedPrepared.data.admission[0].problem.code, "missing-class");
     const blockedDetail = (await call("GET", `/history/${blockedId}`)).data;
-    const resourceId = Object.values(blockedDetail.targets[0].graphResources)[0];
-    const blockedUpload = await call("POST", `/history/${blockedId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: c, snapshotHash: blockedDetail.snapshotHash });
+    assertEquals(blockedDetail.admission[0].problem.code, "missing-class");
+    const blockedUpload = await run(blockedId, blockedPrepared.data, c);
     assertEquals(blockedUpload.status, 409, stringifyExactJson(blockedUpload));
     assert(blockedUpload.data.error.includes("c is missing 1 required node classes: Test"));
-    const blockedPlan = await call("POST", `/history/${blockedId}/prepare-target`, { targetIndex: 0, origin: c, snapshotHash: blockedDetail.snapshotHash });
-    assertEquals(blockedPlan.status, 409);
     assertEquals([hosts.c.jobs.length, hosts.c.uploads.length], [0, 0]);
   } finally {
     await engine.close();

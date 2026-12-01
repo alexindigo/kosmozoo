@@ -636,15 +636,15 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
   };
   const object = (v) => v && typeof v === "object" && !Array.isArray(v);
   const generationTimes = makeGenerationTimes();
-  const submissions = makePromptLane((prompt, { signal, onSent }) => {
-    const request = promptRequest(`http://${addr}/api/prompt`, submissionBody(prompt), {
+  const submissions = makePromptLane((body, { signal, onSent }) => {
+    const request = promptRequest(`http://${addr}/api/prompt`, body, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(HOST_TIMEOUT_MS)]), onSent,
     });
     return { sent: request.sent, result: request.result.then(async ({ response, error, sent }) => {
       try { return { ...(error ? enqueueFailure(addr, error) : await enqueueResponse(addr, response)), sent }; }
       catch (error) { return { ...enqueueFailure(addr, error), sent }; }
     }) };
-  }, { signal: owner.signal });
+  }, { signal: owner.signal, encodeBody: submissionBody });
   let historyReady = false, fullHistoryTask = null;
   const readHistory = async ({ maxItems, promptId, signal } = {}) => {
     const path = promptId ? `/api/history/${encodeURIComponent(promptId)}`

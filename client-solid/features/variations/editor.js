@@ -5,7 +5,7 @@ import { editorDomain, choiceValues, numericDefaults, numericText, sliderNumber 
 import { parseExactJson, stringifyExactJson, sameJsonValue, resourceReferenceValue, resourceReferenceProblem } from "/shared/parameters.mjs";
 import { admitResourceTransfer } from "/shared/features/variations/compile.mjs";
 import { compileRecipe, compileNumericOperation, parseRecipeCandidate, recipeImageView, previewRecipeNaming, currentRoot } from "/shared/features/variations/recipe-compile.mjs";
-import { acknowledgedHistoryFields, planHistoryOverlay, decodeHistoryRecipe, encodeHistoryRecipe } from "/shared/features/variations/history-codec.mjs";
+import { planHistoryOverlay, decodeHistoryRecipe, encodeHistoryRecipe } from "/shared/features/variations/history-codec.mjs";
 import { permutationPlan,
   resolveRelativeRanges, acknowledgedFields, targetRunPlan, catalogueParams, parameterIndex, parameterCurrent, parameterLabel, parameterAliases,
    variationOutputName, uploadFamily, reproducesOriginal } from "/shared/features/variations/shared.mjs";
@@ -64,7 +64,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const parameter = id => ({ id, label: locations.find(location => location.id === id) ? row(locations.find(location => location.id === id).domain, id).metadata.label : id });
   const targetIdentity = target => ({ index: capturedTargets.indexOf(target), id: target.id, source: target.host, name: target.filename });
   const report = (key, code, context = {}) => problems.report(key, variationProblem(code, context));
-  let submission = null, stopProgress = null;
+  let submission = null, stopProgress = null, cancelled = false;
   const capturedTargets = freeze(snapshotDraft(targets));
   // Opening facts and recipe basis stay stable; only the private Run cohort shrinks.
   let selectedTargets = capturedTargets;
@@ -599,6 +599,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     dirty,
     running: () => running,
     submission: () => submission,
+    canCancelRun: () => alive && running && !!services.history && !cancelled,
+    cancelRun() { if (!this.canCancelRun()) return; cancelled = true; invalidateClose(); notify(); },
     result: () => {
       if (!result?.adopted || !dirty()) return result;
       return { ...result, state: "kept", reason: "Newer edits have been kept.", text: `submitted ${result.submitted}/${result.total} — newer edits have been kept` };
@@ -831,10 +833,12 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         const problem = report("catalogue", "catalogue-destination", { phase: "catalogue", actual: data.destination.origin?.source ?? "unknown destination", expected: destination?.source ?? "none" });
         catalogueError = problemText(problem); notify(); return;
       }
+      const recallUnavailable = archived && restoring ? data.recallUnavailable ?? null : null;
+      const projectedDomain = p => recallUnavailable && p.recallDomain ? p.recallDomain : editorDomain(p);
       parameterIndex(allParameters(data)); parameterIndex(catalogueParams(data));
       // Validate the whole incoming catalogue before publishing any defaults.
       for (const p of allParameters(data)) {
-        const domain = data.parameters ? editorDomain(p) : ["numeric", "images", "enums", "texts"][["params", "stringParams", "enumParams", "textParams"].findIndex(key => data[key]?.some(other => other.id === p.id))];
+        const domain = data.parameters ? projectedDomain(p) : ["numeric", "images", "enums", "texts"][["params", "stringParams", "enumParams", "textParams"].findIndex(key => data[key]?.some(other => other.id === p.id))];
         if (!ROW_STRATEGIES[domain]) throw new Error(`Unsupported parameter editor: ${p.id}`);
         const initialized = ROW_STRATEGIES[domain].initialize(p, batch);
         freeze(snapshotDraft({ ...p, ...initialized.metadata }));
@@ -844,14 +848,14 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (data.destination && (!archived || sameOrigin(data.destination.origin, destination))) {
         conflicts = snapshotDraft(data.destination.conflicts ?? {}); unchecked = [...(data.destination.unchecked ?? [])]; destinationPending = restoring && !!destination;
       }
-      catalogueError = null; problems.clear("catalogue");
+      catalogueError = recallUnavailable; problems.clear("catalogue");
       problems.clearPrefix("schema:");
        for (const problem of data.problems ?? []) problems.report(`schema:${problem.parameter?.id}`, problem);
       const legacy = new Map([...["params", "stringParams", "enumParams", "textParams"].flatMap((key, index) => (data[key] ?? []).map(parameter => [parameter.id, ["numeric", "images", "enums", "texts"][index]]))]);
       const names = new Map();
       for (const parameter of allParameters(data)) { const name = `${parameter.title ?? parameter.type}.${parameter.key}`; names.set(name, (names.get(name) ?? 0) + 1); }
       locations = allParameters(data).map(parameter => {
-        const domain = data.parameters ? editorDomain(parameter) : legacy.get(parameter.id), initialized = ROW_STRATEGIES[domain].initialize(parameter, batch);
+        const domain = data.parameters ? projectedDomain(parameter) : legacy.get(parameter.id), initialized = ROW_STRATEGIES[domain].initialize(parameter, batch);
         const name = `${parameter.title ?? parameter.type}.${parameter.key}`;
         seed(domain, parameter.id, { ...parameter, label: parameterLabel(parameter), displayName: names.get(name) > 1 ? `${name} #${parameter.nodeIds[0]}` : name, ...initialized.metadata }, initialized.defaults);
         return { id: parameter.id, domain };
@@ -961,6 +965,10 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (services.plan ? !canRun() : unresolvedConflicts()) { publish({ text: `${services.plan ? withCohort({}).message || "No image has work to submit." : conflictMessage(unresolvedConflicts())} Nothing was sent.`, ok: false, state: "invalid" }); return { status: "invalid" }; }
       invalidateClose();
       const ticket = Object.freeze({ runId: createRunId(), editRevision: recipe.revision(), closeGeneration, snapshot: freeze(captureRows()), targets: selectedTargets, cohortMode: batch ? "bulk" : "single", destination });
+      const contexts = new Map([...catalogues].map(([id, catalogue]) => [id, catalogue.context]));
+      const checkRun = target => check(ticket, { ...target, ...(ticket.destination ? { origin: ticket.destination, host: ticket.destination.source } : {}) });
+      const stopIssuing = () => !owns(ticket) || cancelled || (ticket.destination
+        ? !sameOrigin(ticket.destination, currentOrigin(ticket.destination.source)) : !ticket.targets.every(originCurrent));
       // Retain the captured inspection handles while they settle. Removing and
       // readding a path may replace live evidence, never this Run's evidence.
       const inspections = [...pendingInspections];
@@ -968,17 +976,19 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       const operation = { compiled: null };
       active = ticket;
       let submitted = 0, total = 0, countsComplete = true, uncertain = false;
+      const submissionSummary = () => batch ? `submitted ${submitted}/${total} across ${ticket.targets.length} images` : `submitted ${submitted}/${total}`;
       const failures = [], uploads = new Map(), leftovers = new Map();
       const effects = { uploads: [], targets: [] };
       // A Run ends in one transition: its outcome is shown together with the
       // end of running, after the saved-run record is finished.
       let outcome = null, show = false, closable = false;
-      running = true; submission = null; result = null; queuedCohort = null; runOutcomes.clear(); notify();
+      let finishing, finished;
+      const finish = message => finishing ??= Promise.resolve().then(() => services.history.finish(ticket.runId, message));
+      running = true; cancelled = false; submission = null; result = null; queuedCohort = null; runOutcomes.clear(); notify();
       try {
-        const saved = services.history ? await services.history.capture(ticket,
-          new Map([...catalogues].map(([id, catalogue]) => [id, catalogue.context])), target => check(ticket, target)) : null;
+        const saved = services.history ? await services.history.capture(ticket, contexts, checkRun) : null;
         if (saved && owns(ticket) && services.history.progress) {
-          submission = saved.submission ?? { sent: 0, total: saved.summary?.total ?? null };
+          submission = { sent: 0, total: saved.admittedTotal };
           stopProgress = observeSubmission({ read: signal => services.history.progress(ticket.runId, signal), setTimer, clearTimer,
             failure: (error, value) => { if (owns(ticket)) report("progress", "progress-unavailable", { severity: "warning", phase: "submission", detail: error.message, numbers: value ?? {} }); },
             publish: value => {
@@ -989,21 +999,47 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
             } });
           notify();
         }
-        await Promise.all(inspections);
-        const runChecks = new Map([...capturedChecks].map(([id, checks]) => [id,
-          new Map([...checks].map(([identity, value]) => [identity, freeze(snapshotDraft(value))]))]));
-        const runEvidence = (id, item) => runChecks.get(id)?.get(imageIdentity(item));
-        for (const target of ticket.targets) check(ticket, target);
+        const proofs = [];
         let uploadFailure = false;
         if (saved) {
-          const planned = await services.history.plans(ticket, saved, target => check(ticket, target));
-          // Narrow service rigs retain their old array contract; the installed
-          // history owner always returns explicit plans and leftovers.
-          operation.targetPlans = freeze(Array.isArray(planned) ? planned : planned.plans);
-          operation.cohort = !Array.isArray(planned);
-          for (const leftover of planned.leftovers ?? []) leftovers.set(leftover.target.id, leftover);
+          const dispositions = await services.history.stream(ticket, saved, contexts, stopIssuing, finish);
+          // Proofs are evidence of submission independently of saving the
+          // final status. Without that status, keep the recipe and cohort.
+          for (const [index, disposition] of dispositions.entries()) {
+            if (disposition?.data) effects.targets.push({ id: ticket.targets[index].id, data: disposition.data });
+          }
+          try {
+            finished = await finish(cancelled ? "Run cancelled; no more images were scheduled." : stopIssuing() ? "Run retired; no more images were scheduled." : null);
+          } catch {
+            if (!owns(ticket)) return { status: "stale" };
+            submitted = dispositions.reduce((sum, disposition) => sum + (disposition?.count ?? 0), 0);
+            total = saved.admittedTotal;
+            show = true;
+            outcome = { text: submissionSummary(), ok: false, state: "unavailable", outcome: "uncertain-effects",
+              submitted, total, adopted: false, effects: freeze(snapshotDraft(effects)) };
+            // Shared settlement reports the rejected finish, never retries it.
+            return { status: "failed", submitted, total, adopted: false };
+          }
+          submitted = finished.submitted; total = finished.total;
+          uncertain = !!finished.effects?.unknown || finished.outcome === "uncertain";
+          const recorded = new Map((finished.leftovers ?? []).map(({ index, problem }) => [index, problem]));
+          for (const [index, target] of ticket.targets.entries()) {
+            const disposition = dispositions[index];
+            if (disposition?.count && !recorded.has(index)) proofs.push({ target, count: disposition.count });
+            else {
+              const problem = recorded.get(index) ?? disposition?.problem ?? variationProblem("run-receipt", { phase: "submission",
+                target: targetIdentity(target), detail: cancelled ? "Run cancelled before this image was scheduled" : "Image was not scheduled" });
+              leftovers.set(target.id, { target, problem });
+            }
+          }
+          failures.push(...(finished.problems ?? []).map(problemText));
+          countsComplete = submitted === total && proofs.reduce((sum, proof) => sum + proof.count, 0) === submitted;
         }
         else {
+         await Promise.all(inspections);
+         const runChecks = new Map([...capturedChecks].map(([id, checks]) => [id,
+           new Map([...checks].map(([identity, value]) => [identity, freeze(snapshotDraft(value))]))]));
+         const runEvidence = (id, item) => runChecks.get(id)?.get(imageIdentity(item));
          if (ticket.destination && ticket.targets.some(target => !sameOrigin(ticket.destination, target.origin))) throw problemError(variationProblem("run-unbound", { phase: "capture", target: targetIdentity(ticket.targets[0]) }));
         // Explicit narrow legacy service rigs retain their old wire contract.
         // Application installation always supplies history and rejects unbound
@@ -1060,9 +1096,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
             acknowledgement: { version: 2, runId: ticket.runId, requestId: createRunId() } };
           return { target, operations: plan.operations, request, expectedTotal: count(request, catalogue) };
         }));
-        }
-        const proofs = [];
-        for (const { target, request, expectedTotal } of operation.targetPlans) {
+         for (const { target, request, expectedTotal } of operation.targetPlans) {
           try {
             check(ticket, target);
             if ([...uploads.values()].some(receipt => !physicalMatch(receipt.origin, target.origin))) throw new Error(staleSource(target.host));
@@ -1082,7 +1116,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
               !Array.isArray(data.errors ?? []) || data.errors?.length) countsComplete = false;
             check(ticket, target);
               if (!response.ok) { throw problemError(problemFrom({ problem: data?.problem, message: data?.error ?? response.text ?? `HTTP ${response.status}` }, { code: "run-receipt", phase: "submission", target: targetIdentity(target), destination: ticket.destination?.source ?? target.host, numbers: { expected: expectedTotal } })); }
-             const proof = request.history ? acknowledgedHistoryFields(request, data) : acknowledgedFields(request, data);
+              const proof = acknowledgedFields(request, data);
              for (const error of Array.isArray(data?.errors) ? data.errors : []) failures.push(error?.problem ? problemText(problemFrom(error, { target: targetIdentity(target) })) : error?.error ?? String(error));
             if (!proof || data.total !== expectedTotal || !sameContext(context, data.acknowledgement?.context)) {
               uncertain ||= data.outcome === "uncertain-effects" || data.submitted === data.total && !data.errors?.length;
@@ -1091,12 +1125,13 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
              else proofs.push({ target, proof, count: expectedTotal });
               if (!proof || data.total !== expectedTotal) leftovers.set(target.id, { target, problem: data.errors?.find(error => error.problem)?.problem ?? variationProblem("run-receipt", { phase: "submission", target: targetIdentity(target), destination: ticket.destination?.source ?? target.host, numbers: { expected: expectedTotal }, detail: "binding, count or operation coverage mismatch" }) });
            } catch (error) { countsComplete = false; const problem = problemFrom(error, { code: "run-receipt", phase: "submission", target: targetIdentity(target), destination: ticket.destination?.source ?? target.host, numbers: { expected: expectedTotal } }); failures.push(problemText(problem)); leftovers.set(target.id, { target, problem }); }
-        }
-        if (!owns(ticket)) return { status: "stale" };
-        const complete = !uploadFailure && failures.length === 0 && proofs.length === operation.targetPlans.length && proofs.length > 0;
+         }
+         }
+         if (!owns(ticket)) return { status: "stale" };
+         const complete = !uploadFailure && !cancelled && failures.length === 0 && countsComplete && proofs.length === ticket.targets.length && proofs.length > 0;
         const eligible = complete && !leftovers.size && compatible(ticket);
         if (eligible) acceptedRevision = ticket.editRevision;
-        if (saved && operation.cohort) {
+         if (saved) {
           const newerEdits = recipe.revision() !== ticket.editRevision;
           if (newerEdits) {
             // These outcomes describe the captured setup, not the newer raw
@@ -1114,9 +1149,9 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
           }
           planKey = null;
         }
-        const summary = batch ? `submitted ${submitted}/${total} across ${ticket.targets.length} images` : `submitted ${submitted}/${total}`;
+        const summary = submissionSummary();
         const newerEdits = recipe.revision() !== ticket.editRevision;
-         const scope = variationProblem("cohort-result", { phase: "submission", newer: newerEdits, numbers: { confirmed: proofs.reduce((sum, proof) => sum + proof.count, 0), successful: proofs.length, images: ticket.targets.length, failed: leftovers.size, unknown: effects.targets.reduce((sum, target) => sum + (target.data?.effectCounts?.unknown ?? target.data?.problem?.effects?.unknown ?? (proofs.some(proof => proof.target.id === target.id) ? 0 : operation.targetPlans.find(plan => plan.target.id === target.id)?.expectedTotal ?? 0)), 0), planned: saved?.admission?.reduce((sum, target) => sum + target.count, 0) ?? operation.targetPlans.reduce((sum, plan) => sum + plan.expectedTotal, 0), remaining: newerEdits ? ticket.targets.length : selectedTargets.length } });
+          const scope = variationProblem("cohort-result", { phase: "submission", newer: newerEdits, numbers: { confirmed: finished?.effects?.confirmed ?? proofs.reduce((sum, proof) => sum + proof.count, 0), successful: proofs.length, images: ticket.targets.length, failed: leftovers.size, unknown: finished?.effects?.unknown ?? effects.targets.reduce((sum, target) => sum + (target.data?.effectCounts?.unknown ?? target.data?.problem?.effects?.unknown ?? (proofs.some(proof => proof.target.id === target.id) ? 0 : operation.targetPlans?.find(plan => plan.target.id === target.id)?.expectedTotal ?? 0)), 0), planned: saved?.admittedTotal ?? operation.targetPlans.reduce((sum, plan) => sum + plan.expectedTotal, 0), remaining: newerEdits ? ticket.targets.length : selectedTargets.length } });
          const reason = [...new Set([problemText(scope), ...failures, ...[...leftovers.values()].map(({ problem }) => problemText(problem)),
            !eligible && !newerEdits && !leftovers.size ? deciding ? "leave decision pending; your edits have been kept" : "operation context changed; your edits have been kept" : ""].filter(Boolean))].join("\n");
         show = true;
@@ -1136,7 +1171,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
           if (stop) await stop();
          if (services.history) {
             try {
-              const finished = await services.history.finish(ticket.runId, outcome?.ok ? null : outcome?.reason ?? outcome?.text ?? null);
+               finished ??= await finish(outcome?.ok ? null : outcome?.reason ?? outcome?.text ?? null);
               if (finished?.summary?.effects || finished?.effects) {
                 const effectCounts = finished.summary?.effects ?? finished.effects, previous = outcome?.summaryProblem;
                 if (previous) {
@@ -1155,7 +1190,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
            }
          }
           if (!owns(ticket)) services.history?.notice?.(ticket.runId, variationProblem("run-retired", { severity: "warning", phase: "submission", runId: ticket.runId }));
-          if (show) result = Object.freeze(outcome);
+           if (show && owns(ticket)) result = Object.freeze(outcome);
          if (owns(ticket)) running = false;
          // The automatic close starts only once the run has fully ended.
          if (closable && canClose(ticket)) timer = setTimer(() => { timer = null; if (canClose(ticket)) close(); }, 3000);

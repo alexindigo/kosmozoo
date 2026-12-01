@@ -4,6 +4,7 @@ import { makeHistoryClient } from "../client-solid/features/variations/history-c
 import { cataloguePresentation } from "../client-solid/features/variations/field-filter.js";
 import { permutationPlan, generatePermutations, automaticNaming, reproducesOriginal } from "../src/features/variations/shared.mjs";
 import { editorRig } from "./helpers/variation-editor.mjs";
+import { preparedRun, targetEffectCounts } from "./helpers/variation-history-stream.mjs";
 const conflictMessage = names => `image.png: ${names.length} destination conflicts block Run on other: ${names.join(", ")}. Choose available values below or another destination.`;
 const catalogueFailure = cause => `Could not read image.png's workflow for other: ${cause}. Your edits are kept. Retry the check or choose a reachable destination.`;
 
@@ -53,16 +54,23 @@ Deno.test("run on: value conflicts are red until resolved; node conflicts block"
   r.editor.dispose();
 });
 
-Deno.test("run on: the issued ticket captures the destination and history binds uploads/plans to it", async () => {
+Deno.test("run on: the issued ticket captures the destination and history binds preparation and dispatch to it", async () => {
   const r = rig(); r.install({});
-  let begun; const bindings = [];
-  const history = makeHistoryClient({ api: { historyBegin: body => { begun = body; }, historyPrepare: () => ({ snapshotHash: "a".repeat(64), targets: [{ graphResources: {} }], recipe: { images: {} }, admission: [{ index: 0, count: 1, problem: null }] }),
-    historyMaterialize: () => ({}), historyTarget: (_id, binding) => { bindings.push(binding); throw new Error("stop after binding"); } } });
+  let begun, prepareArgs; const bindings = [];
+  const history = makeHistoryClient({ api: { historyBegin: body => { begun = body; },
+    historyPrepare(...args) { prepareArgs = args; return preparedRun(args[0], 1, 1); },
+    historyRun(id, index, binding) {
+      bindings.push(binding);
+      return { id, targetIndex: index, manifestDigest: binding.manifestDigest, requestId: crypto.randomUUID(),
+        state: "rejected", planHash: null, effectCounts: targetEffectCounts(0, 1) };
+    } } });
   const ticket = { runId: crypto.randomUUID(), targets: [{ id: "fake:image.png", host: "fake", filename: "image.png", origin: r.origin }], snapshot: { numeric: {}, images: {}, enums: {}, texts: {}, candidates: {}, naming: {} }, destination: r.other };
   const prepared = await history.capture(ticket, new Map(), () => {});
   assertEquals(begun.destination, r.other);
-  await history.plans(ticket, prepared, () => {}).catch(() => {});
-  assertEquals(bindings[0].origin, r.other);
+  assertEquals(prepareArgs, [ticket.runId, r.origin.source, r.other.source]);
+  const result = await history.stream(ticket, prepared, new Map(), () => false, () => { throw new Error("unexpected early finish"); });
+  assertEquals(bindings, [{ destination: r.other, manifestDigest: prepared.manifestDigest }]);
+  assertEquals(result[0].data.state, "rejected");
   await history.dispose(); r.editor.dispose();
 });
 

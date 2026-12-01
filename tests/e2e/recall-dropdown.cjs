@@ -171,7 +171,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
       if (message.method !== 'Network.requestWillBeSent') return;
       const { url, method } = message.params.request, path = new URL(url).pathname;
       if (watching && path.startsWith(history)) historyRequests.push(path);
-      if (watchRun && (method === 'POST' && [history, '/api/features/variations/run'].includes(path) ||
+      if (watchRun && (method === 'POST' && (path === history || path.startsWith(`${history}/`) || path === '/api/features/variations/run') ||
         method === 'DELETE' && path.startsWith(history) && path.includes('/leases/'))) runRequests.push({ method, path });
     });
     items = few; await open(); await page.poll('document.querySelectorAll(".vh-menu [role=option]").length===3');
@@ -380,7 +380,10 @@ const clone = value => JSON.parse(JSON.stringify(value));
     await page.send('Fetch.continueRequest', { requestId: heldCleanup.requestId });
     await page.poll(`!document.querySelector('${panelBand} .btn') && ![...document.querySelectorAll('#statusStack .statuschip-message')].some(e => ${isCleanup}.test(e.textContent))`);
     watchRun = false;
-    assert.deepEqual(runRequests.filter(request => request.method === 'POST').map(request => request.path), [history, '/api/features/variations/run']);
+    const newRunPath = `${history}/${newRuns[0].id}`;
+    assert.deepEqual(runRequests.filter(request => request.method === 'POST').map(request => request.path), [
+      history, `${newRunPath}/prepare`, `${newRunPath}/targets/0/run`, `${newRunPath}/finish`,
+    ]);
     assert.deepEqual(await cleanupChips(), []);
     fs.writeFileSync(E + '/cleanup-auto-retry.json', JSON.stringify({ acceptedAt, releasedAt, noticeClearedAt: new Date().toISOString(), cleanup: { status: heldCleanup.status },
       run: { id: newRuns[0].id, outcome: newRuns[0].outcome, confirmed: newRuns[0].summary.effects.confirmed }, requests: runRequests, remainingNotices: await cleanupChips() }, null, 1));

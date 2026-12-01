@@ -619,10 +619,13 @@ function ModalBody(props) {
                problems={[...(read(editor.problems)), ...(tally().notices ?? []), ...(tally().naming?.notices ?? []), ...(destinationProblem() ? [destinationProblem()] : [])]} />
             <div class="vz-run-slot">
               <Show when={!unavailable()}><Show when={!running()} fallback={
-                <div class="vz-submitting" role="status" aria-live="polite">
-                  <span class="vz-submit-spinner" aria-hidden="true" />
-                  <SingleLineText value={`Submitting ${read(editor.submission)?.sent ?? "--"} / ${read(editor.submission)?.total ?? "--"}`} />
-                </div>
+                <>
+                  <div class="vz-submitting" role="status" aria-live="polite">
+                    <span class="vz-submit-spinner" aria-hidden="true" />
+                    <SingleLineText value={`Submitting ${read(editor.submission)?.sent ?? "--"} / ${read(editor.submission)?.total ?? "--"}`} />
+                  </div>
+                  <button class="vz-cancel-run" type="button" disabled={!read(editor.canCancelRun)} onClick={() => editor.cancelRun()}>Cancel Run</button>
+                </>
               }>
                  <button class="vz-run" disabled={!!destinationProblem() || !read(editor.canRun)} onClick={() => store.handles.invoke("variations.run")}><SingleLineText value="Run" /></button>
               </Show></Show>

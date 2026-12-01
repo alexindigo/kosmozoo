@@ -286,7 +286,7 @@ Deno.test("judgment: v7 to v8 migration adds nullable bookmark and preserves raw
     assertEquals(store.judgmentGet("h", "b.png"), { vote: "up" });
     const migrated = new Database(dbPath);
     try {
-      assertEquals(migrated.prepare("PRAGMA user_version").value()[0], 12);
+      assertEquals(migrated.prepare("PRAGMA user_version").value()[0], 13);
       const rows = migrated.prepare("SELECT * FROM entry ORDER BY name").all();
       assertEquals(rows.map(({ bookmark, output_revision, ...rest }) => rest), before);
       assertEquals(rows.map((r) => r.output_revision), [0, 0, 0]);

@@ -1,11 +1,27 @@
 // Environment-pure raw recipe declarations and resource identity. Mutable owners
 // stay in the dialog; native Files remain opaque identities at this boundary.
-import { resourceReference, resourceReferenceValue, resourceReferenceProblem, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
+import { parameterContract, parameterCurrent, resourceReference, resourceReferenceValue, resourceReferenceProblem, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
 import { templateLabels } from "./shared.mjs";
 import { isEntryLeaf } from "../../entry-path.mjs";
 import { validOrigin, sameOrigin } from "../../source-origin.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
 const recipeError = (detail, path) => problemError(variationProblem("recipe-internal", { phase: "compile", path, detail }));
+
+export function choiceValues(parameter) {
+  const values = parameterContract(parameter).choices?.values;
+  return values?.length ? values : parameter.values?.length ? parameter.values : values ?? null;
+}
+
+export function editorDomain(parameter) {
+  if (parameter.kind === "image") return "images";
+  const value = parameterCurrent(parameter), options = choiceValues(parameter);
+  if (parameter.valueKind !== "connection" && options?.length) {
+    return options.every(value => typeof value === "string") && typeof value === "string" ? "enums" : "candidates";
+  }
+  if (typeof value === "number" || typeof value === "bigint") return "numeric";
+  if (typeof value === "string") return "texts";
+  return "candidates";
+}
 
 const nativeFile = value => typeof File !== "undefined" && value instanceof File;
 export function snapshotDraft(value) {

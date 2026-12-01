@@ -32,6 +32,7 @@
     "/shared/parameters.mjs": "./src/parameters.mjs",
     "/shared/graph.mjs": "./src/graph.mjs",
     "/shared/features/variations/shared.mjs": "./src/features/variations/shared.mjs",
+    "/shared/features/variations/limits.mjs": "./src/features/variations/limits.mjs",
     "/shared/features/variations/compile.mjs": "./src/features/variations/compile.mjs",
     "/shared/features/variations/recipe-model.mjs": "./src/features/variations/recipe-model.mjs",
     "/shared/features/variations/recipe-compile.mjs": "./src/features/variations/recipe-compile.mjs",

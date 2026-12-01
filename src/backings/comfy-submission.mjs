@@ -2,6 +2,7 @@
 // the transport's body-written signal releases the next send, never a timer.
 import http from "node:http";
 import { Buffer } from "node:buffer";
+import { stringifyExactJson } from "../parameters.mjs";
 
 export function promptRequest(url, body, { signal, onSent = () => {} } = {}) {
   let sentResolve, resultResolve, finished = false;
@@ -28,7 +29,7 @@ export function promptRequest(url, body, { signal, onSent = () => {} } = {}) {
   return { sent, result };
 }
 
-export function makePromptLane(send, { signal } = {}) {
+export function makePromptLane(send, { signal, encodeBody = job => job } = {}) {
   let tail = Promise.resolve();
   return {
     submit(job, { beforeSend = () => {}, onSent, isCurrent = () => true } = {}) {
@@ -39,9 +40,10 @@ export function makePromptLane(send, { signal } = {}) {
       const result = (async () => {
         await previous;
         if (signal?.aborted || !isCurrent()) throw signal?.reason ?? new Error("Run destination changed; unsent jobs were kept");
-        await beforeSend();
+        const body = encodeBody(job);
+        await beforeSend(body);
         if (signal?.aborted || !isCurrent()) throw signal?.reason ?? new Error("Run destination changed; unsent jobs were kept");
-        const request = send(job, { signal, onSent });
+        const request = send(body, { signal, onSent });
         request.sent.then(release, () => release(false));
         return await request.result;
       })().finally(() => release(false));
@@ -57,7 +59,10 @@ export function submitPrompt(backing, job, ports = {}) {
   if (backing.submit) return backing.submit(job, ports);
   const result = Promise.resolve().then(async () => {
     if (ports.isCurrent && !ports.isCurrent()) throw new Error("Run destination changed; unsent jobs were kept");
-    await ports.beforeSend?.();
+    // No wire representation exists for an injected enqueue; retain its exact
+    // logical request as the journal input.
+    await ports.beforeSend?.(stringifyExactJson(job));
+    if (ports.isCurrent && !ports.isCurrent()) throw new Error("Run destination changed; unsent jobs were kept");
     const result = await backing.enqueue(job);
     return result;
   });

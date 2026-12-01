@@ -26,7 +26,7 @@ import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringif
 import { compileValue, compileDiscreteAxes, validateFinalGraph } from "./compile.mjs";
 import { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets,
   outputPath, stripExtension, inspectSource, projectInspection } from "./inspection.mjs";
-import { registerHistory, historyResponse } from "./history-routes.mjs";
+import { registerHistory } from "./history-routes.mjs";
 import { registerPexels } from "./pexels.mjs";
 import { inspectDestination } from "./destination.mjs";
 import { submitPrompt } from "../../backings/comfy-submission.mjs";
@@ -165,7 +165,7 @@ export function register(app) {
   app = problemRoutes(app);
   const backingFor = app.backings?.backingFor ?? defaultBackingFor;
   const pexels = registerPexels(app);
-  const history = registerHistory(app, { pexels });
+  const history = registerHistory(app, { pexels, executeTarget });
   app.route("POST", "/plan", async req => {
     try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }), { signal: req.signal })); }
     catch (error) { return exactResponse({ error: error.message, ...(error.problem ? { problem: error.problem } : {}) }, { status: error.status ?? 400 }); }
@@ -256,12 +256,8 @@ export function register(app) {
     return exactResponse(d);
   });
 
-  app.route("POST", "/run", async (req) => {
-    const invalidRequest = detail => Response.json({ error: detail, problem: variationProblem("run-request", { phase: "submission", detail }) }, { status: 400 });
-    let body;
-    try { body = await readJson(req, { parse: parseExactJson }); }
-    catch { return invalidRequest("JSON body required"); }
-
+  const invalidRequest = detail => Response.json({ error: detail, problem: variationProblem("run-request", { phase: "submission", detail }) }, { status: 400 });
+  async function executeTarget({ body, inspection, journal }) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalidRequest("JSON object required");
     const { id, host, filename, ranges, relative, imageParams, acknowledgement, context } = body;
     if (!id || !host || !filename || !ranges) {
@@ -270,7 +266,7 @@ export function register(app) {
     const sameHost = reproducesOriginal(host, context?.origin?.source);
     // Saved-plan requests execute on their engine-bound destination; direct
     // requests stay bound to the target's own source.
-    if (!validContext(context) || !body.history && context.origin.source !== host) {
+    if (!validContext(context) || !journal && context.origin.source !== host) {
       return Response.json({ error: "Version2 requires the captured source/graph context", problem: variationProblem("plan-binding", { phase: "submission", detail: "Version2 requires the captured source/graph context" }) }, { status: 400 });
     }
     if (!validRunAcknowledgement(acknowledgement) || id !== `${host}:${filename}` ||
@@ -278,7 +274,7 @@ export function register(app) {
       return Response.json({ error: "invalid or ambiguous submission acknowledgement request", problem: variationProblem("plan-binding", { phase: "submission", detail: "invalid or ambiguous submission acknowledgement request" }) }, { status: 400 });
     }
 
-    const execute = async (r, journal = null) => {
+    const r = await inspection();
     if (r.error) return Response.json(r, { status: r.status });
     const { graph, outputClasses, token, backing } = r;
     if (!outputClasses) return Response.json({ error: `ComfyUI node information is unavailable: ${r.schemaError ?? "could not identify output nodes"}; no jobs were submitted`, problem: variationProblem(r.schemaIssue?.code ?? "declarations-unavailable", { phase: "destination", target: { name: filename, source: host }, destination: context.origin.source, detail: r.schemaError, ...r.schemaIssue }) }, { status: 502 });
@@ -394,12 +390,17 @@ export function register(app) {
       };
       const selections = Object.fromEntries(["ranges", "imageParams"].map(channel => [channel,
         [...appliedPlan[channel], ...axes.excluded[channel].filter(id => !Object.hasOwn(perm, id))]]));
-      prepared.push({ index, perm, mutated, applied: appliedPlan, selections, naming });
+      const outputNames = namingWrites.map(nodeId => ({ nodeId, value: mutated[nodeId].inputs.filename_prefix }));
+      prepared.push({ index, perm, mutated, applied: appliedPlan, selections, naming, outputNames });
     }
     // All final prompts and their exact write coverage are prepared before the
     // first irreversible enqueue. A failure in a later tuple cannot leak jobs.
     const responses = [];
-    for (const { index, perm, mutated, applied, selections, naming } of prepared) {
+    let issueFailure;
+    try {
+      await journal?.beforeSends({ operations: effectivePlan.operations,
+        acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context }, total: prepared.length });
+    for (const { index, perm, mutated, applied, selections, naming, outputNames } of prepared) {
       if (!app.backings.isCurrent(token)) {
         retired = true; errors.push({ permutation: perm, error: "source changed; remaining jobs were not submitted", problem: variationProblem("dispatch-retired", { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source, stage: "during" }) }); break;
       }
@@ -407,14 +408,16 @@ export function register(app) {
         prompt: mutated,
         extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) },
       };
-      const request = journal ? journal.submit(job, index) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
+      const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
       responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
       await request.sent;
     }
+    } catch (error) { issueFailure = error; }
+    finally { journal?.sendsDone(); }
     const results = await Promise.all(responses);
     // Drain every admitted request before propagating an internal journal error.
     // A failed durable write must never become an ordinary upstream rejection.
-    const failure = results.find(result => result.error);
+    const failure = issueFailure ? { error: issueFailure } : results.find(result => result.error);
     const counts = effectCounts(results.map(({ res, error }) => ({ state: error ? "unknown" : res.acceptance === "confirmed" ? "confirmed" : res.acceptance === "partial" ? "partial" : res.acceptance === "uncertain" || res.failure?.kind === "transport" || res.status >= 500 ? "unknown" : "rejected", sent: res?.sent === true })), permutations.length);
     if (results.some(({ res }) => res?.sent === undefined)) counts.sent = null;
     if (failure) {
@@ -439,17 +442,17 @@ export function register(app) {
 
     if (errors.length) console.error(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}, ${errors.length} failed`);
     else console.log(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}`);
-    return exactResponse({ submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations,
+    const result = { submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations,
       outcome: retired ? "retired" : uncertain ? "uncertain-effects" : errors.length ? submitted ? "partial-effects" : "rejected" : "accepted-plan",
       acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context, accepted },
-    });
     };
-    if (body.history) {
-      try {
-        const result = await history.dispatch(body, execute);
-        return historyResponse(result.data, result.status);
-      } catch (error) { return historyResponse({ error: error.message, problem: problemFrom(error, { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source }) }, error.status ?? 500); }
-    }
-    return execute(await inspect(host, filename, context));
+    return journal ? result : exactResponse(result);
+  }
+  app.route("POST", "/run", async req => {
+    let body;
+    try { body = await readJson(req, { parse: parseExactJson }); }
+    catch { return invalidRequest("JSON body required"); }
+    if (body && Object.hasOwn(body, "history")) return invalidRequest("Saved Runs use the history target run endpoint");
+    return executeTarget({ body, inspection: () => inspect(body.host, body.filename, body.context) });
   });
 }

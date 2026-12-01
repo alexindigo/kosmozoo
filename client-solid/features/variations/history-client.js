@@ -3,11 +3,62 @@
 import { encodeHistoryRecipe } from "/shared/features/variations/history-codec.mjs";
 import { sameDraft } from "/shared/features/variations/recipe-model.mjs";
 import { variationProblem, problemFrom, problemError, problemText } from "/shared/features/variations/problems.mjs";
+import { sameJsonValue } from "/shared/parameters.mjs";
+import { makeRunProofFold, matchesRunAcknowledgement, runOperationFields } from "/shared/features/variations/shared.mjs";
+import { MAX_JOBS_PER_IMAGE, VARIATION_TARGET_SLOTS } from "/shared/features/variations/limits.mjs";
 
 // Transport failures keep their HTTP status beside the server's reason.
 const withStatus = error => error?.problem || !error?.status || String(error.detail ?? "").includes(`HTTP ${error.status}`) ? error
   : { message: `${error.detail || error.message} (HTTP ${error.status})` };
 const cleanupProblem = variationProblem("history-cleanup", { phase: "cleanup", severity: "warning" });
+const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const natural = value => Number.isSafeInteger(value) && value >= 0;
+const targetIdentity = (target, index) => ({ index, name: target.filename, source: target.host });
+
+// A proof may report a target-local missing relative numeric axis, but cannot
+// otherwise choose which fields to prove. Both entries of that axis must agree.
+function proofCoverage(ticket, operations) {
+  if (!Array.isArray(operations)) return null;
+  const entries = new Map(operations.map(item => [item?.id, item]));
+  if (entries.size !== operations.length) return null;
+  const check = (channel, parameter, disposition) => {
+    const id = `${channel}:${parameter}`, operation = entries.get(id);
+    entries.delete(id);
+    return sameJsonValue(operation, { id, channel, parameter, disposition });
+  };
+  const ranges = [], imageParams = [];
+  const axis = (domain, channel, selections, fields) => {
+    for (const [parameter, { values: { enabled } }] of Object.entries(ticket.snapshot[domain])) {
+      const absent = domain === "numeric" && ticket.cohortMode === "bulk" && enabled &&
+        entries.get(`${selections}:${parameter}`)?.disposition === "absent-relative-numeric";
+      const disposition = absent ? "absent-relative-numeric" : enabled ? "apply" : "off";
+      if (!check(selections, parameter, disposition) || enabled && !check(channel, parameter, disposition)) return false;
+      if (!absent) fields.push([parameter, { enabled, values: enabled ? [null] : [] }]);
+    }
+    return true;
+  };
+  if (!axis("numeric", "ranges", "rangeSelections", ranges) ||
+      !["images", "enums", "texts", "candidates"].every(domain => axis(domain, "imageParams", "imageSelections", imageParams)) ||
+      !["prefix", "suffix"].every(key => check("naming", key, "apply")) || entries.size) return null;
+  return runOperationFields({ ranges: Object.fromEntries(ranges), imageParams: Object.fromEntries(imageParams) });
+}
+
+async function verifyTarget(api, ticket, target, index, binding, result, sourceContext, signal) {
+  const count = result.effectCounts.confirmed, handle = result.proofHandle;
+  if (!natural(count) || count < 1 || count > MAX_JOBS_PER_IMAGE || handle !== result.requestId || result.problem ||
+      ["partial", "unknown", "unsent"].some(key => result.effectCounts[key] !== 0) || result.effectCounts.sent !== count) return null;
+  const proof = { manifestDigest: binding.manifestDigest, handle };
+  const header = await api.historyProof(ticket.runId, index, proof, undefined, signal);
+  if (!header || ["id", "targetIndex", "manifestDigest", "requestId", "planHash"].some(key => header[key] !== result[key]) || header.total !== count) return null;
+  const expected = proofCoverage(ticket, header.operations), ack = header.acknowledgement;
+  const request = { id: target.id, host: target.host, filename: target.filename,
+    context: { origin: binding.destination, graphHash: sourceContext?.graphHash ?? ack?.context?.graphHash },
+    acknowledgement: { version: 2, runId: ticket.runId, requestId: result.requestId } };
+  if (!expected || !matchesRunAcknowledgement(request, ack, true)) return null;
+  const fold = makeRunProofFold(expected, count);
+  for (let job = 0; job < count; job++) if (!fold.add(await api.historyProof(ticket.runId, index, proof, job, signal), job)) return null;
+  return fold.fields() ? count : null;
+}
 export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () => {}, notifyCleanup = () => {} }) {
   let alive = true, generation = 0, reading = null, interests = 0, nextCursor = null;
   let items = [], error = "", loaded = false;
@@ -96,10 +147,9 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     },
     async progress(id, signal) {
       if (!alive || removed.has(id)) throw new Error("History entry unavailable");
-      // Submission observes live journal facts, never the immutable detail cache.
-      const record = await api.historyDetail(id, signal);
+      const value = await api.historyProgress(id, signal);
       if (!alive || removed.has(id) || signal?.aborted) throw new Error("History entry unavailable");
-      return record.submission;
+      return value;
     },
     async open(id) {
       if (!alive || removed.has(id)) throw new Error("History entry unavailable");
@@ -167,33 +217,52 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
       if (failed) { const error = failed.reason; if (error.problem) error.problem = variationProblem(error.problem.code, { ...error.problem, numbers: { ...error.problem.numbers, saved: completed, total: files.length } }); throw error; }
       const prepared = await api.historyPrepare(ticket.runId, targets[0]?.host, ticket.destination?.source);
       for (const target of targets) check(target);
+      if (prepared?.id !== ticket.runId || !hash(prepared.manifestDigest) || prepared.targetCount !== targets.length || !natural(prepared.admittedTotal) ||
+        prepared.admittedTotal > targets.length * MAX_JOBS_PER_IMAGE || prepared.captureState !== "complete") throw problemError(variationProblem("history-admission-reply", {
+        runId: ticket.runId, numbers: { received: prepared?.targetCount ?? 0, expected: targets.length }, detail: "Saved Run admission unavailable" }));
       return prepared;
     },
-    async plans(ticket, prepared, check) {
-      const plans = [], leftovers = [];
-      if (!Array.isArray(prepared.admission) || prepared.admission.length !== ticket.targets.length) throw problemError(variationProblem("history-admission-reply", { runId: ticket.runId, numbers: { received: prepared.admission?.length ?? 0, expected: ticket.targets.length }, detail: "Saved cohort admission unavailable" }));
-      for (const [targetIndex, target] of ticket.targets.entries()) {
-        const admission = prepared.admission[targetIndex];
-        if (admission.index !== targetIndex) throw problemError(variationProblem("history-admission-reply", { runId: ticket.runId, target: { index: targetIndex, name: target.filename, source: target.host }, numbers: { received: prepared.admission.length, expected: ticket.targets.length }, detail: `Saved cohort admission mismatch at target ${targetIndex}: received ${admission.index}` }));
-        if (admission.problem || admission.count <= 0) { leftovers.push({ target, problem: admission.problem ?? { code: "no-work", message: "No work for this image." } }); continue; }
-        try {
-        check(target);
-        // Uploads and planning bind to where the Run executes, not where the image came from.
-        const binding = { targetIndex, origin: ticket.destination ?? target.origin, snapshotHash: prepared.snapshotHash };
-        const saved = prepared.targets[targetIndex], resources = new Set(Object.values(saved.graphResources));
-        for (const entry of Object.values(prepared.recipe.images)) if (entry.values.enabled) for (const item of entry.values.items) {
-          resources.add(item.kind === "target" ? `target-${targetIndex}` : item.resourceId);
+    async stream(ticket, prepared, contexts, stop, finish) {
+      const outcomes = [], controller = new AbortController();
+      let next = 0, fenced = false;
+      await Promise.all(Array.from({ length: Math.min(VARIATION_TARGET_SLOTS, prepared.targetCount) }, async () => {
+        while (next < prepared.targetCount && !fenced && !stop()) {
+          const index = next++, target = ticket.targets[index];
+          const binding = { manifestDigest: prepared.manifestDigest, destination: ticket.destination ?? target.origin };
+          const where = { phase: "submission", runId: ticket.runId, target: targetIdentity(target, index), destination: binding.destination.source };
+          const receipt = detail => variationProblem("run-receipt", { ...where, detail });
+          let result;
+          try {
+            result = await api.historyRun(ticket.runId, index, binding, target.host, controller.signal);
+            if (!result || result.id !== ticket.runId || result.targetIndex !== index || result.manifestDigest !== binding.manifestDigest ||
+              typeof result.requestId !== "string" || !result.requestId || !["confirmed", "partial", "uncertain", "rejected"].includes(result.state) ||
+              !["sent", "confirmed", "partial", "unknown", "unsent"].every(key => natural(result.effectCounts?.[key])) ||
+              result.planHash !== null && !hash(result.planHash)) throw problemError(receipt("target correlation mismatch"));
+          }
+          catch (error) {
+            const excluded = error.problem?.code === "history-admission" && error.problem?.state === "not-admitted";
+            const problem = problemFrom(withStatus(error), { ...where, code: error.status ? "run-receipt" : "run-response-lost" });
+            outcomes[index] = { target, problem, uncertain: !error.status };
+            // A missing admission can leave later requests parked. Fence before
+            // waiting for them, never resend an effect, and keep draining those
+            // the server already admitted. Only known zero-job rows aren't in
+            // the engine's admission order.
+            if (!excluded && !fenced) {
+              fenced = true;
+              void finish(problemText(problem)).catch(() => controller.abort());
+            }
+            continue;
+          }
+          const outcome = outcomes[index] = { target, data: result, uncertain: result.state === "uncertain" };
+          if (result.state !== "confirmed") outcome.problem = result.problem ? problemFrom(result.problem, where) : receipt(`target ${result.state}`);
+          else try {
+            const count = hash(result.planHash) && await verifyTarget(api, ticket, target, index, binding, result, contexts.get(target.id) ?? target.context, controller.signal);
+            if (count) outcome.count = count;
+            else outcome.problem = receipt("binding, count or operation coverage mismatch");
+          } catch (error) { outcome.problem = problemFrom(error, { ...where, code: "run-receipt" }); }
         }
-        for (const resourceId of resources) { check(target); await api.historyMaterialize(ticket.runId, { ...binding, resourceId }); }
-        check(target);
-        const plan = await api.historyTarget(ticket.runId, binding);
-        check(target);
-        if (plan.request?.history?.id !== ticket.runId || plan.request.history.snapshotHash !== prepared.snapshotHash ||
-          plan.request.history.targetIndex !== targetIndex || plan.planHash !== plan.request.history.planHash) throw problemError(variationProblem("history-binding", { runId: ticket.runId, target: { index: targetIndex, name: target.filename, source: target.host }, operation: "prepared plan", expected: `${ticket.runId}/${targetIndex}/${prepared.snapshotHash}`, actual: `${plan.request?.history?.id}/${plan.request?.history?.targetIndex}/${plan.request?.history?.snapshotHash}`, detail: "Saved target plan binding unavailable (Run ID, target index, snapshot or plan hash)" }));
-        plans.push({ ...plan, target });
-        } catch (error) { leftovers.push({ target, problem: problemFrom(error, { phase: "preparation", runId: ticket.runId, target: { index: targetIndex, name: target.filename, source: target.host } }) }); }
-      }
-      return { plans, leftovers };
+      }));
+      return outcomes;
     },
     async finish(id, message) {
       let result;

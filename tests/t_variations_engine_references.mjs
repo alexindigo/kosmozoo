@@ -65,18 +65,19 @@ Deno.test("engine references: 20 source/root resources archive cache-first, uplo
     const cachedReads = hosts[1].reads.length;
     await call("POST", "/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources, destination });
     const prepared = await call("POST", `/history/${runId}/prepare`);
-    assertEquals(prepared.resources.filter(r => r.source === "foreign" && r.hash).length, 20);
+    const detail = await call("GET", `/history/${runId}`);
+    assertEquals(detail.resources.filter(r => r.source === "foreign" && r.hash).length, 20);
     assertEquals(hosts[1].reads.length - cachedReads, 19, "all foreign resources read once, cached one reused");
-    const active = prepared.recipe.images["load.image"].values.items.map(item => item.resourceId);
-    const receipts = [];
-    for (const resourceId of [...Object.values(prepared.targets[0].graphResources), ...active]) receipts.push(await call("POST", `/history/${runId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: destination, snapshotHash: prepared.snapshotHash }));
+    const active = detail.recipe.images["load.image"].values.items.map(item => item.resourceId);
+    const result = await call("POST", `/history/${runId}/targets/0/run`, { destination, manifestDigest: prepared.manifestDigest });
+    assertEquals(result.effectCounts.confirmed, 20);
     assertEquals(hosts[0].uploads.length + hosts[1].uploads.length, 0);
-    for (const [i, receipt] of receipts.slice(1).entries()) {
+    for (const [i, resourceId] of active.entries()) {
+      const receipt = parseExactJson(engine.ctx.store.variationLogEffect(runId, 0, `upload-${resourceId}`).result_json);
       assertEquals(receipt.origin, destination);
       assertEquals(hosts[2].inputs.get(receipt.value), (selected[i].root === "input" ? hosts[1].inputs : hosts[1].outputs).get(`dir/pick-${i}.png`));
+      assertEquals(hosts[2].jobs[i].prompt.load.inputs.image, receipt.value);
     }
-    const ready = await call("POST", `/history/${runId}/prepare-target`, { targetIndex: 0, origin: destination, snapshotHash: prepared.snapshotHash });
-    const result = await call("POST", "/run", ready.request); assertEquals(result.submitted, 20);
     assertEquals(hosts[2].jobs.length, 20);
     assert(hosts[2].jobs.every(job => hosts[2].inputs.has(job.prompt.load.inputs.image)));
     const reopened = await call("POST", `/history/${runId}/open`);
@@ -102,10 +103,12 @@ Deno.test("engine references: 20 source/root resources archive cache-first, uplo
     const photo = encodeHistoryRecipe(recipe.capture(), photoId); assertEquals(photo.files.size, 0);
     await call("POST", "/history", { runId: photoId, format: 1, cohortMode: "single", targets: [target], recipe: photo.recipe, resources: photo.resources, destination });
     const photoArchive = await call("POST", `/history/${photoId}/prepare`);
-    const acquiredPhoto = photoArchive.resources.find(r => r.kind === "pexels");
+    const acquiredPhoto = (await call("GET", `/history/${photoId}`)).resources.find(r => r.kind === "pexels");
     assertEquals(acquiredPhoto.name, "pexels-42.png"); assert(acquiredPhoto.hash);
-    const photoReceipt = await call("POST", `/history/${photoId}/uploads/0-${acquiredPhoto.id}`, { targetIndex: 0, resourceId: acquiredPhoto.id, origin: destination, snapshotHash: photoArchive.snapshotHash });
+    assertEquals((await call("POST", `/history/${photoId}/targets/0/run`, { destination, manifestDigest: photoArchive.manifestDigest })).effectCounts.confirmed, 1);
+    const photoReceipt = parseExactJson(engine.ctx.store.variationLogEffect(photoId, 0, `upload-${acquiredPhoto.id}`).result_json);
     assertEquals(hosts[2].inputs.get(photoReceipt.value), original);
+    assertEquals(hosts[2].jobs.at(-1).prompt.load.inputs.image, photoReceipt.value);
     // A forged/stale source never falls back to the first target's source.
     const staleId = crypto.randomUUID(); recipe.write("images", "load.image", "items", [sourceImage({ ...foreign, incarnation: "retired" }, "dir/pick-0.png", "input")]);
     const stale = encodeHistoryRecipe(recipe.capture(), staleId);

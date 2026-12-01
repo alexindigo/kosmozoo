@@ -534,30 +534,41 @@ that countdown restores the last submitted cohort with its queued outcomes, so
 new unsent edits still have subjects. It never restores targets for an unchanged
 draft or re-adds queued siblings to a nonempty leftover cohort.
 
-#### Durable Variations snapshots
+#### Durable Variations runs
 
-The engine owns version1 raw recipe snapshots, original target graphs/pixels and
-declared image inputs independently of ordinary cache and mutable source names.
-The original v2 Run context and acknowledgement shape remain unchanged. Optional
-`history:{id,snapshotHash,targetIndex,planHash}` binds a Run to a sealed engine
-snapshot and the engine-prepared request. A correlated response echoes `history`
-outside the acknowledgement. Legacy Run requests remain compatible.
+The engine records one raw recipe per run, ordered target facts, archive
+membership, admission and durable effect evidence. Original graphs and image
+inputs are recovered from the run's archive, not from mutable source names or
+ordinary cache. New history execution binds each request to the sealed manifest
+digest, target index and captured destination. The independent v2 `/run` proof
+contract remains available for non-history callers; it is not the history
+execution transport.
 
 | # | Variations route | Method | Contract |
 |---|---|---|---|
 | 1 | `/history` | GET | Newest-first summary pages, `limit`1-100 (default50), opaque `before` cursor; format, independent revision, items and nextCursor. Lists never load full graphs/image sets. |
 | 2 | `/history` | POST | Begin `{runId,format:1,cohortMode,targets,recipe,resources}` before resource acquisition/effects. Same validated capture is idempotent; conflicting reuse is409. Raw incomplete editor strings remain data. |
 | 3 | `/history/<id>/resources/<resourceId>` | PUT | Octet-stream bytes for a reserved browser image occurrence. The engine hashes them; repeated changed bytes conflict. |
-| 4 | `/history/<id>/prepare` | POST | Archive ordered targets/declared graph inputs/raw selected and dormant image items, seal the immutable snapshot and record per-target `admission`. Invalid edits return rejected admission/problems; missing bytes fail the archive barrier. Neither authorizes effects for those targets. |
-| 5 | `/history/<id>` | GET | Detail/raw recipe, target facts and resource manifest; incomplete attempts explicitly report their archive state. |
-| 6 | `/history/<id>/open` | POST | Acquire an editor lease, return original data and fresh matched-source contexts; missing/offline sources preserve inspection without retargeting. |
+| 4 | `/history/<id>/prepare` | POST | Archive ordered targets and declared image inputs, including selected and dormant items; seal the manifest and return its digest and ordered admission. Invalid edits reject the affected targets; missing archive bytes fail the barrier before execution. |
+| 5 | `/history/<id>` | GET | Project saved recipe, target/resource facts, archive state and durable outcome/effect facts. Lists are separate and do not load this detail. |
+| 6 | `/history/<id>/open` | POST | Acquire an editor lease and return the raw recipe, ordered target and archive facts, and target zero's catalogue or a restore-only view with an unavailable reason. Missing/offline sources do not retarget the run. |
 | 7 | `/history/<id>/leases/<leaseId>` | DELETE | Release a draft pin without deleting another run's resources. |
 | 8 | `/history/<id>/resources/<resourceId>/bytes?lease=<id>` | GET | Hash-verified member bytes; the shared ETag/range/sandbox/nosniff response owner. A valid retained lease can read a deleted row's resources. |
-| 9 | `/history/<id>/uploads/<targetIndex>-<resourceId>` | POST | Materialize an active target requirement from archived bytes with `{targetIndex,resourceId,origin,snapshotHash}`. Reuse a named resource only after a fresh matching hash; otherwise use the existing backing upload/collision receipt. |
-| 10 | `/history/<id>/prepare-target` | POST | Same target/origin/snapshot binding; compile actual resource receipts to one stable requestId/planHash/expectedTotal and final v2 request. The graph remains engine-private. |
-| 11 | `/history/<id>/finish` | POST | Record a client error/end observation; outcome/counts derive from durable engine effects, never caller-invented success. |
-| 12 | `/history/<id>` | DELETE | Idempotent tombstone from history, retaining open-draft/admitted-work pins. Never deletes source images, jobs or judgments. |
-| 13 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. One engine-wide pool bounds inspection and counting across requests. The reply keeps ordered counts, problems, notices and optional burn evidence, not graphs or catalogues. No archive, history row, upload or enqueue. |
+| 9 | `/history/<id>/catalogue` | GET | With `lease`, `target` and `destination`, inspect saved target data for the selected destination without dispatching. For target zero, return 409 if current declarations do not describe the captured editor rows. |
+| 10 | `/history/<id>/targets/<index>/run` | POST | `{manifestDigest,destination}`. The engine acquires resources, compiles and sends this target from archived facts; it returns correlated outcome and a proof handle, not prompts. |
+| 11 | `/history/<id>/targets/<index>/proof` | GET | With `manifestDigest`, `handle`, optional `job` and `offset`, read bounded binary evidence. `X-Kosmozoo-Next-Offset` continues the read; no header means end. |
+| 12 | `/history/<id>/progress` | GET | Read `{sent,total}` without loading run detail. |
+| 13 | `/history/<id>/finish` | POST | Record a client error/end observation; outcome and counts derive from durable engine effects. |
+| 14 | `/history/<id>` | DELETE | Idempotent tombstone, retaining open-draft/admitted-work pins. Never deletes source images, jobs or judgments. |
+| 15 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. One engine-wide pool bounds inspection and counting across requests. The reply keeps ordered counts, problems, notices and optional burn evidence, not graphs or catalogues. No archive, history row, upload or enqueue. |
+
+Recall uses the original source's current node definitions when they describe
+the captured editor rows. If that source is missing, its address changed, it is
+unreachable, or a required declaration is missing or incompatible, target zero's
+archived graph and raw recipe supply a restore-only view of the saved values.
+This view supplies no executable declarations. Run stays blocked until a usable
+destination catalogue is available; an incompatible destination cannot replace
+the restored view. Normal log recall does not read legacy snapshots.
 
 List items add `summary.destinationSources`: the captured explicit Run destination's
 name, or distinct captured target-origin names in cohort order for legacy Runs.
@@ -568,10 +579,15 @@ Every upload/permutation has a durable admission claim before its external call.
 Duplicate requests return stored evidence or pending/uncertain, never redispatch.
 An interrupted started effect becomes uncertain at restart; unfinished captures
 become interrupted. Neither automatically resumes. Submitted means queue acceptance,
-not generation completion. Completed snapshot data is immutable; only outcome
-evidence changes. New Runs have new IDs. Archive failure prohibits effects.
+not generation completion. Sealed capture data is immutable; outcome evidence
+changes independently. New Runs have new IDs. Archive failure prohibits effects.
 
-The editor dispatches admitted targets sequentially in batch-strip order. Each
+The browser sends the shared capture once and streams admitted target commands
+in order, with bounded overlap for replies and proof. Stop submitting or editor
+disposal fences unsent commands; it does not undo work already sent. The engine
+loads only the target being processed, preflights its exact operation coverage,
+and generates prompts incrementally rather than retaining a cohort of graphs or
+prompts. Each
 destination's existing address binding owns one prompt submission lane; within
 each target, generated permutations enter it in order. The lane durably claims
 each job before its HTTP call and advances only on `ClientRequest`'s `finish`
@@ -581,19 +597,19 @@ from sending. This is not a ComfyUI queue-number guarantee: rare upstream
 reordering after body receipt is accepted. Destination retirement aborts transport
 and refuses queued, unsent work; interrupted effects never replay automatically.
 
-Saved-run detail exposes `submission: {sent,total}` from permutation journal
-evidence and saved cohort admission. `sent` records actual request-body completion,
+Run progress projects `{sent,total}` from permutation journal evidence and saved
+cohort admission. `sent` records actual request-body completion,
 not queue acceptance; pending responses may already count as sent. The dialog
 reads that live record every 500 ms during its owned Run, aborting and fencing
 reads/timers on completion or disposal. Run's existing sidebar slot shows a spinner
 and one-line `Submitting <sent> / <total>` without shifting the layout; unavailable
 read facts display `--`, never invented progress. Terminal results and leftovers
-keep their existing acceptance/adoption behavior. No new database table is added.
+keep their existing acceptance/adoption behavior.
 
 Named-resource proof uses opt-in `Ingest.ensure(...,{fresh:true})`: fresh flights
 cannot join cache-hit flights but share the same source fences, four-read address
 gate and ingestion pipeline. Ordinary callers stay cache-first. Saved target graphs
-come only from engine snapshot membership, never arbitrary client graphs or today's
+come only from engine archive membership, never arbitrary client graphs or today's
 replacement filename. Fresh authority cannot silently retarget an old opening.
 
 Plugin routes mount under `/api/plugins/<name><path>`:
@@ -2355,6 +2371,16 @@ already assigned values. Every open (after the legacy fold) assigns a UUID to an
 row still without one, e.g. a source added by an older engine on a schema-11
 database. New explicit and placeholder inserts supply a UUID;
 `INSERT OR IGNORE` preserves an existing registration unchanged.
+
+Schema 13 adds `variation_run_log` and `variation_target`. Store owns the run
+header, shared raw recipe and digest, ordered target records, and manifest/effect
+correlation. It reuses asset membership, effect claims and editor/execution pins;
+new runs do not write legacy snapshot BLOBs. Startup converts eligible sealed
+legacy captures one at a time, atomically publishing each run's header and target
+records without rewriting its original data or replaying effects. A completed
+conversion is idempotent; unconvertible legacy captures use the original BLOB
+only for recall, not history execution. The previous engine can still list its
+pre-upgrade rows; new-layout runs are not visible to it.
 
 Durable bytes live under `<state>/archives/<ab>/<hash>`, distinct from ordinary
 cache. The context injects one hash-locked archive capability. Atomic byte writes

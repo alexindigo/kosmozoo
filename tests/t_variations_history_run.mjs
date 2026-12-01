@@ -8,6 +8,7 @@ import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mj
 import { parameterCurrent, parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
 import { snapshotDraft } from "../src/features/variations/recipe-model.mjs";
 import { isEntryPath } from "../src/entry-path.mjs";
+import { sha256 } from "../src/cache.mjs";
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
 Deno.test("history list projects only captured destination names, including old pages without live sources", async () => {
@@ -50,8 +51,9 @@ Deno.test("history list projects only captured destination names, including old 
 });
 
 Deno.test("history HTTP: newline text variations queue only addressable prefixes and retain exact values", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "kz-safe-names-" }), jobs = [];
-  const graph = { text: { class_type: "Text", inputs: { value: "original" } },
+  const dir = await Deno.makeTempDir({ prefix: "kz-safe-names-" }), jobs = [], bodies = [];
+  const wideKey = "p".repeat(34000);
+  const graph = { text: { class_type: "Text", is_changed: ["old fingerprint"], inputs: { value: { __value__: "original" }, [wideKey]: "kept" } },
     save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["text", 0] } } };
   const png = testPng(10, 10, undefined, graph);
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
@@ -59,7 +61,8 @@ Deno.test("history HTTP: newline text variations queue only addressable prefixes
     if (url.pathname === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
     if (url.pathname === "/api/view") return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
     if (url.pathname === "/api/prompt") {
-      jobs.push(parseExactJson(await req.text()));
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      bodies.push(bytes); jobs.push(parseExactJson(new TextDecoder().decode(bytes)));
       return Response.json({ prompt_id: `safe-${jobs.length}`, node_errors: {} });
     }
     return new Response(null, { status: 404 });
@@ -80,16 +83,44 @@ Deno.test("history HTTP: newline text variations queue only addressable prefixes
     recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
     recipe.seed("texts", "text.value", probe.parameters.find(p => p.id === "text.value"),
       { enabled: true, text: "\n{{place}}\r\nwith zero bulk.\n", tpl: { place: "Chedi Daan;Temple" } });
+    const wide = probe.parameters.find(p => p.key === wideKey);
+    recipe.seed("texts", wide.id, wide, { enabled: false, text: "kept", tpl: {} });
     const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
     const target = { id: "fake:source_00001_.png", host: "fake", filename: "source_00001_.png", origin: probe.context.origin, context: probe.context };
     assertEquals((await call("POST", "/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources })).status, 200);
     const prepared = await call("POST", `/history/${runId}/prepare`);
     assertEquals(prepared.status, 200, stringifyExactJson(prepared));
-    const plan = await call("POST", `/history/${runId}/prepare-target`, { targetIndex: 0, origin: target.origin, snapshotHash: prepared.data.snapshotHash });
-    assertEquals(plan.status, 200, stringifyExactJson(plan));
-    const result = await call("POST", "/run", plan.data.request);
-    assertEquals(result.status, 200, stringifyExactJson(result)); assertEquals(result.data.submitted, 2);
+    const result = await call("POST", `/history/${runId}/targets/0/run`, { destination: target.origin, manifestDigest: prepared.data.manifestDigest });
+    assertEquals(result.status, 200, stringifyExactJson(result));
+    assertEquals(result.data.effectCounts, { sent: 2, confirmed: 2, partial: 0, unknown: 0, unsent: 0 });
     assertEquals(jobs.length, 2);
+    const proofPath = `/api/features/variations/history/${runId}/targets/0/proof`;
+    const page = (query = {}, path = proofPath) => engine.router.handle(new Request(`http://localhost${path}?${new URLSearchParams({
+      manifestDigest: prepared.data.manifestDigest, handle: result.data.proofHandle, ...query,
+    })}`));
+    const chunks = [], decoder = new TextDecoder("utf-8", { fatal: true });
+    let offset = 0;
+    do {
+      const response = await page({ offset });
+      assertEquals(response.status, 200);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const next = response.headers.get("X-Kosmozoo-Next-Offset");
+      assert(bytes.length <= 64 * 1024);
+      if (next !== null) assertEquals([bytes.length, Number(next)], [64 * 1024, offset + bytes.length]);
+      chunks.push(decoder.decode(bytes, { stream: next !== null }));
+      offset = next === null ? 0 : Number(next);
+    } while (offset);
+    assert(chunks.length >= 2, "large exact proof must cross the byte page boundary");
+    const header = parseExactJson(chunks.join(""));
+    assertEquals(header.planHash, result.data.planHash);
+    assertEquals(header.acknowledgement, { version: 2, runId, requestId: result.data.requestId, target: { id: target.id, host: target.host, filename: target.filename }, context: probe.context });
+    assertEquals(header.operations.map(op => [op.id.replace(wide.id, "<wide>"), op.disposition]), [["imageSelections:<wide>", "off"], ["imageSelections:text.value", "apply"],
+      ["imageParams:text.value", "apply"], ["naming:prefix", "apply"], ["naming:suffix", "apply"]]);
+    for (const [query, expected, path] of [[{ manifestDigest: "0".repeat(64) }, 409], [{ handle: crypto.randomUUID() }, 409],
+      [{ job: 2 }, 409], [{ offset: -1 }, 400], [{ offset: 1_000_000 }, 410], [{}, 410, proofPath.replace("/0/", "/1/")]]) {
+      const refused = await page(query, path);
+      assertEquals(refused.status, expected, await refused.text());
+    }
     for (const [index, place] of ["Chedi Daan", "Temple"].entries()) {
       const job = jobs[index];
       assert(isEntryPath(job.prompt.save.inputs.filename_prefix));
@@ -97,7 +128,17 @@ Deno.test("history HTTP: newline text variations queue only addressable prefixes
       const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))), byte => byte.toString(16).padStart(2, "0")).join("").slice(0, 6);
       assertEquals(job.prompt.save.inputs.filename_prefix, `source_00001__${place === "Chedi Daan" ? "Chedi_Daan" : "Temple_wit"}~${digest}`);
       assertEquals(job.prompt.text.inputs.value, value);
+      assert(!Object.hasOwn(job.prompt.text, "is_changed"));
       assertEquals(job.extra_data.extra_pnginfo.kz.params["text.value"], job.prompt.text.inputs.value);
+      const effect = engine.ctx.store.variationLogEffect(runId, 0, `job-${index}`);
+      assertEquals(effect.request_hash, await sha256(bodies[index]));
+      assertEquals(parseExactJson(effect.request_json).outputNames, [{ nodeId: "save", value: job.prompt.save.inputs.filename_prefix }]);
+      const accepted = await page({ job: index });
+      assertEquals(accepted.status, 200);
+      const proof = parseExactJson(await accepted.text());
+      assertEquals({ ...proof, selections: { ...proof.selections, imageParams: proof.selections.imageParams.map(id => id === wide.id ? "<wide>" : id) } },
+        { index, promptId: `safe-${index + 1}`, applied: { ranges: [], imageParams: ["text.value"] },
+          selections: { ranges: [], imageParams: ["text.value", "<wide>"] }, naming: ["prefix", "suffix"] });
     }
   } finally { await engine.close(); await fake.shutdown(); }
 });
@@ -142,10 +183,10 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       return Response.json({ name, type: "input", subfolder: "" });
     }
     if (url.pathname === "/api/prompt") {
-      jobs.push(await req.text());
+      jobs.push(await req.text()); const index = jobs.length;
       const gate = promptGates.shift();
       if (gate) { gate.entered.resolve(); await gate.release.promise; }
-      return Response.json(acceptance === "uncertain" ? {} : { prompt_id: `job-${jobs.length}`, node_errors: acceptance === "partial" ? { save: { errors: ["fixture"] } } : {} });
+      return Response.json(acceptance === "uncertain" || gate?.uncertain ? {} : { prompt_id: `job-${index}`, node_errors: acceptance === "partial" ? { save: { errors: ["fixture"] } } : {} });
     }
     return new Response(null, { status: 404 });
   });
@@ -158,14 +199,7 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     }));
     return { status: response.status, data: parseExactJson(await response.text()) };
   };
-  const materialize = async detail => {
-    const target = detail.targets[0], captured = engine.ctx.store.variationGet(detail.id), origin = parseExactJson(captured.targets_json)[0].origin;
-    for (const resourceId of Object.values(target.graphResources)) {
-      const uploaded = await call("POST", `/history/${detail.id}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin, snapshotHash: detail.snapshotHash });
-      assertEquals(uploaded.status, 200, stringifyExactJson(uploaded));
-    }
-    return origin;
-  };
+  const run = (id, prepared, destination, index = 0) => call("POST", `/history/${id}/targets/${index}/run`, { destination, manifestDigest: prepared.manifestDigest });
   try {
     await engine.ctx.ingest.ensure("fake", "source_00001_.png");
     const probe = (await call("GET", "/probe/fake%3Asource_00001_.png")).data;
@@ -200,22 +234,19 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals((await call("POST", "/history", capture)).status, 200);
     assertEquals((await call("POST", "/history", capture)).status, 200);
     assertEquals(jobs.length + uploads.length, 0);
-    assertEquals((await call("POST", `/history/${id}/prepare-target`, { targetIndex: 0, origin: target.origin, snapshotHash: "a".repeat(64) })).status, 409);
+    assertEquals((await run(id, { manifestDigest: "a".repeat(64) }, target.origin)).status, 409);
     const prepared = await call("POST", `/history/${id}/prepare`);
     assertEquals(prepared.status, 200, stringifyExactJson(prepared));
     assertEquals(jobs.length + uploads.length, 0);
     assertEquals((await call("POST", "/history", capture)).status, 200, "same initial capture remains idempotent after derived graph resources are reserved");
-    const origin = await materialize(prepared.data);
-    const plan = await call("POST", `/history/${id}/prepare-target`, { targetIndex: 0, origin, snapshotHash: prepared.data.snapshotHash });
-    assertEquals(plan.status, 200, stringifyExactJson(plan));
-    assertEquals((await call("POST", `/history/${id}/prepare-target`, { targetIndex: 0, origin, snapshotHash: prepared.data.snapshotHash })).data, plan.data);
     const heldReply = { entered: deferred(), release: deferred() }; promptGates.push(heldReply);
-    const sending = call("POST", "/run", plan.data.request);
+    const sending = run(id, prepared.data, target.origin);
     await heldReply.entered.promise;
     let sendingDetail, sendingList;
     try {
       sendingDetail = (await call("GET", `/history/${id}`)).data;
       assertEquals(sendingDetail.submission, { sent: 1, total: 1 });
+      assertEquals((await call("GET", `/history/${id}/progress`)).data, sendingDetail.submission);
       assertEquals(sendingDetail.summary.submitted, 0, "body-written progress never claims queue acceptance");
       sendingList = (await call("GET", "/history")).data.items.find(item => item.id === id);
       assertEquals(sendingDetail.effects.find(effect => effect.kind === "permutation").state, "started");
@@ -224,18 +255,19 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals(sendingDetail.summary.effects, { sent: 1, confirmed: 0, partial: 0, unknown: 1, unsent: 0 });
     assertEquals(sendingList.summary.effects, sendingDetail.summary.effects);
     assertEquals(submitted.status, 200, stringifyExactJson(submitted));
-    assertEquals(submitted.data.submitted, 1);
+    assertEquals(submitted.data.state, "confirmed");
     assertEquals(submitted.data.effectCounts, { sent: 1, confirmed: 1, partial: 0, unknown: 0, unsent: 0 });
     assertEquals((await call("GET", `/history/${id}`)).data.submission, { sent: 1, total: 1 });
     assertEquals(parseExactJson(jobs[0]).prompt.n.inputs.seed, 18446744073709551614n);
-    assertEquals((await call("POST", "/run", plan.data.request)).data, submitted.data);
-    assertEquals((await call("POST", "/run", { ...plan.data.request, history: { ...plan.data.request.history, planHash: "0".repeat(64) } })).status, 409);
+    assertEquals((await run(id, prepared.data, target.origin)).status, 409);
+    assertEquals((await run(id, { manifestDigest: "0".repeat(64) }, target.origin)).status, 409);
     assertEquals(jobs.length, 1);
-    const snapshot = engine.ctx.store.variationGet(id).snapshot_json;
+    const immutableTarget = engine.ctx.store.variationLogTarget(id, 0, prepared.data.manifestDigest);
     await engine.close();
     // Ordinary cache and originals are not the saved configuration's identity.
     await Deno.remove(`${dir}/cache`, { recursive: true }); outputs.clear(); inputs.clear();
     engine = await buildContext({ env, start: false });
+    assertEquals((await run(id, prepared.data, target.origin)).status, 409, "restart does not replay a sealed target");
     const opened = await call("POST", `/history/${id}/open`);
     assertEquals(opened.status, 200, stringifyExactJson(opened));
     assertEquals(opened.data.recipe.numeric["n.seed"].values.value, "18446744073709551614");
@@ -244,15 +276,12 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals((await call("POST", "/history", { runId: nextId, format: 1, cohortMode: "single", targets: [nextTarget], recipe: next.recipe, resources: next.resources })).status, 200);
     const nextPrepared = await call("POST", `/history/${nextId}/prepare`);
     assertEquals(nextPrepared.status, 200, stringifyExactJson(nextPrepared));
-    const nextOrigin = await materialize(nextPrepared.data);
-    const nextPlan = await call("POST", `/history/${nextId}/prepare-target`, { targetIndex: 0, origin: nextOrigin, snapshotHash: nextPrepared.data.snapshotHash });
-    assertEquals(nextPlan.status, 200, stringifyExactJson(nextPlan));
-    assertEquals((await call("POST", "/run", nextPlan.data.request)).data.submitted, 1);
+    assertEquals((await run(nextId, nextPrepared.data, nextTarget.origin)).data.effectCounts.confirmed, 1);
     assertEquals(jobs.length, 2);
     assertEquals(parseExactJson(jobs[1]).prompt.n.inputs.seed, 18446744073709551614n);
     const assigned = parseExactJson(jobs[1]).prompt.load.inputs.image;
     assertEquals(inputs.get(assigned), original);
-    assertEquals(engine.ctx.store.variationGet(id).snapshot_json, snapshot);
+    assertEquals(engine.ctx.store.variationLogTarget(id, 0, prepared.data.manifestDigest), immutableTarget);
     assertEquals((await call("GET", "/history")).data.items.length, 2);
     // Deleting the original row cannot revoke the already opened draft's bytes.
     assertEquals((await call("DELETE", `/history/${id}`)).status, 200);
@@ -266,35 +295,34 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       assertEquals((await call("POST", "/history", { runId, format: 1, cohortMode: "single", targets: [nextTarget], recipe: encoded.recipe, resources: encoded.resources })).status, 200);
       const saved = await call("POST", `/history/${runId}/prepare`);
       assertEquals(saved.status, 200, stringifyExactJson(saved));
-      const origin = await materialize(saved.data);
-      const p = await call("POST", `/history/${runId}/prepare-target`, { targetIndex: 0, origin, snapshotHash: saved.data.snapshotHash });
-      assertEquals(p.status, 200, stringifyExactJson(p));
       const before = jobs.length;
-      const saveResult = engine.ctx.store.variationEffectResult.bind(engine.ctx.store);
-      if (mode === "storage-failure") engine.ctx.store.variationEffectResult = (...args) => {
-        if (args[1].startsWith("job-")) throw new Error("fixture receipt disk failure");
+      const saveResult = engine.ctx.store.variationLogEffectResult.bind(engine.ctx.store);
+      if (mode === "storage-failure") engine.ctx.store.variationLogEffectResult = (...args) => {
+        if (args[2].startsWith("job-")) throw new Error("fixture receipt disk failure");
         return saveResult(...args);
       };
-      const result = await call("POST", "/run", p.data.request);
-      engine.ctx.store.variationEffectResult = saveResult;
+      let result;
+      try { result = await run(runId, saved.data, nextTarget.origin); }
+      finally { engine.ctx.store.variationLogEffectResult = saveResult; }
       if (mode === "storage-failure") {
-        assertEquals(result.status, 500);
-        assert(result.data.error.includes("receipt disk failure"));
+        assertEquals(result.data.state, "uncertain");
+        assert(result.data.problem.message.includes("receipt disk failure"));
         assertEquals(result.data.problem.code, "dispatch-tracking");
         assertEquals(result.data.problem.effects.unknown, 1);
         assertEquals(engine.ctx.store.variationEffects(runId).find(e => e.kind === "permutation").state, "started");
       } else {
-        assertEquals(result.data.outcome, mode === "partial" ? "partial-effects" : "uncertain-effects");
+        assertEquals(result.data.state, mode);
         assertEquals(result.data.effectCounts, { sent: 1, confirmed: 0, partial: mode === "partial" ? 1 : 0, unknown: mode === "uncertain" ? 1 : 0, unsent: 0 });
-        assertEquals(result.data.errors[0].problem.target.name, nextTarget.filename);
+        assertEquals(result.data.problem.target.name, nextTarget.filename);
       }
+      assertEquals((await call("POST", `/history/${runId}/finish`, {})).status, 200);
       const detail = (await call("GET", `/history/${runId}`)).data;
       assertEquals(detail.summary.effects.confirmed, 0);
       assertEquals(detail.summary.effects[mode === "partial" ? "partial" : "unknown"], 1);
       assert(detail.summary.problems.length > 0);
       assertEquals(detail.summary.problems[0].target.name, nextTarget.filename);
       assertEquals(jobs.length, before + 1);
-      await call("POST", "/run", p.data.request);
+      assertEquals((await run(runId, saved.data, nextTarget.origin)).status, 409);
       assertEquals(jobs.length, before + 1, "repeated partial/uncertain dispatch never re-enters enqueue");
       await call("DELETE", `/history/${runId}`);
       assertEquals(engine.ctx.store.variationResources(runId).length > 0, mode !== "partial",
@@ -306,10 +334,13 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals((await call("POST", "/history", { runId: invalidId, format: 1, cohortMode: "single", targets: [nextTarget], recipe: invalid.recipe, resources: invalid.resources })).status, 200);
     const invalidPrepared = await call("POST", `/history/${invalidId}/prepare`);
     assertEquals(invalidPrepared.status, 200);
-    assertEquals(invalidPrepared.data.outcome, "rejected");
-    assert(invalidPrepared.data.admission[0].problem.message.includes("Enter a number"));
-    assertEquals((await call("POST", `/history/${invalidId}/prepare`)).data.admission, invalidPrepared.data.admission);
-    assertEquals((await call("GET", `/history/${invalidId}`)).data.recipe.numeric["n.seed"].values.value, "1e");
+    assertEquals((await call("POST", `/history/${invalidId}/finish`, {})).status, 200);
+    const invalidDetail = (await call("GET", `/history/${invalidId}`)).data;
+    assertEquals(invalidDetail.outcome, "rejected");
+    assert(invalidDetail.admission[0].problem.message.includes("Enter a number"));
+    assertEquals((await call("POST", `/history/${invalidId}/prepare`)).data, invalidPrepared.data);
+    assertEquals((await call("GET", `/history/${invalidId}`)).data.admission, invalidDetail.admission);
+    assertEquals(invalidDetail.recipe.numeric["n.seed"].values.value, "1e");
     assertEquals({ jobs: jobs.length, uploads: uploads.length }, beforeInvalid);
     const overId = crypto.randomUUID(), overRecipe = snapshotDraft(opened.data.recipe);
     Object.assign(overRecipe.numeric["n.seed"].values, { mode: "range", min: "1", max: "1020", rawIncrement: "1" });
@@ -321,13 +352,12 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals((await call("POST", "/history", overCapture)).status, 200);
     const overPrepared = await call("POST", `/history/${overId}/prepare`);
     assertEquals(overPrepared.status, 200, stringifyExactJson(overPrepared));
-    assertEquals(overPrepared.data.admission, preview.data);
-    assertEquals(overPrepared.data.outcome, "rejected");
-    assertEquals(overPrepared.data.summary.total, 0, "workload size cannot become admitted submission work");
-    const overBody = { targetIndex: 0, origin: nextTarget.origin, snapshotHash: overPrepared.data.snapshotHash };
-    const overResource = Object.values(overPrepared.data.targets[0].graphResources)[0];
-    assertEquals((await call("POST", `/history/${overId}/uploads/0-${overResource}`, { ...overBody, resourceId: overResource })).status, 409);
-    assertEquals((await call("POST", `/history/${overId}/prepare-target`, overBody)).status, 409);
+    assertEquals((await call("POST", `/history/${overId}/finish`, {})).status, 200);
+    const overDetail = (await call("GET", `/history/${overId}`)).data;
+    assertEquals(overDetail.admission, preview.data);
+    assertEquals(overDetail.outcome, "rejected");
+    assertEquals(overPrepared.data.admittedTotal, 0, "workload size cannot become admitted submission work");
+    assertEquals((await run(overId, overPrepared.data, nextTarget.origin)).status, 409);
     assertEquals({ jobs: jobs.length, uploads: uploads.length }, beforeInvalid);
     acceptance = "confirmed";
     const largeId = crypto.randomUUID(), largeRecipe = snapshotDraft(opened.data.recipe);
@@ -347,21 +377,34 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     const largePrepared = await call("POST", `/history/${largeId}/prepare`);
     assertEquals(largePrepared.status, 200, stringifyExactJson(largePrepared));
     assertEquals({ jobs: jobs.length, uploads: uploads.length }, beforeArchive);
-    const largeOrigin = await materialize(largePrepared.data);
-    for (const item of large.recipe.images["load.image"].values.items) {
-      const resourceId = item.resourceId;
-      const r = await call("POST", `/history/${largeId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: largeOrigin, snapshotHash: largePrepared.data.snapshotHash });
-      assertEquals(r.status, 200, stringifyExactJson(r));
-    }
-    const largePlan = await call("POST", `/history/${largeId}/prepare-target`, { targetIndex: 0, origin: largeOrigin, snapshotHash: largePrepared.data.snapshotHash });
-    assertEquals(largePlan.status, 200, stringifyExactJson(largePlan));
-    assertEquals(largePlan.data.expectedTotal, 80);
-    const largeRun = await call("POST", "/run", largePlan.data.request);
-    assertEquals(largeRun.data.submitted, 80, stringifyExactJson(largeRun));
+    assertEquals(largePrepared.data.admittedTotal, 80);
+    const largeRun = await run(largeId, largePrepared.data, nextTarget.origin);
+    assertEquals(largeRun.data.effectCounts.confirmed, 80, stringifyExactJson(largeRun));
     for (let i = 0; i < 80; i++) assertEquals(inputs.get(parseExactJson(jobs[beforeArchive.jobs + i]).prompt.load.inputs.image), images[i]);
     const largeSummary = (await call("GET", "/history")).data.items.find(item => item.id === largeId).summary;
     assertEquals(largeSummary.parameters.find(p => p.id === "load.image").count, 80);
     assertEquals(largeSummary.parameters.find(p => p.id === "load.image").images.length, 4, "list summaries must not carry 80 image payloads");
+    // A File matching an already verified original graph binding keeps that
+    // exact named value, rather than changing the admitted choice at execution.
+    inputs.set("original.png", original);
+    const namedId = crypto.randomUUID(), namedRecipe = snapshotDraft(opened.data.recipe);
+    namedRecipe.images["load.image"].values = { enabled: true, items: [
+      { kind: "reference", value: "original.png" }, { kind: "upload", name: "alias.png", file: new File([original], "alias.png") },
+    ] };
+    const named = encodeHistoryRecipe(namedRecipe, namedId);
+    assertEquals((await call("POST", "/history", { runId: namedId, format: 1, cohortMode: "single", targets: [nextTarget], recipe: named.recipe, resources: named.resources })).status, 200);
+    for (const [resourceId, file] of named.files) {
+      const response = await engine.router.handle(new Request(`http://localhost/api/features/variations/history/${namedId}/resources/${resourceId}`, {
+        method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file,
+      }));
+      assertEquals(response.status, 200); await response.text();
+    }
+    const namedPrepared = await call("POST", `/history/${namedId}/prepare`), beforeNamedUploads = uploads.length;
+    assertEquals(namedPrepared.data.admittedTotal, 1, stringifyExactJson(namedPrepared));
+    const namedResult = await run(namedId, namedPrepared.data, nextTarget.origin);
+    assertEquals(namedResult.data.effectCounts.confirmed, 1, stringifyExactJson(namedResult));
+    assertEquals(uploads.length, beforeNamedUploads);
+    assertEquals(parseExactJson(jobs.at(-1)).prompt.load.inputs.image, "original.png");
     // Concurrent targets and a delayed duplicate own independent dispatch pins.
     inputs.set("original.png", original);
     outputs.set("second_00001_.png", outputs.get("source_00001_.png") ?? testPng(20, 20, [10, 30, 70, 255], graph));
@@ -372,37 +415,113 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals((await call("POST", "/history", { runId: bulkId, format: 1, cohortMode: "bulk", targets: bulkTargets, recipe: bulk.recipe, resources: bulk.resources })).status, 200);
     const bulkPrepared = await call("POST", `/history/${bulkId}/prepare`);
     assertEquals(bulkPrepared.status, 200, stringifyExactJson(bulkPrepared));
-    const plans = [];
-    for (const [targetIndex, t] of bulkTargets.entries()) {
-      for (const resourceId of new Set(Object.values(bulkPrepared.data.targets[targetIndex].graphResources)))
-        assertEquals((await call("POST", `/history/${bulkId}/uploads/${targetIndex}-${resourceId}`, { targetIndex, resourceId, origin: t.origin, snapshotHash: bulkPrepared.data.snapshotHash })).status, 200);
-      const p = await call("POST", `/history/${bulkId}/prepare-target`, { targetIndex, origin: t.origin, snapshotHash: bulkPrepared.data.snapshotHash });
-      assertEquals(p.status, 200, stringifyExactJson(p)); plans.push(p.data.request);
-    }
     const backing = engine.ctx.comfy("fake"), objectInfo = backing.objectInfo;
     const delayed = deferred(), inspection = deferred(); let delayNext = true;
     backing.objectInfo = async options => {
       if (delayNext) { delayNext = false; inspection.resolve(); await delayed.promise; }
       return objectInfo(options);
     };
-    const duplicate = call("POST", "/run", plans[0]); await inspection.promise;
     const gates = [0, 1].map(() => ({ entered: deferred(), release: deferred() })); promptGates.push(...gates);
-    const firstTarget = call("POST", "/run", plans[0]); await gates[0].entered.promise;
-    const secondTarget = call("POST", "/run", plans[1]); await gates[1].entered.promise;
-    gates[0].release.resolve(); assertEquals((await firstTarget).data.submitted, 1);
-    gates[1].release.resolve(); assertEquals((await secondTarget).data.submitted, 1);
-    delayed.resolve(); assertEquals((await duplicate).status, 409); backing.objectInfo = objectInfo;
+    const firstTarget = run(bulkId, bulkPrepared.data, nextTarget.origin);
+    try {
+      await inspection.promise;
+      assertEquals((await run(bulkId, bulkPrepared.data, nextTarget.origin)).status, 409, "duplicate cannot displace the claimed target");
+      const secondTarget = run(bulkId, bulkPrepared.data, nextTarget.origin, 1);
+      delayed.resolve();
+      await gates[0].entered.promise; await gates[1].entered.promise;
+      gates[0].release.resolve(); assertEquals((await firstTarget).data.effectCounts.confirmed, 1);
+      gates[1].release.resolve(); assertEquals((await secondTarget).data.effectCounts.confirmed, 1);
+    } finally { delayed.resolve(); for (const gate of gates) gate.release.resolve(); backing.objectInfo = objectInfo; }
     assertEquals((await call("DELETE", `/history/${bulkId}`)).status, 200);
     assertEquals(engine.ctx.store.variationResources(bulkId), [], "no completed target or losing duplicate can strand archive references");
+    // The planned proof describes the captured recipe, including the relative
+    // axis excluded for just one target. The execution body must omit that axis.
+    const relativeTargets = [];
+    let relativeRecipe;
+    for (const hasSeed of [false, true]) {
+      const filename = `relative-${hasSeed}_00001_.png`, id = `fake:${filename}`;
+      const siblingGraph = { text: { class_type: "Text", inputs: { value: { __value__: "original" } } },
+        ...(hasSeed ? { n: { class_type: "Test", inputs: { seed: 42 } } } : {}),
+        save: { class_type: "SaveImage", inputs: { images: ["text", 0], filename_prefix: "source" } } };
+      outputs.set(filename, testPng(10, 10, undefined, siblingGraph));
+      await engine.ctx.ingest.ensure("fake", filename);
+      const catalogue = (await call("GET", `/probe/${encodeURIComponent(id)}`)).data;
+      relativeTargets.push({ id, host: "fake", filename, origin: catalogue.context.origin, context: catalogue.context });
+      if (!hasSeed) continue;
+      relativeRecipe = makeVariationRecipe();
+      const seed = catalogue.parameters.find(p => p.id === "n.seed"), numeric = numericDefaults(seed, true);
+      relativeRecipe.seed("numeric", seed.id, { ...seed, ...numeric.metadata }, { ...numeric.defaults, enabled: true, mode: "range", min: "1", max: "1", rawIncrement: "1" });
+      relativeRecipe.seed("texts", "text.value", catalogue.parameters.find(p => p.id === "text.value"), { enabled: true, text: "changed", tpl: {} });
+      relativeRecipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+    }
+    const relativeId = crypto.randomUUID(), relative = encodeHistoryRecipe(relativeRecipe.capture(), relativeId);
+    assertEquals((await call("POST", "/history", { runId: relativeId, format: 1, cohortMode: "bulk", targets: relativeTargets, recipe: relative.recipe, resources: relative.resources })).status, 200);
+    const relativePrepared = await call("POST", `/history/${relativeId}/prepare`);
+    assertEquals(relativePrepared.status, 200, stringifyExactJson(relativePrepared));
+    assertEquals(relativePrepared.data.admittedTotal, 2, stringifyExactJson(relativePrepared));
+    const relativeStart = jobs.length;
+    const relativeResults = await Promise.all(relativeTargets.map((t, index) => run(relativeId, relativePrepared.data, t.origin, index)));
+    for (const [index, result] of relativeResults.entries()) {
+      assertEquals(result.data.state, "confirmed", stringifyExactJson(result));
+      const proof = async (extra = {}) => call("GET", `/history/${relativeId}/targets/${index}/proof?${new URLSearchParams({
+        manifestDigest: relativePrepared.data.manifestDigest, handle: result.data.proofHandle, ...extra })}`);
+      const disposition = index === 0 ? "absent-relative-numeric" : "apply";
+      assertEquals((await proof()).data.operations.map(op => [op.id, op.disposition]), [
+        ["rangeSelections:n.seed", disposition], ["ranges:n.seed", disposition], ["imageSelections:text.value", "apply"],
+        ["imageParams:text.value", "apply"], ["naming:prefix", "apply"], ["naming:suffix", "apply"],
+      ]);
+      const applied = { ranges: index === 0 ? [] : ["n.seed"], imageParams: ["text.value"] };
+      assertEquals((await proof({ job: "0" })).data, { index: 0, promptId: `job-${relativeStart + index + 1}`, applied, selections: applied, naming: ["prefix", "suffix"] });
+    }
+    assertEquals(jobs.slice(relativeStart).map(body => {
+      const { prompt } = parseExactJson(body);
+      return [prompt.text.inputs.value, prompt.n?.inputs.seed];
+    }), [["changed", undefined], ["changed", 43]]);
+    assertEquals((await call("DELETE", `/history/${relativeId}`)).status, 200);
+    // Four parked indices hold no capacity ahead of index 0. A second run's
+    // held reply consumes one of the three slots; finish drains only admitted
+    // work and refuses both pool waiters and late requests.
+    const start = async targets => {
+      const id = crypto.randomUUID(), encoded = encodeHistoryRecipe(raw.capture(), id);
+      assertEquals((await call("POST", "/history", { runId: id, format: 1, cohortMode: "bulk", targets, recipe: encoded.recipe, resources: encoded.resources })).status, 200);
+      const prepared = await call("POST", `/history/${id}/prepare`);
+      assertEquals(prepared.data.admittedTotal, targets.length, stringifyExactJson(prepared));
+      return { id, prepared: prepared.data };
+    };
+    const a = await start([bulkTargets[0], bulkTargets[1], bulkTargets[0], bulkTargets[1], bulkTargets[0]]), b = await start([bulkTargets[0]]);
+    const networkGates = [false, true, false].map(uncertain => ({ uncertain, entered: deferred(), release: deferred() }));
+    const beforeConcurrent = jobs.length;
+    promptGates.push(...networkGates);
+    const send = (which, index) => run(which.id, which.prepared, nextTarget.origin, index);
+    const parked = [4, 3, 2, 1].map(index => send(a, index)), other = send(b, 0);
+    let first, finishing;
+    try {
+      await networkGates[0].entered.promise;
+      assertEquals(jobs.length - beforeConcurrent, 1);
+      assertEquals((await call("GET", `/history/${a.id}/progress`)).data.sent, 0);
+      first = send(a, 0);
+      await networkGates[1].entered.promise;
+      await networkGates[2].entered.promise;
+      const bodies = jobs.slice(beforeConcurrent).map(body => parseExactJson(body).extra_data.extra_pnginfo.kz.source);
+      assertEquals(bodies, [bulkTargets[0].id, bulkTargets[0].id, bulkTargets[1].id], "target 1 sent while the replies for B and A0 were held");
+      finishing = call("POST", `/history/${a.id}/finish`, { error: "Cancelled" });
+      for (const waiting of parked.slice(0, 3)) assertEquals((await waiting).status, 409, "global pool waiters cannot start on finish");
+      assertEquals((await send(a, 4)).status, 409);
+    } finally { for (const gate of networkGates) gate.release.resolve(); }
+    assertEquals((await other).data.state, "confirmed");
+    assertEquals((await first).data.state, "uncertain");
+    assertEquals((await parked[3]).data.state, "confirmed", "failure does not reject an admitted sibling");
+    assertEquals((await finishing).data.effects, { sent: 2, confirmed: 1, partial: 0, unknown: 1, unsent: 3 });
+    assertEquals((await send(a, 2)).status, 409);
+    assertEquals(jobs.length - beforeConcurrent, 3);
     // Shrinking a bulk editor to one target retains its relative recipe basis.
     const oneId = crypto.randomUUID(), one = encodeHistoryRecipe(raw.capture(), oneId);
     assertEquals((await call("POST", "/history", { runId: oneId, format: 1, cohortMode: "bulk", targets: [nextTarget], recipe: one.recipe, resources: one.resources })).status, 200);
     const onePrepared = await call("POST", `/history/${oneId}/prepare`);
     assertEquals(onePrepared.status, 200, stringifyExactJson(onePrepared));
-    assertEquals(onePrepared.data.cohortMode, "bulk");
-    await materialize(onePrepared.data);
-    const onePlan = await call("POST", `/history/${oneId}/prepare-target`, { targetIndex: 0, origin: nextTarget.origin, snapshotHash: onePrepared.data.snapshotHash });
-    assertEquals(onePlan.status, 200, stringifyExactJson(onePlan)); assertEquals(onePlan.data.request.relative, true);
+    assertEquals((await call("GET", `/history/${oneId}`)).data.cohortMode, "bulk");
+    const oneRun = await run(oneId, onePrepared.data, nextTarget.origin);
+    assertEquals(oneRun.data.effectCounts.confirmed, 1, stringifyExactJson(oneRun));
     assertEquals((await call("POST", `/history/${oneId}/open`)).data.cohortMode, "bulk");
     await call("DELETE", `/history/${oneId}`);
     for (const reject of [false, true]) {
@@ -413,13 +532,17 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       assertEquals(preparedUpload.status, 200);
       inputs.delete("original.png");
       const gate = { entered: deferred(), release: deferred(), reject }; uploadGates.push(gate);
-      const resourceId = Object.values(preparedUpload.data.targets[0].graphResources)[0];
-      const upload = call("POST", `/history/${uploadId}/uploads/0-${resourceId}`, { targetIndex: 0, resourceId, origin: nextTarget.origin, snapshotHash: preparedUpload.data.snapshotHash });
-      await gate.entered.promise;
-      await call("DELETE", `/history/${uploadId}`);
-      assert(engine.ctx.store.variationResources(uploadId).length, "active write protects its bytes");
-      gate.release.resolve(); const result = await upload;
-      assertEquals(result.status, reject ? 400 : 200, stringifyExactJson(result));
+      const upload = run(uploadId, preparedUpload.data, nextTarget.origin);
+      let removal;
+      try {
+        await gate.entered.promise;
+        removal = call("DELETE", `/history/${uploadId}`);
+        assertEquals((await call("GET", `/history/${uploadId}`)).status, 410);
+        assert(engine.ctx.store.variationResources(uploadId).length, "active write protects its bytes");
+      } finally { gate.release.resolve(); }
+      const result = await upload;
+      assertEquals(result.data.state, reject ? "rejected" : "confirmed", stringifyExactJson(result));
+      assertEquals((await removal).status, 200);
       assertEquals(engine.ctx.store.variationResources(uploadId), [], "settled uploads retry tombstone collection");
     }
     // Source fencing may reject the caller, but cannot rewrite a known receipt.
@@ -430,14 +553,13 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals(fencedPrepared.status, 200);
     inputs.delete("original.png");
     const fencedGate = { entered: deferred(), release: deferred() }; uploadGates.push(fencedGate);
-    const fencedResource = Object.values(fencedPrepared.data.targets[0].graphResources)[0];
-    const fencedUpload = call("POST", `/history/${fencedId}/uploads/0-${fencedResource}`, { targetIndex: 0, resourceId: fencedResource, origin: nextTarget.origin, snapshotHash: fencedPrepared.data.snapshotHash });
+    const fencedUpload = run(fencedId, fencedPrepared.data, nextTarget.origin);
     await fencedGate.entered.promise;
     const address = engine.ctx.hosts.fake;
     engine.ctx.hosts.fake = "127.0.0.1:1"; fencedGate.release.resolve();
     try {
       const fencedResult = await fencedUpload;
-      assertEquals(fencedResult.status, 412);
+      assertEquals(fencedResult.data.state, "rejected");
       assertEquals(fencedResult.data.problem.code, "upload-retired");
       assertEquals(fencedResult.data.problem.stage, "after");
       assertEquals(fencedResult.data.problem.uploaded.origin, nextTarget.origin);

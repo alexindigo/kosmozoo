@@ -467,41 +467,44 @@ export function targetRunPlan(payload, catalogue) {
   return { payload: request, operations };
 }
 
+export function matchesRunAcknowledgement(request, ack, paged = false) {
+  const correlation = request?.acknowledgement;
+  const keys = ["version", "runId", "requestId", "target", "context"];
+  if (!paged) keys.push("accepted");
+  return validRunAcknowledgement(correlation) && shape(ack, keys) &&
+    ack.version === correlation.version && ack.runId === correlation.runId && ack.requestId === correlation.requestId &&
+    sameContext(request.context, ack.context) && shape(ack.target, ["id", "host", "filename"]) &&
+    ["id", "host", "filename"].every(key => ack.target[key] === request[key]);
+}
+
+export function makeRunProofFold(expected, total) {
+  const { ranges, imageParams, rangeSelections, imageSelections, naming } = expected;
+  const indexes = new Set(), prompts = new Set();
+  const list = (values, allowed) => Array.isArray(values) && values.length === allowed.length && new Set(values).size === values.length && values.every(value => allowed.includes(value));
+  return {
+    add(accepted, expectedIndex = accepted?.index) {
+      if (!shape(accepted, ["index", "promptId", "applied", "selections", "naming"]) || !Number.isSafeInteger(accepted.index) ||
+          accepted.index !== expectedIndex || accepted.index < 0 || accepted.index >= total || indexes.has(accepted.index) ||
+          typeof accepted.promptId !== "string" || !accepted.promptId.trim() || accepted.promptId !== accepted.promptId.trim() || prompts.has(accepted.promptId) ||
+          !shape(accepted.applied, ["ranges", "imageParams"]) || !list(accepted.applied.ranges, ranges) ||
+          !list(accepted.applied.imageParams, imageParams) || !list(accepted.naming, naming) ||
+          !shape(accepted.selections, ["ranges", "imageParams"]) || !list(accepted.selections.ranges, rangeSelections) ||
+          !list(accepted.selections.imageParams, imageSelections)) return false;
+      indexes.add(accepted.index); prompts.add(accepted.promptId); return true;
+    },
+    fields: () => indexes.size === total ? expected : null,
+  };
+}
+
 export function acknowledgedFields(request, response) {
-  const correlation = request?.acknowledgement, ack = response?.acknowledgement;
-  const ackKeys = ["version", "runId", "requestId", "target", "context", "accepted"];
-  if (!validRunAcknowledgement(correlation) || !shape(ack, ackKeys) ||
-      ack.version !== correlation.version || ack.runId !== correlation.runId || ack.requestId !== correlation.requestId ||
-      !sameContext(request.context, ack.context) ||
-      !shape(ack.target, ["id", "host", "filename"]) || ["id", "host", "filename"].some(key => ack.target[key] !== request[key]) ||
+  const ack = response?.acknowledgement;
+  if (!matchesRunAcknowledgement(request, ack) ||
       !Number.isSafeInteger(response.total) || response.total <= 0 || response.submitted !== response.total ||
       !Array.isArray(response.errors) || response.errors.length || !Array.isArray(ack.accepted) || ack.accepted.length !== response.total) return null;
   let expected;
   try { expected = runOperationFields(request); } catch { return null; }
-  const { ranges, imageParams, rangeSelections, imageSelections } = expected;
-  const indexes = new Set(), prompts = new Set();
-  const list = (values, allowed) => Array.isArray(values) && values.length === allowed.length && new Set(values).size === values.length && values.every(value => allowed.includes(value));
-  for (const accepted of ack.accepted) {
-    if (!shape(accepted, ["index", "promptId", "applied", "selections", "naming"]) || !Number.isSafeInteger(accepted.index) ||
-        accepted.index < 0 || accepted.index >= response.total || indexes.has(accepted.index) ||
-        typeof accepted.promptId !== "string" || !accepted.promptId.trim() || accepted.promptId !== accepted.promptId.trim() || prompts.has(accepted.promptId) ||
-        !shape(accepted.applied, ["ranges", "imageParams"]) || !list(accepted.applied.ranges, ranges) ||
-        !list(accepted.applied.imageParams, imageParams) || !list(accepted.naming, ["prefix", "suffix"]) ||
-        !shape(accepted.selections, ["ranges", "imageParams"]) || !list(accepted.selections.ranges, rangeSelections) ||
-        !list(accepted.selections.imageParams, imageSelections)) return null;
-    for (const channel of ["ranges", "imageParams"]) for (const id of accepted.selections[channel]) {
-      if (request[channel][id].enabled === true ? !accepted.applied[channel].includes(id)
-        : accepted.applied.ranges.includes(id) || accepted.applied.imageParams.includes(id)) return null;
-    }
-    indexes.add(accepted.index); prompts.add(accepted.promptId);
-  }
-  return {
-    ranges: ranges.filter(id => ack.accepted.every(item => item.applied.ranges.includes(id))),
-    imageParams: imageParams.filter(id => ack.accepted.every(item => item.applied.imageParams.includes(id))),
-    naming: ["prefix", "suffix"].filter(key => ack.accepted.every(item => item.naming.includes(key))),
-    rangeSelections: rangeSelections.filter(id => ack.accepted.every(item => item.selections.ranges.includes(id))),
-    imageSelections: imageSelections.filter(id => ack.accepted.every(item => item.selections.imageParams.includes(id))),
-  };
+  const proof = makeRunProofFold(expected, response.total);
+  return ack.accepted.every(item => proof.add(item)) ? proof.fields() : null;
 }
 
 // Batch sweeps specify offsets from each image's OWN current value, not

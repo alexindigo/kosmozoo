@@ -227,6 +227,7 @@ let terminalHistory = history();
 let running = [], pending = [], logs = [], failures = {}, delays = {};
 let publishRevision = 0;
 let captureEnqueue = false, enqueues = [], enqueueHosts = [], assetsPlusDelete = false;
+let enqueueGate = null;
 let metadataBombs = new Set(), assetsHidden = new Set();
 let listingRecords = { root: [], nested: [] };
 const telemetryRequests = { queue: 0, history: 0, logs: 0 };
@@ -276,6 +277,10 @@ const handleRequest = async (req) => {
 
   if (p === "/__test/activity" && req.method === "POST") {
     const body = await req.json();
+    if (body.reset || body.releaseEnqueues || body.enqueueGate) {
+      enqueueGate?.release();
+      enqueueGate = null;
+    }
     if (body.reset) {
       published.clear(); terminalHistory = history();
       removed.clear(); publishedInputs.clear(); publishedTemps.clear(); publishRevision = 0;
@@ -304,6 +309,10 @@ const handleRequest = async (req) => {
     if (body.failures) failures = { ...body.failures };
     if (body.delays) delays = { ...body.delays };
     if (body.captureEnqueue !== undefined) captureEnqueue = body.captureEnqueue;
+    if (body.enqueueGate) {
+      const { promise, resolve } = Promise.withResolvers();
+      enqueueGate = { ...body.enqueueGate, promise, release: resolve };
+    }
     if (typeof body.assetsPlusDelete === "boolean") assetsPlusDelete = body.assetsPlusDelete;
     if (body.metadataBombs) metadataBombs = new Set(body.metadataBombs);
     if (body.assetsHidden) assetsHidden = new Set(body.assetsHidden);
@@ -364,7 +373,10 @@ const handleRequest = async (req) => {
   if (p === "/__test/enqueue-hosts" && req.method === "GET") return Response.json(enqueueHosts);
   if (p === "/api/prompt" && req.method === "POST" && captureEnqueue) {
     enqueues.push(await req.json()); enqueueHosts.push(url.hostname);
-    return Response.json({ prompt_id: `captured-${enqueues.length}`, number: enqueues.length, node_errors: {} });
+    const number = enqueues.length, gate = enqueueGate;
+    if (number === gate?.reject) return Response.json({ error: { message: "Controlled sibling rejection" } }, { status: 400 });
+    if (gate && number > gate.after) await gate.promise;
+    return Response.json({ prompt_id: `captured-${number}`, number, node_errors: {} });
   }
   if (p === "/api/upload/image" && req.method === "POST") {
     const form = await req.formData(), file = form.get("image");
