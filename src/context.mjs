@@ -70,7 +70,10 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
     bindingFactory: scopedBackings.createBindingFor,
     reconcileSnapshot: (token, snapshot, current) => ingest.reconcileInventory?.(token, snapshot, current),
     onSnapshot: (id, _address, snapshot, token) => store.arrivals.observe(id, snapshot.items.map(item => item.name), token),
-    onRetire: token => store.arrivals.forget(token.id),
+    onRetire: token => {
+      ingest.retireRevalidation?.(token);
+      store.arrivals.forget(token.id);
+    },
   }), fakes.inventory != null);
   const ingest = fakes.ingest ?? new Ingest(store, hosts, {
     cache,

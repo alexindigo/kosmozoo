@@ -12,6 +12,11 @@ import { metaFromBytes, imageDims, EXTRACTOR_VERSION } from "./extractor.mjs";
 import { isResourceRoot } from "./parameters.mjs";
 
 const DEFAULT_REVALIDATE_MS = 60_000;
+const REVALIDATION_CLOCK = {
+  now: () => performance.now(),
+  set(fn, delay) { const timer = setTimeout(fn, delay); Deno.unrefTimer(timer); return timer; },
+  clear: clearTimeout,
+};
 // Dims live in the first bytes of the file: PNG IHDR at 16–24, GIF at 6–10,
 // WebP VP8/VP8L/VP8X within the first 30, JPEG SOF usually within the first
 // few KB — a 64 KB head covers the usual case; the full ingest is the
@@ -32,7 +37,9 @@ export class Ingest {
   #inflight = new Map(); // "<collection>\0<name>\0<kind>" -> flight (single-flight)
   #extractions = new Map(); // content hash -> pending extractor result (aliases share work)
   #outputChecks = new Map(); // incarnation/name/stamp -> verified body flight
-  #lastCheck = new Map(); // "in:?collection:name" -> ts (revalidation debounce)
+  #lastCheck = new Map(); // [incarnation, source, root, name] -> { token, expires }, in deadline order
+  #cooldownTimer;
+  #clock;
   // the read gate: one lane per backing address, two classes. "high" is a
   // human waiting on this exact image (the bytes route); "low" is
   // background work (prefetch, revalidation). The next free slot always
@@ -46,18 +53,25 @@ export class Ingest {
   #observedInventory;
   #lifetime;
 
-  constructor(store, hosts, { cache, revalidateMs = DEFAULT_REVALIDATE_MS, capture, isCurrent, backingFor = defaultBackingFor, lifetime, observedInventory = () => null }) {
+  constructor(store, hosts, { cache, revalidateMs = DEFAULT_REVALIDATE_MS, revalidationClock = REVALIDATION_CLOCK,
+    capture, isCurrent, backingFor = defaultBackingFor, lifetime, observedInventory = () => null }) {
     this.#store = store;
     this.#hosts = hosts;
     this.#cache = cache;
     this.#revalidateMs = revalidateMs;
-    const lifecycle = capture && isCurrent ? null : makeCollectionLifecycle(hosts, undefined, { incarnationOf: (id, address) => store.collectionIncarnation?.(id, address) });
+    this.#clock = revalidationClock;
+    const lifecycle = capture && isCurrent ? null : makeCollectionLifecycle(hosts, token => this.retireRevalidation(token),
+      { incarnationOf: (id, address) => store.collectionIncarnation?.(id, address) });
     this.#capture = capture ?? lifecycle.capture;
     const current = isCurrent ?? lifecycle.isCurrent;
     this.#isCurrent = token => !lifetime?.signal.aborted && current(token);
     this.#backingFor = backingFor;
     this.#lifetime = lifetime;
     this.#observedInventory = observedInventory;
+    lifetime?.signal.addEventListener("abort", () => {
+      this.#lastCheck.clear();
+      this.#clearCooldownTimer();
+    }, { once: true });
   }
 
   #assertCurrent(token) { if (!this.#isCurrent(token)) throw cancelled(); }
@@ -361,16 +375,59 @@ export class Ingest {
   // judgments follow the hash, so the new content starts clean and the old
   // keeps its history).
 
+  get revalidationCooldownSize() { return this.#lastCheck.size; }
+
+  #expireCooldowns(now) {
+    for (const [key, { expires }] of this.#lastCheck) {
+      if (expires > now) break;
+      this.#lastCheck.delete(key);
+    }
+  }
+
+  #clearCooldownTimer() {
+    if (this.#cooldownTimer === undefined) return;
+    this.#clock.clear(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
+  }
+
+  #armCooldownTimer() {
+    if (this.#cooldownTimer !== undefined) return;
+    const first = this.#lastCheck.values().next().value;
+    if (!first) return;
+    const delay = Math.min(0x7fffffff, Math.max(0, Math.ceil(first.expires - this.#clock.now())));
+    this.#cooldownTimer = this.#clock.set(() => {
+      this.#cooldownTimer = undefined;
+      this.#expireCooldowns(this.#clock.now());
+      this.#armCooldownTimer();
+    }, delay);
+  }
+
+  retireRevalidation(token) {
+    const first = this.#lastCheck.values().next().value;
+    for (const [key, record] of this.#lastCheck) {
+      if (record.token === token) this.#lastCheck.delete(key);
+    }
+    if (first?.token === token) {
+      this.#clearCooldownTimer();
+      this.#armCooldownTimer();
+    }
+  }
+
   // `kind` names the root; the `input` boolean remains a compatibility facade.
   scheduleRevalidate(collection, name, { input = false, kind = input ? "input" : "output" } = {}) {
     if (!isResourceRoot(kind)) return;
     if (!this.#hosts[collection]) return;
     if (!validEntryName(this.#hosts[collection], name)) return;
     const token = this.#capture(collection);
-    const key = `${token.incarnation}\u0000${kind}\u0000${collection}:${name}`;
-    const now = Date.now();
-    if (now - (this.#lastCheck.get(key) ?? 0) < this.#revalidateMs) return;
-    this.#lastCheck.set(key, now);
+    if (!this.#isCurrent(token) || this.#revalidateMs === Infinity) return;
+    if (this.#revalidateMs > 0) {
+      const key = JSON.stringify([token.incarnation, collection, kind, name]);
+      const now = this.#clock.now();
+      this.#expireCooldowns(now);
+      if (this.#lastCheck.has(key)) return;
+      this.#lastCheck.set(key, { token, expires: now + this.#revalidateMs });
+      this.#armCooldownTimer();
+    }
     this.revalidateNow(collection, name, { kind, token }).catch(() => {});
   }
 
