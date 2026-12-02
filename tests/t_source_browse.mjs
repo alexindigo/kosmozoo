@@ -244,6 +244,40 @@ Deno.test("chronology consumers: diagnostic dates never sort server order; load/
   });
 });
 
+for (const [preference, step, expected] of [
+  ["auto", 0, "b/target.png"], ["auto", 1, "b/target.png"], ["auto", -1, "a/deep/image.png"],
+  ["older", 1, "b/target.png"], ["older", -1, "b/target.png"],
+  ["newer", 1, "a/deep/image.png"], ["newer", -1, "a/deep/image.png"],
+]) {
+  Deno.test(`next image: ${preference}, viewer step ${step}`, async () => {
+    await withBrowse(async ({ store }) => {
+      const names = store.state.images.map(e => e.filename);
+      store.actions.current.set("h", names[3 - step]);
+      if (step) store.actions.diff.step(step);
+      if (preference !== "auto") await store.handles.invoke("preference.nextImage", { value: preference });
+      assertEquals(store.state.current().image, names[3]);
+      store.actions.ui.setFilter(".png");
+      await store.handles.invoke("judgment.apply", { id: `h:${names[3]}`, intent: { type: "set", patch: { vote: "down" } } });
+      assertEquals(store.state.current()?.image, expected);
+    });
+  });
+}
+
+Deno.test("next image: filter skips hidden neighbors, falls back at both edges, and clears when empty", async () => {
+  await withBrowse(async ({ store }) => {
+    store.actions.current.set("h", "h#real.png");
+    store.actions.ui.setFilter("a/");
+    assertEquals(store.state.current()?.image, "a/deep/image.png");
+    store.actions.ui.setFilter("");
+    store.actions.current.set("h", "root.png");
+    await store.handles.invoke("preference.nextImage", { value: "newer" });
+    store.actions.ui.setFilter("a/");
+    assertEquals(store.state.current()?.image, "a/visible.png");
+    store.actions.ui.setFilter("not-present");
+    assertEquals(store.state.current(), null);
+  });
+});
+
 Deno.test("rail target: midpoint equality/tall cards/end clamping and incoherent keys share the committed selector", async () => {
   await withBrowse(async ({ store }) => {
     const names = store.state.images.map(e => e.filename);

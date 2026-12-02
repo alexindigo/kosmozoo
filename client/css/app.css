@@ -375,20 +375,20 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
   border-radius: 4px; cursor: pointer; }
 .savebtn { padding: 2px 8px; }
 .votebtn:hover, .savebtn:hover { border-color: var(--foreground-dim); color: var(--foreground-mid); }
-/* one pattern for every action button under the image: the button
- contributes ONLY an accent token. Base color is the muted accent,
- the border is hover-only, and the active state is the icon itself —
- full color plus fill. No per-button rules beyond the token. */
-.votebtn { --btn-c: var(--foreground-mid);
-  color: color-mix(in srgb, var(--btn-c) 55%, transparent); }
-.votebtn.down { --btn-c: var(--negative); }
-.votebtn.up { --btn-c: var(--positive); }
-.votebtn.favorite { --btn-c: var(--attention); }
-.votebtn.bookmark { --btn-c: var(--primary); }
-.votebtn.delete { --btn-c: var(--negative); }
-.votebtn:hover { color: var(--btn-c); border-color: var(--btn-c); }
-.votebtn.on { color: var(--btn-c); }
-.votebtn.on svg path:not([stroke="none"]) { fill: currentColor; }
+/* Card and viewer entry actions share the muted idle accent and filled active
+   glyph. Each variant contributes only its accent token, independent of skin. */
+:is(.votebtn, .entry-action) { --btn-c: var(--foreground-mid);
+  --btn-idle: color-mix(in srgb, var(--btn-c) 55%, transparent); }
+:is(.votebtn, .entry-action):is(.down, .delete) { --btn-c: var(--negative); }
+:is(.votebtn, .entry-action).up { --btn-c: var(--positive); }
+:is(.votebtn, .entry-action).favorite { --btn-c: var(--attention); }
+:is(.votebtn, .entry-action).bookmark { --btn-c: var(--primary); }
+.votebtn { color: var(--btn-idle); }
+.votebtn:is(:hover, .on) { color: var(--btn-c); }
+.entry-action { --viewer-idle-ink: var(--btn-idle); --viewer-hover-ink: var(--btn-c);
+  --viewer-active-ink: var(--btn-c); --viewer-active-backdrop: transparent; }
+.votebtn:hover { border-color: var(--btn-c); }
+:is(.votebtn, .entry-action).on svg path:not([stroke="none"]) { fill: currentColor; }
 /* Shared playback variants: hierarchy belongs to the button library, not to
    any one player surface. Secondary media controls use the default variant. */
 .votebtn.play { --btn-c: var(--primary); color: var(--foreground-bright);
@@ -453,6 +453,8 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 #menuSearch { width: 100%; }
 #menuRows { display: flex; flex-direction: column; gap: 8px; }
 .menurow { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.menurow-select > label { flex: none; white-space: nowrap; }
+.menurow-select > .menurow-control { flex: 1; min-width: 0; }
 .menulabel { color: var(--foreground-dim); font-size: 11px; }
 .menuextra { color: var(--foreground-dim); font-size: 11px; margin-left: auto; }
 #menuIdentity { border-top: 1px solid var(--border); padding-top: 8px;
@@ -675,25 +677,28 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
  the 1–4 mode buttons centered, the keys button at the right — one shared
  translucent backdrop over the stage image */
 #diffBar { position: relative; flex: 0 0 auto; width: 100%;
-  display: flex; align-items: center; gap: 10px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 10px;
   background: color-mix(in srgb, var(--surface) 60%, transparent);
   backdrop-filter: blur(6px);
   border-top: 1px solid var(--border);
   padding: 6px 12px; z-index: var(--z-modal); }
-#diffBar #diffModes { position: absolute; left: 50%; transform: translateX(-50%); }
-#diffBar #diffCtl { display: flex; gap: 6px; align-items: center; }
-.viewer-keys { margin-left: auto; }
+#diffCtl { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+#diffCtl > * { flex: 0 0 auto; max-width: 100%; }
+.viewer-keys { justify-self: end; }
 /* One viewer surface and button contract, shared by toolbar and media dock.
    The mode switcher's capsule/segments are the reference for every control. */
 .viewer-group { display: flex; gap: 2px; align-items: center; padding: 3px;
   background: color-mix(in srgb, var(--surface) 75%, transparent);
   border: 1px solid var(--border); border-radius: 999px; }
+.viewer-feedback { flex-wrap: wrap; }
 .viewer-btn { border: none; border-radius: 999px;
-  background: transparent; color: var(--foreground-dim); cursor: pointer; }
+  background: transparent; color: var(--viewer-idle-ink, var(--foreground-dim)); cursor: pointer; }
 .viewer-btn:not(.icon-button) { display: grid; place-items: center; flex: 0 0 auto;
   width: 30px; height: var(--control-height-viewer); padding: 0; }
-.viewer-btn:where(:hover:not(:disabled)) { color: var(--foreground); }
-.viewer-btn.on, .viewer-btn[aria-pressed="true"] { background: var(--secondary); color: var(--black); }
+.viewer-btn:where(:hover:not(:disabled)) { color: var(--viewer-hover-ink, var(--foreground)); }
+.viewer-btn:is(.on, [aria-pressed="true"]) {
+  background: var(--viewer-active-backdrop, var(--secondary)); color: var(--viewer-active-ink, var(--black)); }
 .viewer-btn:disabled { opacity: 0.35; cursor: default; }
 .viewer-btn:focus-visible { outline: 2px solid var(--secondary); outline-offset: 2px; }
 .dz-sidebtn { font-size: 12px; font-weight: 700; }
@@ -1333,13 +1338,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-cancel-run { justify-self: center; align-self: center; padding: 4px 12px; white-space: nowrap; }
 .vz-submit-spinner { flex: none; }
 .vz-folder-controls > .vz-field-help { margin: 0; }
-#diffBar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
-#diffBar #diffModes { position: static; transform: none; }
-#diffCtl { justify-self: start; }
 .viewer-modes-slot, .viewer-control-slot { min-height: calc(var(--control-height-viewer) + 8px); display: grid; align-items: center; }
 .viewer-control-slot { width: calc(var(--control-height-viewer) + 8px); }
 .viewer-side-slot { width: 38px; }
-.viewer-keys { justify-self: end; margin-left: 0; }
 
 /* Shared native checkbox: the border and transparent gap never change state. */
 .checkbox { -webkit-appearance: none; appearance: none; box-sizing: border-box; position: relative;

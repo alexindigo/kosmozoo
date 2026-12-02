@@ -1,4 +1,4 @@
-// The single ordered action row for entries, selection, and measured card chrome.
+// The single ordered action row for entries, selection, viewer, and measured card chrome.
 // Target and judgment semantics are inputs; the Store remains the only writer.
 import { For } from "solid-js";
 import { iconSvg } from "/js/icons.mjs";
@@ -38,7 +38,7 @@ export function EntryActions(props) {
     }),
   ];
   return <For each={catalogue()}>{action =>
-    <IconButton icon={action.icon} variant={action.variant} title={action.title}
+    <IconButton viewer={props.viewer} class="entry-action" icon={action.icon} variant={action.variant} title={action.title}
       active={props.active?.[action.variant]}
       onAction={() => store.handles.invoke(action.command, action.args)} />
   }</For>;

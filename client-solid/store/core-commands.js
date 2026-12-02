@@ -152,6 +152,7 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   add("prefetch.enabled", { value: bool }, ({ value }) => ops.menu.scraperToggle(value));
   add("prefetch.pause", {}, () => ops.menu.scraperPause());
   add("preference.downvoteHides", { value: bool }, ({ value }) => ops.judgments.setDownvoteHides(value));
+  add("preference.nextImage", { value: oneOf("older", "newer", "auto") }, ({ value }) => ops.menu.nextImage(value));
   add("preference.sourcePrefix", { value: bool }, ({ value }) => ops.menu.sourcePrefix(value));
   add("preference.deleteAssetsPlus", { value: bool }, ({ value }) => ops.menu.deleteAssetsPlus(value));
   add("preference.revealDown", {}, () => ops.judgments.toggleReveal());

@@ -2,8 +2,8 @@
 //
 // Owns geometry as well as the shared active/aria contract. Callers select a
 // size; neither their context nor an SVG's width attribute sizes the control.
-// Card variants own their accent via CSS (--btn-c); viewer states have one
-// shared palette. The click stops propagation and executes onAction.
+// CSS owns the palette for each role independently of the geometry skin.
+// The click stops propagation and executes onAction.
 
 export function IconButton(props) {
   return (
@@ -12,7 +12,7 @@ export function IconButton(props) {
       id={props.id}
       disabled={props.disabled}
       ref={props.buttonRef}
-      class={(props.viewer ? "viewer-btn " : props.chrome ? "chrome-icon " : "votebtn ") + (props.variant ?? "") + (props.active ? " on" : "") + ` icon-button control-size-${props.size ?? (props.viewer ? "viewer" : "sm")}`}
+      class={(props.viewer ? "viewer-btn " : props.chrome ? "chrome-icon " : "votebtn ") + (props.variant ?? "") + (props.active ? " on" : "") + ` icon-button control-size-${props.size ?? (props.viewer ? "viewer" : "sm")}` + (props.class ? ` ${props.class}` : "")}
       title={props.title}
       data-view={props["data-view"]}
       aria-label={props["aria-label"] ?? props.title}

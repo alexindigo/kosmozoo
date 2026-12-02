@@ -9,6 +9,7 @@ import { useAppStore } from "../store/app-store.js";
 import { useClickOutside } from "../lib/click-outside.js";
 import { HostPicker } from "./HostPicker.js";
 import { IconButton } from "./IconButton.js";
+import { Select } from "./Select.js";
 import { FeedFilter } from "./FeedFilter.js";
 import { TextField } from "./TextField.js";
 import { SourceProgress } from "./SourceProgress.js";
@@ -122,6 +123,19 @@ function Menu() {
                 <span class="track" />
                 <SingleLineText value="Filename includes source" />
               </label>
+            </div>
+          </Show>
+          <Show when={matches("Next image Older Newer Auto")}>
+            <div class="menurow menurow-select">
+              <label for="nextImage">Next image</label>
+              <div class="menurow-control">
+                <Select id="nextImage" size="sm" value={store.state.nextImage}
+                  onChange={e => store.handles.invoke("preference.nextImage", { value: e.currentTarget.value })}>
+                  <option value="older">Older</option>
+                  <option value="newer">Newer</option>
+                  <option value="auto">Auto</option>
+                </Select>
+              </div>
             </div>
           </Show>
           <Show when={matches("trash-delete via assets_plus")}>

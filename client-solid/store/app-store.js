@@ -19,7 +19,6 @@ import { metaFromPngBytes } from "/shared/extractor.mjs";
 import { makeKeymap, comboFromEvent } from "/js/keys.mjs";
 import {
   parseUrl,
-  planDeleteCurrent,
   diffUrl,
   feedUrl,
 } from "/js/route-parse.mjs";
@@ -80,7 +79,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     nodesRegistry: {},    // discovered node types (/api/nodes)
     scraper: null,        // { enabled, paused, pending: {host: n} }
     deletePrefs: { useAssetsPlus: true },
-    ui: {},               // core.ui settings (stored host, ...)
+    ui: { nextImage: "auto" }, // core.ui settings (stored host, ...)
     judgmentPrefs: { downvoteHides: true, revealThumbedDown: false, hideUp: false },
     filePrefs: { sourcePrefix: true },
     images: [],           // [{ id, host, filename, size, meta, judgment }]
@@ -287,10 +286,26 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const diffSubject = createMemo(() => diffPair()[st.diff.subject]);
   const diffKind = createMemo(() => mediaKind(diffPair().a?.file) ?? "image");
   const diffViews = createMemo(() => workbenchViews(diffKind()));
+  const [displayReader, setDisplayReader] = createSignal(null);
+  // Only A is feed-owned: B can name the same output through Details, but
+  // that doesn't turn a right-pane image into the feed subject.
+  const intendedFeedEntry = () => columnForSide(st.diff.subject) === "feed" &&
+    current()?.remote === host() ? currentEntry()?.entry : null;
+  const viewerFeedbackEntry = createMemo(() => {
+    // The display guard can retain the previous frame while the feed pointer
+    // advances. Resolve the painted identity, not the pending navigation.
+    if (!st.diff.open || columnForSide(st.diff.subject) !== "feed") return null;
+    const resource = displayReader()?.()?.[st.diff.subject]?.resource;
+    if (!resource || resource.session !== st.diff.session || resource.kind !== "output" || resource.source !== host()) return null;
+    const entry = entryFor({ remote: resource.source, image: resource.name })?.entry;
+    const live = entry && resolveSide({ source: entry.host, file: entry.filename });
+    return live && live.src === resource.src && live.stamp === resource.stamp ? entry : null;
+  });
   const diffPresentation = createMemo(() => workbenchPresentation({
     kind: diffKind(), mode: st.diff.mode, paired: !!diffPair().b,
     activeOpacity: st.diff.activeOpacity, diffOpacity: st.diff.diffOpacity,
-    differenceReason: differenceReason(),
+    differenceReason: differenceReason(), open: st.diff.open,
+    shownFeedEntry: !!viewerFeedbackEntry(), intendedFeedEntry: !!intendedFeedEntry(),
   }));
   createEffect(() => {
     if (!diffViews().some(view => view.mode === st.diff.mode) || (differenceReason() && st.diff.mode === "difference")) {
@@ -328,22 +343,27 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // The current pointer never names an entry the feed has hidden. This is
   // the ONE guard — enforced against the view, never per action: a vote, a
   // pref toggle, a filter, or any future visibility rule all land here by
-  // construction. A hidden current advances to the next visible entry in
-  // view order (else the previous, else nothing).
-  createEffect(() => {
+  // construction. Deletion calls the same guard with pre-delete indices
+  // so the removed entry still has a position in the newest-first feed.
+  let lastFeedDirection = 1; // Older until the first actual movement.
+  function guardCurrentVisibility(v = view()) {
     const c = current();
     if (!c?.image || c.remote !== host()) return;
     if (st.inventory.loading || sourceSession?.pendingBrowse) return;
-    if (!st.images.length) return; // a reload in flight, not a visibility change
-    const v = view();
+    if (!st.images.length) return;
     const idx = findByFile(c.image);
     if (idx >= 0 && v.includes(idx)) return;
-    const next = idx >= 0
-      ? (v.find((i) => i > idx) ?? v[v.length - 1] ?? null)
-      : (v[0] ?? null);
-    assignCurrent(next != null ? { remote: host(), image: st.images[next].filename } : null, { push: false });
-    mirrorCurrentHash();
-  });
+    untrack(() => {
+      const direction = st.ui.nextImage === "older" ? 1 : st.ui.nextImage === "newer" ? -1 : lastFeedDirection;
+      const older = v.find(i => i > idx), newer = v.findLast(i => i < idx);
+      const next = direction > 0 ? older ?? newer : newer ?? older;
+      if (next == null && diffPresentation().feedContinuation) setSt("diff", "open", false);
+      assignCurrent(next != null ? { remote: host(), image: st.images[next].filename } : null, { push: false });
+      mirrorCurrentHash();
+    });
+    return true;
+  }
+  createEffect(() => { guardCurrentVisibility(); });
 
   // Trail bound: a scroll-through-the-feed session turns over the pointer
   // constantly — the stack is a bounded window, not a full history.
@@ -515,6 +535,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const FEED_SETTLE_MS = 150;
   const wheelArbiter = makeWheelArbiter(performance.now());
   let wheelHoldTimer = 0;
+  let pendingWheelDirection = 0;
+
+  function expectWheelTravel(dy) {
+    const col = feedScrollEl();
+    if (col && (dy < 0 ? col.scrollTop > 0 : dy > 0 && col.scrollTop < col.scrollHeight - col.clientHeight)) {
+      pendingWheelDirection = Math.sign(dy);
+    }
+  }
 
   function releaseFeedWheel(delta) {
     const col = feedScrollEl();
@@ -522,6 +550,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // Accepted wheel motion is user travel, not a restore or compensation.
     setBrowseRestore(null);
     setProgrammaticScrollUntil(0);
+    expectWheelTravel(delta.dy);
     col.scrollTo({ top: col.scrollTop + delta.dy, left: col.scrollLeft + delta.dx, behavior: "instant" });
   }
 
@@ -546,11 +575,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         wheelHoldTimer = 0;
         releaseFeedWheel(wheelArbiter.tick(performance.now()));
       }, Math.max(1, Math.ceil(result.deadline - performance.now())));
-    }
+    } else if (!result.prevent && !ctrl) expectWheelTravel(dy);
     return result;
   }
 
   function retireFeedScroll() {
+    pendingWheelDirection = 0;
     clearTimeout(wheelHoldTimer);
     wheelHoldTimer = 0;
     wheelArbiter.reset(performance.now());
@@ -615,6 +645,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       return;
     }
     if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
+    const direction = Math.sign(top - feedScrollTop());
+    if (direction && top !== pendingCompensatedTop) {
+      // Native and deferred wheels both count after observed travel, even
+      // while the snap quiet period still protects an earlier restore.
+      if (validScrollContext(scheduled) && !st.diff.open && !suppressSettleCurrent() &&
+          (!scrollQuiet() || direction === pendingWheelDirection)) lastFeedDirection = direction;
+      pendingWheelDirection = 0;
+    }
     clearTimeout(feedSettleTimer);
     pendingFeedSettle = scheduled;
     batch(() => {
@@ -653,6 +691,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       feedSettleTimer = 0;
       pendingFeedSettle = null;
       pendingCompensatedTop = null;
+      pendingWheelDirection = 0;
       setSuppressSettleCurrent(false);
       setFeedActivity("settled");
     });
@@ -1143,13 +1182,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   }
 
   // --- deletion --------------------------------------------------------------------
-  // Port of the ConfirmDelete confirm path: delete, plan the pointer, scrub the
-  // trail, patch the list, then navigate. Computed against the PRE-delete list
-  // (adjacency needs the original indices), executed after it.
+  // Comparison still closes when either side is deleted; a solo feed viewer
+  // follows the same replacement as the feed.
   function closeDeletedWorkbench(images) {
     // the workbench may be sitting on one of these images — either side of
     // the pair (input:<host> sides name input-dir files of that host)
-    if (st.diff.open) {
+    if (st.diff.open && !diffPresentation().feedContinuation) {
       const { a, b } = diffPair();
       // Deleting an output entry affects only output-root sides of that name.
       const sideMatches = (side, img) => {
@@ -1196,21 +1234,20 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     }
     selectionChanged();
     if (!images.length) return;
-    const hostName = images[0].host;
-    const deletedFiles = new Set(images.filter((i) => okIds.has(i.id)).map((i) => i.filename));
-    const plan = planDeleteCurrent(
-      folderView().map((idx) => st.images[idx]), deletedFiles, hostName, current(), currentStack().at(-1) ?? null);
-    // deleted images are dead ends — scrub them from the back-trail
-    setCurrentStack(currentStack().filter((p) =>
-      p.remote !== hostName || p.image == null || !deletedFiles.has(p.image)));
-    setSt("images", (imgs) => imgs.filter((i) => !okIds.has(i.id)));
-    if (plan) {
-      if (plan.kind === "pop") popCurrent();
-      else if (plan.kind === "set") assignCurrent({ remote: hostName, image: plan.image }, { push: false });
-      else assignCurrent(null, { push: false });
-      mirrorCurrentHash();
+    const deletedFiles = new Map();
+    for (const { host, filename } of images) {
+      if (!deletedFiles.has(host)) deletedFiles.set(host, new Set());
+      deletedFiles.get(host).add(filename);
     }
-    if (plan && plan.kind !== "clear") {
+    const moved = batch(() => {
+      // Deleted images are dead ends: scrub them from the back-trail.
+      setCurrentStack(currentStack().filter((p) =>
+        !deletedFiles.get(p.remote)?.has(p.image)));
+      const moved = guardCurrentVisibility(view().filter(i => !okIds.has(st.images[i].id)));
+      setSt("images", (imgs) => imgs.filter((i) => !okIds.has(i.id)));
+      return moved;
+    });
+    if (moved && !st.diff.open) {
       // the pointer moved — the feed follows it (scrolling IS browsing: an
       // off-viewport pointer is overridden by the next scroll settle)
       const idx = findByFile(current()?.image);
@@ -1795,7 +1832,6 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // items (the Symbol(solid-proxy) defineProperty trap)
   const registeredFeatures = [];
   const featureDisposals = new Set();
-  const [displayReader, setDisplayReader] = createSignal(null);
   let comparisonProvider = null;
   const comparisonContext = () => ({ session: st.diff.session, open: st.diff.open,
     eligible: st.diff.open && diffPresentation().comparison && !differenceReason(),
@@ -1817,6 +1853,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   function updateFeedFilter(value) {
     const v = normalizeFilter(value);
     if (JSON.stringify(v) === JSON.stringify(filter())) return;
+    quietScrolls(); // A filter can clamp the viewport without user travel.
     batch(() => {
       retireFeedScroll();
       browseRevision++;
@@ -1877,7 +1914,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       await membershipReady;
       if (disposed) return;
       const ui = await api.settings("core.ui").catch(() => ({}));
-      setSt("ui", ui);
+      setSt("ui", { ...ui, nextImage: ui.nextImage === "older" || ui.nextImage === "newer" ? ui.nextImage : "auto" });
       // persisted info-panel split hydrates the uiSt tree the details pane
       // renders from (clamped — a wild stored value must not poison the
       // layout); infoLayout hydrates from its localStorage key at signal
@@ -2379,6 +2416,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
           const idx = findByFile(current()?.image);
           const next = idx >= 0 ? v[v.indexOf(idx) + dir] : null;
           if (next == null) return;
+          lastFeedDirection = dir;
           batch(() => { retireFeedScroll(); assignCurrent({ remote: host(), image: st.images[next].filename }); });
           mirrorCurrentHash();
           return;
@@ -2801,6 +2839,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // --- menu / settings rows -----------------------------------------------------
     menu: {
       setFilter(v) { setMenuFilter(v); },
+      async nextImage(value) {
+        setSt("ui", "nextImage", value);
+        await api.setSettings("core.ui", { nextImage: value }).catch(() => {});
+      },
       async sourcePrefix(on) {
         setSt("filePrefs", "sourcePrefix", on);
         await api.setSettings("core.files", { sourcePrefix: on }).catch(() => {});
@@ -2855,6 +2897,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     get deletePrefs() { return st.deletePrefs; },
     get ui() { return st.ui; },
     get judgmentPrefs() { return st.judgmentPrefs; },
+    get nextImage() { return st.ui.nextImage; },
     get filePrefs() { return st.filePrefs; },
     resizing,
     downloadName: (image) => namesFor(image).download,
@@ -2873,6 +2916,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     get diff() { return st.diff; },
     diffPair,
     diffSubject,
+    viewerFeedbackEntry,
     diffKind,
     diffViews,
     diffPresentation,
