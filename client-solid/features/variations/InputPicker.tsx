@@ -2,7 +2,7 @@ import { createSignal, createMemo, createEffect, createUniqueId, onMount, onClea
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { useClickOutside } from "../../lib/click-outside.js";
 import { focusMemory } from "./draft.js";
-import { Thumbnail } from "./Thumbnail.js";
+import { Thumbnail, ThumbnailJudgments } from "./Thumbnail.js";
 import { ImageAction } from "./ImageAction.js";
 import { SingleLineText } from "../../components/SingleLineText.js";
 import { popoverPlacement } from "../../lib/popover-placement.js";
@@ -304,9 +304,7 @@ function InputOptions(props) {
                 {...memory} {...peek} onFocus={event => { setActive(index()); memory.onFocus(event); }}
                  onClick={() => { setActive(index()); props.onToggle(name); }}>
                 {picture}
-                <Show when={markers().length}><span class="vz-input-judgments" aria-hidden="true">
-                  <For each={markers()}>{marker => <span class={`vz-input-judgment is-${marker.name}`} data-judgment={marker.name} />}</For>
-                </span></Show>
+                <ThumbnailJudgments markers={markers()} />
                 <Show when={name === props.current}><span class="vz-image-same" aria-hidden="true" /></Show>
                  <Show when={selected(name)}><span class="vz-input-selected" aria-hidden="true" innerHTML={iconSvg("check")} /></Show>
               </button>} />;

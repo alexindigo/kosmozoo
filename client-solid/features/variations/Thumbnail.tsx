@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { useImageDisplay, imageRequestUrl } from "../../lib/img-measure.js";
 import { focusMemory } from "./draft.js";
 import { SingleLineText } from "../../components/SingleLineText.js";
@@ -33,6 +33,14 @@ export function Thumbnail(props) {
         onClick={() => props.error ? props.onRetry() : setAttempt(n => n + 1)}>Retry</button>
     </div></Show>
   </div>;
+}
+
+export function ThumbnailJudgments(props) {
+  return <Show when={props.markers.length}>
+    <span class="vz-input-judgments" aria-hidden="true">
+      <For each={props.markers}>{marker => <span class={`vz-input-judgment is-${marker.name}`} data-judgment={marker.name} />}</For>
+    </span>
+  </Show>;
 }
 
 function ThumbnailAttempt(props) {

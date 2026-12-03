@@ -5,12 +5,14 @@
 // pane + bar), status stack, scroll-top button, workbench stage, feature
 // modals, delete confirmation, and the overlays (anchor info, keys panel).
 
-import { createEffect, onCleanup } from "solid-js";
+import { createEffect, onCleanup, Show } from "solid-js";
 import { useAppStore } from "../store/app-store.js";
 import { Header } from "./Header.js";
 import { BulkBar } from "./BulkBar.js";
 import { FeedRail } from "./FeedRail.js";
+import { FeedGlimmer } from "./FeedGlimmer.js";
 import { Grid } from "./Grid.js";
+import { FeedGrid } from "./FeedGrid.js";
 import { WorkspacePane } from "./WorkspacePane.js";
 import { WorkspaceBar } from "./WorkspaceBar.js";
 import { StatusStack } from "./StatusStack.js";
@@ -42,7 +44,14 @@ export function App() {
       <BulkBar />
       <main>
         <FeedRail />
-        <Grid />
+        <div class="feed-viewport">
+          <Show when={store.state.candidatesView() === "grid"} fallback={<Grid />}>
+            <FeedGrid />
+          </Show>
+          <Show when={store.state.host() && store.state.inventory.loading && store.state.inventory.revision === null}>
+            <FeedGlimmer />
+          </Show>
+        </div>
         <WorkspacePane />
         <WorkspaceBar />
       </main>

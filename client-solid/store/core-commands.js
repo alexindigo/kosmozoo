@@ -143,6 +143,9 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
     const index = state.imageIdxById().get(id);
     if (index !== undefined) return ops.feed.reveal(index);
   });
+  add("feed.swapView", { mode: oneOf("feed", "grid") }, ({ mode }) => ops.feed.swapView(mode));
+  add("feed.resizeTiles", { size: number }, ({ size }) => ops.feed.resizeTiles(size));
+  add("feed.selectTile", { id: string }, ({ id }) => ops.feed.selectTile(id));
   add("feed.top", {}, () => ops.feed.scrollTop());
   add("workspace.select", { space: value => typeof value === "string" && (state.workspaceSpaces?.().some(space => space.id === value) ?? ["details", "anchors"].includes(value)) }, ({ space }) => ops.ui.setWorkspace(space));
   add("metadata.layout", { layout: oneOf("split", "rev", "stacked", "stacked-rev") }, ({ layout }) => ops.ui.setInfoLayout(layout));

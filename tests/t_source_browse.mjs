@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { makeSourceBrowse, SOURCE_BROWSE_KEY } from "../client-solid/store/source-browse.js";
 import { makeAppStore } from "../client-solid/store/app-store.js";
 import { api } from "../client/js/api.mjs";
@@ -101,6 +101,69 @@ async function withBrowse(run, { url = "/", saved = storage() } = {}) {
     if (oldHistory === undefined) delete globalThis.history; else globalThis.history = oldHistory;
   }
 }
+
+Deno.test("bird's-eye: defaults, normalized tile size and reload persistence", async () => {
+  const saved = storage();
+  await withBrowse(({ store }) => {
+    assertEquals(store.state.candidatesView?.(), "feed");
+    assertEquals(store.state.gridTileSize(), 96);
+    for (const [input, expected] of [[20, 64], [900, 256], [172.6, 173], [155, 155]]) {
+      store.handles.invoke("feed.resizeTiles", { size: input });
+      assertEquals(store.state.gridTileSize(), expected);
+    }
+    assertThrows(() => store.handles.invoke("feed.resizeTiles", { size: NaN }), TypeError);
+    assertEquals(store.state.gridTileSize(), 155);
+    store.handles.invoke("feed.swapView", { mode: "grid" });
+  }, { saved });
+  await withBrowse(({ store }) => {
+    assertEquals(store.state.candidatesView(), "grid");
+    assertEquals(store.state.gridTileSize(), 155);
+  }, { saved });
+  const corrupt = storage({ "kosmozoo.candidatesView.v1": '{"mode":"unexpected","tileSize":"bad"}' });
+  await withBrowse(({ store }) => {
+    assertEquals(store.state.candidatesView(), "feed");
+    assertEquals(store.state.gridTileSize(), 96);
+  }, { saved: corrupt });
+});
+
+Deno.test("bird's-eye: swaps land on the current visible entry; selection and scrubbing keep grid open", async () => {
+  await withBrowse(({ store }) => {
+    const { state, actions, handles } = store;
+    actions.folders.select("a");
+    actions.current.set("h", "a/deep/image.png");
+    const current = state.current();
+    const list = state.entriesWithKnownSize().map((_, i) => state.feedEntryAt(i).id);
+    const feedReveals = [], gridReveals = [];
+    const col = { scrollTop: 0, clientHeight: 500, clientWidth: 300 };
+    const removeFeed = actions.feed.register({ scrollEl: col,
+      virtualizer: { getVirtualItems: () => [], scrollToIndex: pos => feedReveals.push(pos) } });
+    handles.invoke("feed.swapView", { mode: "grid" });
+    assertEquals(state.candidatesView?.(), "grid");
+    assertEquals(state.current(), current);
+    removeFeed();
+    const removeGrid = actions.feed.registerGrid({ visibleRange: () => [0, 1], ready: () => true,
+      reveal: pos => gridReveals.push(pos) });
+    assertEquals(gridReveals, [list.indexOf("h:a/deep/image.png")]);
+    assertEquals(state.candidatesRange(), [0, 1]);
+    handles.invoke("feed.selectTile", { id: "h:ab/sibling.png" });
+    assertEquals(state.current(), current, "a stale/off-scope tile cannot change selection");
+    handles.invoke("feed.revealEntry", { id: "h:a/visible.png" });
+    assertEquals(gridReveals.at(-1), list.indexOf("h:a/visible.png"));
+    assertEquals(state.current(), current, "scrubbing is only scroll in grid");
+    handles.invoke("feed.selectTile", { id: "h:a/visible.png" });
+    assertEquals(state.currentEntry()?.entry.filename, "a/visible.png");
+    assertEquals(state.candidatesView(), "grid");
+    assertEquals(state.selectedFolder(), "a");
+    assertEquals(state.entriesWithKnownSize().map((_, i) => state.feedEntryAt(i).id), list);
+    handles.invoke("feed.swapView", { mode: "feed" });
+    removeGrid();
+    const removeNewFeed = actions.feed.register({ scrollEl: col,
+      virtualizer: { getVirtualItems: () => [], scrollToIndex: pos => feedReveals.push(pos) } });
+    assertEquals(feedReveals, [list.indexOf("h:a/visible.png")]);
+    assertEquals(state.currentEntry()?.entry.filename, "a/visible.png");
+    removeNewFeed();
+  });
+});
 
 Deno.test("browse URLs: canonical full paths, filter/folder/unrelated query and encoded input diff sources round-trip once", () => {
   const old = globalThis.location;

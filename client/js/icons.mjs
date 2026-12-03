@@ -96,6 +96,8 @@ const PATHS = {
   <path d="M4 18h16" />`,
   "layout-split": `<rect x="3" y="3" width="18" height="18" rx="2" />
   <line x1="15" y1="3" x2="15" y2="21" />`,
+  "feed-cards": `<rect x="4" y="3" width="16" height="8" rx="1.5" /><rect x="4" y="14" width="16" height="7" rx="1.5" />`,
+  "feed-grid": `<rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" />`,
   "layout-stacked": `<rect x="3" y="3" width="18" height="18" rx="2" />
   <line x1="3" y1="15" x2="21" y2="15" />`,
   "layout-rev": `<rect x="3" y="3" width="18" height="18" rx="2" />

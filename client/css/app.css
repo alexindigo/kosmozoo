@@ -129,7 +129,11 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
  is a static flex child of <main> (declared in App.tsx) that pushes the
  feed column right, like the right rail pushes the workspace panels;
  FeedRail.tsx renders its ticks/labels as JSX. */
-#feedRail { position: relative; flex: 0 0 28px; align-self: stretch;
+.feed-rail-column { flex: 0 0 32px; display: flex; flex-direction: column; min-height: 0; }
+.feed-view-controls { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 3px; }
+.feed-tile-size { writing-mode: vertical-lr; direction: rtl; inline-size: 88px; block-size: 22px;
+  margin: 0; accent-color: var(--secondary); cursor: pointer; }
+#feedRail { position: relative; flex: 1; min-height: 0; align-self: stretch;
   /* rail geometry is owned HERE (js reads these custom properties — the
  rail's capacity/scrub math can never silently desync from the CSS):
  tick step = height + gap; the labels reserve top/bottom bands */
@@ -138,6 +142,7 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
   --fr-tick-inset: 8px;
   --fr-band-alt: color-mix(in srgb, var(--background) 94%, var(--foreground));
   cursor: pointer; user-select: none; touch-action: none; }
+#feedRail.fr-hidden { visibility: hidden; }
 #feedRail .fr-tape { position: absolute; inset-inline: 0; top: var(--fr-label-top); bottom: var(--fr-label-bottom); }
 #feedRail .fr-row { height: var(--fr-tick-step); padding-inline: var(--fr-tick-inset) 2px;
   display: flex; align-items: flex-start; background: var(--background); }
@@ -215,11 +220,11 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 /* workspace bar: one button per space, pinned to the window's right edge */
 #wsBar { flex: 0 0 32px; display: flex; flex-direction: column; align-items: center;
   gap: 6px; padding: 8px 6px 8px 0; }
-#wsBar button { width: 26px; height: 26px; display: grid; place-items: center;
+#wsBar button, .rail-view-button { width: 26px; height: 26px; display: grid; place-items: center;
   background: var(--focused-background); border: 1px solid var(--lifted); border-radius: 6px;
   color: var(--foreground-dim); cursor: pointer; padding: 0; }
-#wsBar button:hover { color: var(--foreground); border-color: var(--foreground-mid); }
-#wsBar button.on { color: var(--secondary); border-color: var(--secondary); }
+#wsBar button:hover, .rail-view-button:hover { color: var(--foreground); border-color: var(--foreground-mid); }
+#wsBar button.on, .rail-view-button.on { color: var(--secondary); border-color: var(--secondary); }
 
 /* details space: current image's full metadata */
 /* overflow-x hidden: an x-shift (e.g. scrollIntoView from a filename link)
@@ -1157,6 +1162,12 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-thumbnail img { grid-area: 1 / 1; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .vz-input-tile { width: 100%; height: auto; aspect-ratio: 1; }
 .vz-input-tile .vz-input-option { grid-area: 1 / 1; }
+.feed-grid { position: relative; }
+.feed-grid-row { position: absolute; inset-inline: 0; display: grid; justify-content: center;
+  grid-template-columns: repeat(var(--feed-tile-columns), var(--feed-tile-size)); column-gap: var(--feed-tile-gap); }
+.feed-grid-tile { aspect-ratio: 1; height: auto; }
+.feed-grid-tile.on { border-color: var(--secondary); }
+.feed-grid-tile:focus-visible { outline: 2px solid var(--foreground); }
 .vz-thumbnail-pending { grid-area: 1 / 1; align-self: center; justify-self: center;
   padding: 4px; text-align: center; font: 11px/14px system-ui; color: var(--foreground-mid); }
 .vz-thumbnail-pending:not(.vz-thumbnail-acquiring) { place-self: stretch; padding: 0; border-radius: inherit; }

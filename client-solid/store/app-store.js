@@ -26,6 +26,7 @@ import { isEntryName, isFolderPath } from "/shared/entry-path.mjs";
 import { compileVisibility, inFolder } from "/js/image-visibility-model.mjs";
 import { formatVersion } from "/shared/version.mjs";
 import { makeSourceBrowse } from "./source-browse.js";
+import { candidatesViewPreference, normalizeTileSize } from "./candidates-view.js";
 import { makeSourceSelection } from "./source-selection.js";
 import { makeSourceFreshness } from "./source-freshness.js";
 import { makeRuntimeIdentity } from "./runtime-identity.js";
@@ -212,6 +213,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // the feed's virtualizer — the scroll-state data source (visible range,
   // total size); components derive from it instead of walking the DOM
   const [feedVirtualizer, setFeedVirtualizer] = createSignal(null);
+  const preference = candidatesViewPreference(storage);
+  const [candidatesPrefs, setCandidatesPrefs] = createSignal(preference.read());
+  const candidatesView = () => candidatesPrefs().mode;
+  const gridTileSize = () => candidatesPrefs().tileSize;
+  const [gridRegistration, setGridRegistration] = createSignal(null);
+  const [candidateLanding, setCandidateLanding] = createSignal(null);
   // a divider drag is in flight — App renders the body-level cursor class
   // from this ONE signal : no component touches document.body directly)
   const [resizing, setResizing] = createSignal(false);
@@ -725,21 +732,33 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     if (gestureStart != null) gestureStart += applied;
   }
 
-  function restoreToIndex(idx) {
+  function restoreToIndex(idx, { preserveCurrent = false } = {}) {
     if (idx < 0) return;
     // the virtualizer's index space is the size-known list (a subset of
     // view) — map into IT, not the view (they only coincide when every
     // entry's size is known)
     const knownPos = entriesWithKnownSize().indexOf(idx);
     if (knownPos < 0) return;
+    if (candidatesView() === "grid") {
+      const grid = gridRegistration();
+      if (grid?.ready()) grid.reveal(knownPos);
+      else queueCandidateLanding(st.images[idx].id);
+      return;
+    }
     // The core resolves a jump from its measurement memo, refreshed only when
     // read; a known-list change in this same turn would otherwise leave the
     // one scrollToIndex looking up a stale (or absent) item and silently not move.
     seams.virtualizer?.getMeasurements?.();
-    seams.virtualizer?.scrollToIndex(knownPos, { align: "center" });
     // a programmatic center, not user scrolling — keep the snap from
     // immediately pulling the centered card back to the top edge
     quietScrolls();
+    // A view swap is not browsing, including when centering clamps at an edge.
+    const col = feedScrollEl(), before = col?.scrollTop;
+    seams.virtualizer?.scrollToIndex(knownPos, { align: "center" });
+    if (preserveCurrent && col?.scrollTop !== before) {
+      setSuppressSettleCurrent(true);
+      pendingCompensatedTop = col.scrollTop;
+    }
     wantRangeNow();
   }
 
@@ -995,6 +1014,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       browseRevision++;
       setAcquisitionRevision((v) => v + 1);
       setBrowseRestore(null);
+      setCandidateLanding(null);
       browseTarget = { ...target, folder: hostsView()[host()]?.kind === "folder" ? "" : target.folder ?? "", filter: target.filter ?? "" };
       setSelectedFolder(browseTarget.folder); setFilter(normalizeFilter(browseTarget.filter));
     });
@@ -1404,14 +1424,16 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // resolver walks VIEW positions — the visible window's edges are mapped
   // between the two so the behind window covers every pending entry above
   // the first visible, and the ahead window stages past the last.
-  function stageResolveAhead() {
-    const vz = feedVirtualizer();
-    const items = vz?.getVirtualItems() ?? [];
-    if (!items.length) return;
+  function stageResolveAhead(range) {
+    if (!range) {
+      const items = feedVirtualizer()?.getVirtualItems() ?? [];
+      if (!items.length) return;
+      range = [items[0].index, items[items.length - 1].index];
+    }
     const known = entriesWithKnownSize();
     const v = view();
-    const firstView = v.indexOf(known[items[0].index]);
-    const lastView = v.indexOf(known[items[items.length - 1].index]);
+    const firstView = v.indexOf(known[range[0]]);
+    const lastView = v.indexOf(known[range[1]]);
     if (firstView < 0 || lastView < 0) return;
     sizes_.resolveAhead(v, firstView, lastView);
   }
@@ -1445,6 +1467,61 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return frame?.ready === false || !Number.isFinite(frame?.width) || frame.width <= 0 ||
       !Number.isFinite(frame?.height) || frame.height <= 0 ? null : frame;
   }
+  function candidatesRange() {
+    if (candidatesView() === "grid") return gridRegistration()?.visibleRange() ?? null;
+    const frame = feedFrame(feedRegistration());
+    if (!frame) return null;
+    const top = feedScrollTop(), bottom = top + frame.height;
+    let first = Infinity, last = -1;
+    for (const item of frame.items ?? []) {
+      if (item.end <= top || item.start >= bottom) continue;
+      first = Math.min(first, item.index);
+      last = Math.max(last, item.index);
+    }
+    return last < 0 ? null : [first, last];
+  }
+
+  function queueCandidateLanding(id, currentOnly = false) {
+    setCandidateLanding(id ? { id, currentOnly, mode: candidatesView(), revision: browseRevision } : null);
+  }
+  function tryCandidateLanding() {
+    const request = candidateLanding();
+    if (!request || request.mode !== candidatesView()) return;
+    const position = feedPositionOf(request.id);
+    if (request.revision !== browseRevision || request.currentOnly && currentEntry()?.entry.id !== request.id ||
+        position == null && !view().includes(imageIdxById().get(request.id))) {
+      untrack(() => setCandidateLanding(null));
+      return;
+    }
+    if (position == null || !(request.mode === "grid" ? gridRegistration()?.ready() : feedFrame(feedRegistration()))) return;
+    untrack(() => {
+      setCandidateLanding(null);
+      restoreToIndex(imageIdxById().get(request.id), { preserveCurrent: request.currentOnly });
+    });
+  }
+  createEffect(tryCandidateLanding);
+
+  // Both views feed the same size/metadata owners. Grid mounts thumbnail
+  // display leases only for its row window; it never starts full feed cards.
+  createEffect(() => {
+    acquisitionRevision();
+    if (candidatesView() !== "grid" || !gridRegistration()?.ready() || !ownsSession(sourceSession) ||
+        !sourceSession.inventoryReady || sourceSession.pendingBrowse || st.inventory.loading) return;
+    const range = candidatesRange(), pending = pendingSizeCount();
+    if (!range) {
+      if (!entriesWithKnownSize().length && pending) untrack(() => sizes_.resolveAhead(view(), 0, 0));
+      return;
+    }
+    const ids = [];
+    for (let i = range[0]; i <= range[1]; i++) {
+      const id = feedEntryAt(i)?.id;
+      if (id) ids.push(id);
+    }
+    untrack(() => {
+      wantRangeNow(ids);
+      if (pending) stageResolveAhead(range);
+    });
+  });
   // ONE readiness -> acquisition reconciliation. Geometry/range changes are
   // real dependencies, independent of permission to commit scrolling state.
   createEffect(() => {
@@ -1452,7 +1529,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const registration = feedRegistration(), s = sourceSession;
     const ce = currentEntry(), known = entriesWithKnownSize(), pending = pendingSizeCount();
     const loading = st.inventory.loading;
-    if (disposed || !ownsSession(s) || !s.inventoryReady || s.pendingBrowse || loading || feedActivity() !== "settled" || !registration) return;
+    if (disposed || candidatesView() !== "feed" || !ownsSession(s) || !s.inventoryReady || s.pendingBrowse || loading || feedActivity() !== "settled" || !registration) return;
     const frame = feedFrame(registration);
     if (!frame) return;
     const items = frame.items ?? [];
@@ -2533,6 +2610,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
           setFeedVirtualizer(seamsIn?.virtualizer ?? null);
           setFeedRegistration(registration);
         });
+        untrack(tryCandidateLanding);
         return () => {
           if (feedRegistration() !== registration) return;
           retireExposure();
@@ -2541,6 +2619,34 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
             setFeedRegistration(null); setFeedScrollEl(null); setFeedVirtualizer(null);
           });
         };
+      },
+      registerGrid(seamsIn) {
+        setGridRegistration(seamsIn);
+        untrack(tryCandidateLanding);
+        return () => { if (gridRegistration() === seamsIn) setGridRegistration(null); };
+      },
+      swapView(mode) {
+        if (mode === candidatesView()) return;
+        const next = { ...candidatesPrefs(), mode };
+        batch(() => {
+          retireFeedScroll();
+          window_.freeze();
+          lastAcquisition = null;
+          setCandidatesPrefs(next);
+          queueCandidateLanding(currentEntry()?.entry.id, true);
+        });
+        preference.write(next);
+      },
+      resizeTiles(size) {
+        const next = { ...candidatesPrefs(), tileSize: normalizeTileSize(size) };
+        if (next.tileSize === gridTileSize()) return;
+        setCandidatesPrefs(next);
+        preference.write(next);
+      },
+      selectTile(id) {
+        const position = feedPositionOf(id);
+        if (candidatesView() !== "grid" || position == null || currentEntry()?.entry.id === id) return;
+        actions.current.set(host(), feedEntryAt(position).filename);
       },
       restoreToIndex,
       // Reveal one entry: immediately when its size is known, else once it is
@@ -2560,6 +2666,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       retryImage(id) { window_.retry(id); },
       // floating button: back to the top of the feed
       scrollTop() {
+        if (candidatesView() === "grid") { gridRegistration()?.reveal(0); return; }
         const col = feedScrollEl();
         if (!col) return;
         quietScrolls();
@@ -2961,6 +3068,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     keysPanelOpen,
     workspace,
     infoLayout,
+    candidatesView,
+    gridTileSize,
+    candidatesRange,
+    gridScrollTop: () => gridRegistration()?.scrollTop?.(),
+    gridThumbnail(id) {
+      const entry = st.images[imageIdxById().get(id)];
+      return entry && mediaKind(entry.filename) === "image" ? outputDisplayUrl(entry) : null;
+    },
     feedScrollEl,
     feedScrollTop,
     feedMotionRevision,
