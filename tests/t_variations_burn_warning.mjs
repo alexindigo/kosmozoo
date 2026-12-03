@@ -136,7 +136,8 @@ Deno.test("burn evidence: each admitted target uses its own model and exact base
   assertEquals(result.map(({ count, problem }) => [count, problem]), [[2, null], [2, null]]);
   assertEquals(result.map(p => p.burn), [reply([group(["target"], flux, seed, 2)])[0].burn,
     reply([group(["target"], otherModel, neighbor, 2)], facts(otherModel, neighbor))[0].burn]);
-  assertEquals(planCohort({ targets, recipe, cohortMode: "bulk" }), result.map(({ burn: _burn, ...old }) => old),
+  assertEquals(result.map(p => p.seedOverridden), [false, false]);
+  assertEquals(planCohort({ targets, recipe, cohortMode: "bulk" }), result.map(({ burn: _burn, seedOverridden: _seedOverridden, ...old }) => old),
     "saved admission and other callers retain their old shape");
 });
 
@@ -156,6 +157,20 @@ Deno.test("burn evidence: varied model and adjacent 64-bit seeds stay distinct; 
   assertEquals(limited.burn.groups.filter(g => g.seed !== null).length, 1);
   assertEquals(limited.burn.groups.filter(g => g.seed === null).reduce((n, g) => n + g.count, 0), 3);
   assertEquals(limited.count, result.count, "a projection cap never caps admission");
+});
+
+Deno.test("burn evidence: randomization drops the same-seed claim, except when a seed override wins", async () => {
+  const { base, varied, target, bind } = await engineFixture();
+  const t = target(flux, seed, 0);
+  for (const [recipe, override] of [[base, false], [varied, true]]) {
+    recipe.seed.root.values.mode = "per-job";
+    const [result] = planCohort({ targets: [bind(recipe, t, 0)], recipe, cohortMode: "single", includeBurn: true });
+    assertEquals(result.problem, null);
+    assertEquals(result.burn.target.seed, String(seed));
+    const jobs = result.burn.groups.filter(job => job.model === flux);
+    assert(jobs.length > 0);
+    assertEquals(jobs.some(job => compareBurnRisk({ ...facts(flux, seed), host: "fake" }, { ...job, host: "fake" }).sameSeed), override);
+  }
 });
 
 // All pending inspection I/O is controlled here. One task turn lets promise
@@ -232,7 +247,7 @@ Deno.test("preview pool: out-of-order completion keeps ordered counts, problems 
   assertEquals(rows[1].problem.target, { index: 1, source: "fake", name: "image-1.png" });
   assertEquals(rows[1].problem.numbers.status, 404);
   for (const i of [0, 2]) assertEquals(rows[i], {
-    index: i, count: 2, problem: null,
+    index: i, count: 2, problem: null, seedOverridden: false,
     counts: { requested: 2, applicable: 2, distinct: 2, excluded: 0, admitted: 2 }, notices: [],
     burn: { target: facts(flux, seed - BigInt(i)), groups: [group(["target"], flux, seed - BigInt(i), 2)], truncated: false },
   });

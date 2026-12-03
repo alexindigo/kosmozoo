@@ -10,12 +10,13 @@ import { imageIdentity, snapshotDraft, validImageSet, pexelsFileName } from "./r
 import { admitResourceTransfer } from "./compile.mjs";
 import { parameterIndex } from "./shared.mjs";
 import { foldCohortTarget, planTarget, countingTarget, bindCohortRecipe } from "./cohort-plan.mjs";
+import { drawSeed, intersectSeedBounds } from "./seed-mode.mjs";
 import { makeTargetPool } from "./target-pool.mjs";
 import { makeTargetStream } from "./target-stream.mjs";
 import { makeTargetExecution } from "./target-execution.mjs";
 import { VARIATION_TARGET_SLOTS } from "./limits.mjs";
 import { inspectSource, projectInspection, missingRecallDeclaration, projectLocalRecall } from "./inspection.mjs";
-import { inspectDestination } from "./destination.mjs";
+import { inspectDestination, inspectDestinationGraph } from "./destination.mjs";
 import { readImage } from "./folder-images.mjs";
 import { problemFrom, variationProblem, problemError } from "./problems.mjs";
 
@@ -304,9 +305,8 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           }
           const r = throwInspection(await inspectSource(app, target.host, target.filename, target.context ?? { origin: target.origin }, archived));
           signal?.throwIfAborted();
-          const catalogue = await inspectDestination(app, { graph: r.graph, hash: r.context.graphHash, name: target.filename,
-            original: projectInspection(r, target.filename), originContext: r.context, destination: body.destination });
-          throwInspection(catalogue);
+          const { catalogue, schema } = throwInspection(await inspectDestinationGraph(app, { graph: r.graph, hash: r.context.graphHash, name: target.filename,
+            original: projectInspection(r, target.filename), originContext: r.context, destination: body.destination }));
           signal?.throwIfAborted();
           const graphResources = {}, targetResources = [...resources, { id: `target-${index}`, host: target.host, root: "output", name: target.filename, hash: r.context.graphHash }];
           for (const parameter of catalogue.parameters.filter(p => p.kind === "image")) {
@@ -325,7 +325,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
             targetResources.push({ id: resourceId, ...ref, value, host: target.host, hash }); graphResources[parameter.id] = resourceId;
           }
           current(target); if (body.destination) currentDestination(body.destination);
-          counted = countingTarget({ ...target, graph: r.graph, catalogue, graphResources }, recipe, targetResources, body.destination, index);
+          counted = countingTarget({ ...target, graph: r.graph, catalogue, schema, graphResources }, recipe, targetResources, body.destination, index);
         } catch (error) {
           signal?.throwIfAborted();
           counted = countingFailure(target, index, error);
@@ -387,7 +387,11 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
       return { id, format: 1, createdAt: row.created_at, captureState: row.capture_state, outcome: row.outcome,
         submission: { sent: summary.effects.sent, total: row.total_count },
         snapshotHash: row.manifest_digest ?? row.snapshot_hash ?? null, summary, ...raw,
-        effects: effects.map(e => ({ id: e.effect_id, kind: e.kind, state: e.state, result: e.result_json ? data(e.result_json) : null })),
+        effects: effects.map(e => {
+          const randomSeed = raw.recipe?.seed?.root?.values.mode === "per-job" && e.kind === "permutation" ? data(e.request_json)?.randomSeed : undefined;
+          return { id: e.effect_id, kind: e.kind, state: e.state, result: e.result_json ? data(e.result_json) : null,
+            ...(randomSeed === undefined ? {} : { randomSeed }) };
+        }),
         admission: refs ? (row.admitted_total === null ? null : refs.map(t => data(t.evidence_json))) : admission?.result_json ? data(admission.result_json).targets : null,
         targets: refs ? refs.map(logReference) : snapshot?.targets ?? data(row.targets_json),
         resources: snapshot?.resources ?? store.variationResources(id).map(descriptorOf) };
@@ -452,6 +456,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           const { hash } = await attach(id, descriptor.id, bytes, canonical(provenance));
           return { ...provenance, hash };
         }, signal));
+        const seedBounds = [];
         const options = { cohortMode: row.cohort_mode, recipe: raw.recipe, destination: data(row.destination_json) };
         const count = async index => {
           const target = captureTarget(index), destination = options.destination ?? target.origin;
@@ -478,7 +483,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           contentHash = hash; resourceId = targetResource.id; graphHash = await digest(graph);
           const r = throwInspection(await inspectSource(app, target.host, target.filename, { origin: target.origin, graphHash: hash }, { graph, hash }));
           contextJson = canonical(r.context);
-          const catalogue = throwInspection(await inspectDestination(app, { graph, hash, name: target.filename,
+          const { catalogue, schema } = throwInspection(await inspectDestinationGraph(app, { graph, hash, name: target.filename,
             original: projectInspection(r, target.filename), originContext: r.context, destination }));
           const graphResources = {}, targetResources = [...resources, { ...targetResource, hash }];
           for (const p of catalogue.parameters.filter(p => p.kind === "image")) {
@@ -501,7 +506,8 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
               hash: archived.hash, root: reference.root, value: descriptor.value });
           }
             current(target); currentDestination(destination);
-            evidence = foldCohortTarget(countingTarget({ ...target, graph, catalogue, graphResources }, raw.recipe, targetResources, destination, index), index, options);
+            evidence = foldCohortTarget(countingTarget({ ...target, graph, catalogue, schema, graphResources }, raw.recipe, targetResources, destination, index), index,
+              { ...options, captureSeedBounds: bounds => { seedBounds[index] = bounds; } });
           } catch (error) {
             signal?.throwIfAborted();
             evidence = foldCohortTarget(countingFailure(target, index, error), index, options);
@@ -524,7 +530,9 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
         if (failure) throw failure.reason;
         stillCapturing();
         for (const descriptor of raw.resources) if (["input", "reference"].includes(descriptor.kind)) current(referenceTarget(descriptor, [first]));
-        const sealed = store.variationLogSeal(id, row.summary_json, canonical({ ...raw, resources }));
+        const bounds = seedBounds.reduce(intersectSeedBounds, null);
+        const sealed = store.variationLogSeal(id, row.summary_json, canonical({ ...raw, resources,
+          ...(bounds ? { randomSeed: String(drawSeed(bounds)) } : {}) }));
         const indices = store.variationLogAdmittedIndices(id);
         if (indices.length) {
           const manifest = sealed.manifest_digest;

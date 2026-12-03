@@ -164,7 +164,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         if (!choices.has(receipt.value)) choices.set(receipt.value, { resourceId, hash: receipt.hash });
       }
       const inspection = throwInspection(await inspectSource(app, destination.source, target.filename, { origin: destination, graphHash: saved.hash }, { graph, hash: saved.hash }));
-      const { plan, count: actual } = planTarget({ target: { ...target, catalogue: projectInspection(inspection, target.filename) },
+      const { plan, randomSeeds, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename) },
         cohortMode: row.cohort_mode, recipe: document.recipe, destination, resourceValues });
       if (count !== actual) throw reject("history-count", { ...where, numbers: { expected: count, actual } }, 409);
       const body = { id: target.id, host: target.host, filename: target.filename, ...plan.payload, context: inspection.context,
@@ -175,6 +175,8 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
       // disposition in the sealed proof consumed by the browser.
       const expectedExecution = plan.operations.filter(op => op.disposition !== "absent-relative-numeric");
       const response = await executeTarget({ body, inspection: () => inspection, journal: {
+        randomSeeds,
+        runSeed: document.randomSeed,
         async beforeSends(proof) {
           if (proof.total !== count || !sameJsonValue(proof.operations, expectedExecution)) throw integrity();
           await prepare("plan", "plan", { ...base, planHash, ...proof, operations: plan.operations });
@@ -185,11 +187,11 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         },
         sendsDone,
         isCurrent: () => app.backings.isCurrent(inspection.token) && app.backings.isCurrent(sourceToken),
-        async skip({ index: jobIndex, perm, problem }) {
-          const request = { ...base, planHash, jobIndex, changes: perm };
+        async skip({ index: jobIndex, perm, problem, randomSeed }) {
+          const request = { ...base, planHash, jobIndex, changes: perm, ...(randomSeed === undefined ? {} : { randomSeed }) };
           store.variationLogSkipJob(id, index, `job-${jobIndex}`, canonical(request), await digest(request), canonical({ sent: false, problem }), leaseId);
         },
-        submit(job, { index: jobIndex, perm, applied, selections, naming, outputNames }) {
+        submit(job, { index: jobIndex, perm, applied, selections, naming, outputNames, randomSeed }) {
           const effectId = `job-${jobIndex}`, proof = { index: jobIndex, applied, selections, naming };
           let claimed = false, sent = false;
           const request = submitPrompt(inspection.backing, job, {
@@ -197,7 +199,8 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
             async beforeSend(body) {
               const imageChanges = Object.fromEntries([...imageBindings].filter(([pid]) => Object.hasOwn(perm, pid)).map(([pid, choices]) => [pid, choices.get(perm[pid])]));
               const requestHash = await sha256(new TextEncoder().encode(body));
-              await prepare(effectId, "permutation", { ...base, planHash, jobIndex, changes: perm, imageChanges, bindings, outputNames, proof }, leaseId, requestHash);
+              await prepare(effectId, "permutation", { ...base, planHash, jobIndex, changes: perm, imageChanges, bindings, outputNames, proof,
+                ...(randomSeed === undefined ? {} : { randomSeed }) }, leaseId, requestHash);
               requireCurrent(); claim(effectId); claimed = true;
             },
             onSent() { sent = true; store.variationLogEffectSent(id, index, effectId); },

@@ -44,7 +44,7 @@ export function HistoryEntry(props) {
         <Show when={props.onInspect}><button type="button" class="vh-inspect" aria-expanded={!!effects()} onClick={() => effects() ? setEffects(null) : invoke(async () => {
           const record = await props.onInspect(); if (alive) setEffects(historyPresentation(record));
         })}><span>Inspect saved effects</span><span class="vh-chevron" innerHTML={iconSvg("chevron-down", 16)} /></button></Show>
-        <Show when={effects()}><For each={effects().details}>{effect => <div class="vh-effect" data-effect-id={effect.id}>
+        <Show when={effects()}><Show when={effects().randomSeed}><p>Run seed: {effects().randomSeed}</p></Show><For each={effects().details}>{effect => <div class="vh-effect" data-effect-id={effect.id}>
           <SingleLineText value={effect.caption} /><ProblemFeedback problems={effect.problems} />
         </div>}</For></Show>
       </div>

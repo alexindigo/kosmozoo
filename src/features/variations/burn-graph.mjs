@@ -1,23 +1,50 @@
 import { basename } from "../../extractor.mjs";
 import { paramId } from "../../parameters.mjs";
+import { dependencyClosure } from "../../graph.mjs";
 
 export function exactBurnSeed(value) {
   if (typeof value === "bigint" || Number.isSafeInteger(value)) return String(value);
   return typeof value === "string" && /^[+-]?\d+$/.test(value) ? String(BigInt(value)) : null;
 }
 
+const graphNodes = graph => graph && typeof graph === "object" && !Array.isArray(graph)
+  ? Object.entries(graph).filter(([, node]) => node && typeof node === "object") : [];
+const seedRoots = nodes => [
+  ...nodes.filter(([, node]) => node.class_type === "KSampler"),
+  ...nodes.filter(([, node]) => {
+    const type = String(node.class_type ?? "").toLowerCase();
+    return node.class_type !== "KSampler" && type.includes("sampler") && !type.includes("select") && typeof node.inputs?.steps === "number" && node.inputs?.seed != null;
+  }),
+].map(entry => [entry, "seed"]).concat(nodes.filter(([, node]) => String(node.class_type ?? "").toLowerCase().includes("randomnoise")).map(entry => [entry, "noise_seed"]));
+const followedSeed = (graph, value) => {
+  const id = String(value[0]);
+  return Object.hasOwn(graph, id) && graph[id] ? [id, graph[id]] : null;
+};
+
+export function samplerSeedParameters(graph, outputIds = null, acceptEdge) {
+  const kept = outputIds === null ? null : dependencyClosure(graph, outputIds, acceptEdge);
+  const carriers = new Map();
+  for (const [entry, rootKey] of seedRoots(graphNodes(graph))) {
+    if (kept && !kept.has(entry[0])) continue;
+    const value = entry[1].inputs?.[rootKey];
+    const linked = Array.isArray(value) && value.length;
+    const carrier = linked ? followedSeed(graph, value) : entry, key = linked ? "seed" : rootKey;
+    if (!carrier || exactBurnSeed(carrier[1].inputs?.[key]) === null) continue;
+    const nodeId = carrier[0], id = paramId(nodeId, key);
+    if (!carriers.has(id)) carriers.set(id, { id, nodeId, key, overrides: [id] });
+    const rootId = paramId(entry[0], rootKey), overrides = carriers.get(id).overrides;
+    if (!overrides.includes(rootId)) overrides.push(rootId);
+  }
+  return [...carriers.values()];
+}
+
 // Same carrier discovery as the display extractor, but never read seeds from
 // its rounded projection. Discover once, then overlay admitted assignments.
 export function burnGraphReader(graph) {
-  const nodes = graph && typeof graph === "object" && !Array.isArray(graph)
-    ? Object.entries(graph).filter(([, node]) => node && typeof node === "object") : [];
+  const nodes = graphNodes(graph);
   const first = bit => nodes.find(([, node]) => String(node.class_type ?? "").toLowerCase().includes(bit));
-  const sampler = nodes.find(([, node]) => node.class_type === "KSampler") ?? nodes.find(([, node]) => {
-    const type = String(node.class_type ?? "").toLowerCase();
-    return type.includes("sampler") && !type.includes("select") && typeof node.inputs?.steps === "number" && node.inputs?.seed != null;
-  });
   const unet = first("unetloader"), checkpoint = first("checkpointloader");
-  const noise = first("randomnoise"), seedNode = first("seed");
+  const roots = [...seedRoots(nodes), [first("seed"), "seed"]];
   const input = (entry, key, assigned) => {
     if (!entry) return null;
     const [id, node] = entry;
@@ -29,17 +56,18 @@ export function burnGraphReader(graph) {
     // Follow the same one-hop link as the extractor's followSeed. A link may
     // itself be a compiled choice, or the linked seed may have a numeric axis.
     if (Array.isArray(value) && value.length) {
-      const id = String(value[0]);
-      return graph && Object.hasOwn(graph, id) && graph[id] ? exactBurnSeed(input([id, graph[id]], "seed", assigned)) : null;
+      return exactBurnSeed(input(followedSeed(graph, value), "seed", assigned));
     }
     return exactBurnSeed(value);
   };
   return assigned => {
     const model = input(unet, "unet_name", assigned), fallback = input(checkpoint, "ckpt_name", assigned);
+    let seed = null;
+    for (const [entry, key] of roots) if ((seed = seedInput(entry, key, assigned)) !== null) break;
     return {
       model: basename((typeof model === "string" || typeof model === "number") && model ||
         (typeof fallback === "string" || typeof fallback === "number") && fallback || null) || null,
-      seed: seedInput(sampler, "seed", assigned) ?? seedInput(noise, "noise_seed", assigned) ?? seedInput(seedNode, "seed", assigned),
+      seed,
     };
   };
 }

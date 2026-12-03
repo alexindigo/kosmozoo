@@ -5,9 +5,10 @@ import { graphParameters, editableParameter, stringifyExactJson, parameterCurren
 import { parameterIndex, catalogueParams, paramId } from "./shared.mjs";
 import { variationProblem } from "./problems.mjs";
 import { editorDomain } from "./recipe-model.mjs";
+import { samplerSeedParameters } from "./burn-graph.mjs";
 
 const PARAMETER_CHANNELS = { numeric: "params", image: "stringParams", enum: "enumParams", text: "textParams" };
-export function parameterCatalogue(graph, schema = {}) {
+export function parameterCatalogue(graph, schema = {}, seedOutputs = null) {
   const parameters = graphParameters(graph, schema);
   const catalogue = Object.fromEntries(Object.values(PARAMETER_CHANNELS).map(channel => [channel, []]));
   for (const parameter of parameters) {
@@ -15,7 +16,7 @@ export function parameterCatalogue(graph, schema = {}) {
     if (editable) catalogue[PARAMETER_CHANNELS[editable.kind]].push(editable);
   }
   parameterIndex(catalogueParams(catalogue), graph);
-  return { ...catalogue, parameters };
+  return { ...catalogue, parameters, seedParameters: samplerSeedParameters(graph, seedOutputs) };
 }
 export const stripExtension = name => { const dot = name.lastIndexOf("."); return dot > 0 ? name.slice(0, dot) : name; };
 export const outputPath = value => {
@@ -74,7 +75,7 @@ export async function inspectSource(app, collection, name, expected = null, arch
 export function projectInspection(r, name) {
   const producing = findProducingOutputNode(r.graph, name, r.outputClasses ?? new Set());
   const targets = outputNamingTargets(r.graph, name, producing?.id, r.outputClasses ?? new Set());
-  const catalogue = parameterCatalogue(r.graph, r);
+  const catalogue = parameterCatalogue(r.graph, r, producing ? [producing.id] : r.outputClasses ? targets.map(target => target.nodeId) : null);
   const problems = (r.schemaWarnings ?? []).flatMap(warning => Object.entries(r.graph).filter(([, node]) => node.class_type === warning.type).map(([id]) => {
     const input = warning.input.slice(warning.type.length + 1), parameter = catalogue.parameters.find(parameter => parameter.nodeIds.includes(id) && (parameter.key === input || parameter.key.startsWith(input + ".")));
     return variationProblem("schema-incomplete", { severity: "warning", phase: "catalogue", target: { source: r.context.origin.source, name },
@@ -86,7 +87,7 @@ export function projectInspection(r, name) {
     outputNaming: targets.find(target => target.nodeId === producing?.id) ?? targets[0] ?? null, outputNamingTargets: targets };
 }
 
-const capturedInputs = recipe => Object.entries(recipe).filter(([domain]) => domain !== "naming")
+const capturedInputs = recipe => Object.entries(recipe).filter(([domain]) => domain !== "naming" && domain !== "seed")
   .flatMap(([domain, rows]) => Object.entries(rows).map(([id, entry]) => ({ id, domain, entry })));
 
 export function missingRecallDeclaration(catalogue, recipe) {

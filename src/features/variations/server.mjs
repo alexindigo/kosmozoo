@@ -16,14 +16,16 @@ import {
 } from "./shared.mjs";
 import { validEntryName, backingFor as defaultBackingFor } from "../../backings/index.mjs";
 import { sourceOrigin, sameOrigin, validOrigin, validContext, expectedOrigin } from "../../source-origin.mjs";
-import { dependencyClosure, isGraphLink } from "../../graph.mjs";
+import { dependencyClosure } from "../../graph.mjs";
 import { sha256 } from "../../cache.mjs";
 import { IMAGE_EXTENSIONS, mediaExtension } from "../../backings/mime.mjs";
 import { listImages, readImage, folderError } from "./folder-images.mjs";
 import { inspectImage } from "./image-inspection.mjs";
+import { writeRandomSeed } from "./seed-mode.mjs";
+import { graphEditImpact, mutateGraph } from "./graph-edits.mjs";
 import { readJson, mediaHeaders } from "../../routes.mjs";
-import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringifyExactJson, paramId } from "../../parameters.mjs";
-import { compileValue, compileDiscreteAxes, validateFinalGraph } from "./compile.mjs";
+import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
+import { compileDiscreteAxes, validateFinalGraph } from "./compile.mjs";
 import { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets,
   outputPath, stripExtension, inspectSource, projectInspection } from "./inspection.mjs";
 import { registerHistory } from "./history-routes.mjs";
@@ -33,6 +35,7 @@ import { submitPrompt } from "../../backings/comfy-submission.mjs";
 import { problemRoutes } from "./problem-transport.mjs";
 import { variationProblem, problemFrom, problemError, backendProblem, effectCounts } from "./problems.mjs";
 export { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets } from "./inspection.mjs";
+export { mutateGraph } from "./graph-edits.mjs";
 
 const exactResponse = (value, init = {}) => new Response(stringifyExactJson(value), {
   ...init, headers: { "Content-Type": "application/json", ...init.headers },
@@ -47,54 +50,6 @@ export const enumParams = (graph, enums) => parameterCatalogue(graph, { enums })
 export const textParams = (graph, enums, outputClasses) => parameterCatalogue(graph, { enums, outputClasses }).textParams;
 
 // --- graph mutation --------------------------------------------------------------
-
-export function mutateGraph(graph, permutation, params, dynamicCombos = null, { rangeIds = null } = {}) {
-  const clone = cloneJsonValue(graph);
-  const byId = parameterIndex(params ?? inspectGraph(clone));
-  // Prepare branch switches before explicit scalar writes, independent of axis
-  // order. An inactive child cannot be reintroduced by a later assignment.
-  for (const [nodeId, node] of Object.entries(clone)) {
-    const type = String(node.class_type ?? ""), inputs = node.inputs;
-    if (!inputs) continue;
-    const selections = new Map(Object.entries(permutation).flatMap(([id, value]) => {
-      const p = byId.get(id);
-      return p?.nodeIds.includes(nodeId) ? [[p.key, value]] : [];
-    }));
-    const prepare = combos => {
-      for (const [name, options] of combos ?? []) {
-        if (!name.startsWith(type + ".")) continue;
-        const key = name.slice(type.length + 1);
-        if (!Object.hasOwn(inputs, key)) continue;
-        const value = selections.has(key) ? selections.get(key) : inputs[key], branch = options.get(value);
-        if (selections.has(key) && !branch) throw problemError(variationProblem("dynamic-option", { phase: "mutation", parameter: { id: paramId(nodeId, key) }, node: nodeId, value }));
-        if (!branch) continue;
-        if (!Object.is(inputs[key], value)) {
-          for (const child of Object.keys(inputs)) if (child.startsWith(key + ".")) delete inputs[child];
-          for (const [child, value] of branch.defaults) {
-            if (value === undefined) throw problemError(variationProblem("dynamic-default", { phase: "mutation", parameter: { id: paramId(nodeId, key) }, child: `${nodeId}.${child.slice(type.length + 1)}`, value: selections.get(key) }));
-            inputs[child.slice(type.length + 1)] = cloneJsonValue(value);
-          }
-        }
-        prepare(branch.dynamicCombos);
-      }
-    };
-    prepare(dynamicCombos);
-  }
-  const applied = [], writes = [];
-  for (const [id, value] of Object.entries(permutation)) {
-    const p = byId.get(id);
-    if (!p) continue;
-    const v = compileValue(p, p.integer && typeof value === "number" && (rangeIds === null || rangeIds.has(id)) ? Math.round(value) : value);
-    for (const nodeId of p.nodeIds) {
-      const node = clone[nodeId];
-      if (!node?.inputs || !Object.hasOwn(node.inputs, p.key)) continue;
-      node.inputs[p.key] = cloneJsonValue(v);
-      writes.push({ id, nodeId, key: p.key, value: cloneJsonValue(v) });
-    }
-    if (writes.some(write => write.id === id)) applied.push(id);
-  }
-  return { graph: clone, applied, writes };
-}
 
 // Descriptor IDs are not proof. Every carrier must have received the assignment
 // and survived output narrowing/rewriting. Colliding descriptors stay uncertified.
@@ -113,15 +68,8 @@ function survivingAxes(graph, writes, inspection, namingProofs = []) {
 // Partition final-graph checks by whether mutation, branch selection or output
 // narrowing can change that fact. A link also depends on its destination node
 // surviving narrowing, even where the input holding it is itself unchanged.
-function jobValidation(graph, parameters, schema, axes, producing, outputClasses, namingTargets) {
-  const changed = new Map(), dynamic = new Set();
-  let canChangeEdges = false;
-  for (const p of parameters) if (axes.has(p.id)) for (const id of p.nodeIds) {
-    if (!changed.has(id)) changed.set(id, new Set());
-    changed.get(id).add(p.key);
-    if ([...schema.dynamicCombos?.keys() ?? []].some(name => name.startsWith(`${graph[id]?.class_type}.`))) dynamic.add(id);
-    canChangeEdges ||= p.valueKind === "connection" || isGraphLink(graph[id]?.inputs?.[p.key]);
-  }
+function jobValidation(graph, parameters, schema, axes, producing, outputClasses, namingTargets, randomSeeds) {
+  const { changed, dynamic, canChangeEdges } = graphEditImpact(graph, parameters, schema, axes);
   const base = { ...graph }, maybeRemoved = new Set();
   if (producing) {
     const keep = canChangeEdges || dynamic.size ? null : dependencyClosure(graph, producing.id);
@@ -133,7 +81,8 @@ function jobValidation(graph, parameters, schema, axes, producing, outputClasses
   const named = new Set(namingTargets.map(target => target.nodeId));
   const input = (id, key) => dynamic.has(id) || changed.get(id)?.has(key) || named.has(id) && key === "filename_prefix" || maybeRemoved.has(id);
   const link = (id, key, edge) => input(id, key) || maybeRemoved.has(String(edge[0]));
-  const value = p => input(p.nodeIds[0], p.key);
+  const stableSeeds = new Set(!randomSeeds?.varying ? randomSeeds?.resolve(graph)?.carriers.map(({ id }) => id) : []);
+  const value = p => input(p.nodeIds[0], p.key) || stableSeeds.has(p.id) || randomSeeds?.varying && (p.key === "seed" || p.key === "noise_seed");
   validateFinalGraph(base, parameters, schema, { link: (...args) => !link(...args), value: p => !value(p) });
   return final => validateFinalGraph(final, parameters, schema, { link, value });
 }
@@ -291,7 +240,8 @@ export function register(app, historyOptions) {
     if (!id || !host || !filename || !ranges) {
       return invalidRequest(`missing required fields: ${["id", "host", "filename", "ranges"].filter(key => !body[key]).join(", ")}`);
     }
-    const sameHost = reproducesOriginal(host, context?.origin?.source);
+    const randomSeeds = journal?.randomSeeds;
+    const sameHost = !randomSeeds?.randomizesCurrent && reproducesOriginal(host, context?.origin?.source);
     // Saved-plan requests execute on their engine-bound destination; direct
     // requests stay bound to the target's own source.
     if (!validContext(context) || !journal && context.origin.source !== host) {
@@ -310,7 +260,8 @@ export function register(app, historyOptions) {
     // Inspect once for current values + labels. Types come from the host's
     // object_info — the current value is not a reliable integer signal.
     const catalogue = parameterCatalogue(graph, r), fullInspection = catalogue.parameters;
-    const currentValues = Object.fromEntries([...parameterIndex(fullInspection).values()].map(p => [p.id, parameterCurrent(p)]));
+    const parametersById = parameterIndex(fullInspection);
+    const currentValues = Object.fromEntries([...parametersById.values()].map(p => [p.id, parameterCurrent(p)]));
     const legacy = catalogueParams(catalogue), legacyIds = new Set(legacy.map(p => p.id));
     const labelMap = parameterAliases([...legacy, ...fullInspection.filter(p => !legacyIds.has(p.id))]);
 
@@ -370,7 +321,7 @@ export function register(app, historyOptions) {
       if (!firstNamingTarget) throw problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source }));
       validateNamingBase(namingRequest, currentValues, labelMap, fullInspection);
       validateJob = jobValidation(graph, fullInspection, r, new Set([...rangeIds, ...Object.keys(selectedValues)]), producing,
-        outputClasses, producing ? [firstNamingTarget] : namingTargets);
+        outputClasses, producing ? [firstNamingTarget] : namingTargets, randomSeeds);
     } catch (error) { return rejectPlan(error); }
 
     const prepareJob = perm => {
@@ -394,6 +345,10 @@ export function register(app, historyOptions) {
       const namingWrites = producing
         ? narrowToOneOutputNode(mutated, producing.id, originalBasename, pfx, sfx, outputClasses, options).written
         : wrapAllOutputPrefixes(mutated, pfx, sfx, outputClasses, options);
+
+      // Explicit edits may disconnect another branch. Discover the live carriers
+      // in the composed prompt before drawing, writing or recording a job seed.
+      const seed = writeRandomSeed(mutated, randomSeeds, journal?.runSeed, r);
       validateJob(mutated);
 
       const surviving = survivingAxes(mutated, writes, fullInspection, namingProofs);
@@ -409,7 +364,8 @@ export function register(app, historyOptions) {
       const selections = Object.fromEntries(["ranges", "imageParams"].map(channel => [channel,
         [...appliedPlan[channel], ...axes.excluded[channel].filter(id => !Object.hasOwn(perm, id))]]));
       const outputNames = namingWrites.map(nodeId => ({ nodeId, value: mutated[nodeId].inputs.filename_prefix }));
-      return { mutated, applied: appliedPlan, selections, naming, outputNames };
+      return { mutated, applied: appliedPlan, selections, naming, outputNames,
+        randomSeed: seed !== undefined && randomSeeds.mode === "per-job" ? String(seed) : undefined };
     };
     const responses = [];
     let issueFailure;
@@ -423,16 +379,18 @@ export function register(app, historyOptions) {
           retired = true; errors.push({ index, permutation: perm, error: "source changed; remaining jobs were not submitted", problem: variationProblem("dispatch-retired", { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source, stage: "during" }) }); break;
         }
         let prepared;
-        try { prepared = prepareJob(perm); }
+        try {
+          prepared = prepareJob(perm);
+        }
         catch (error) {
           const problem = problemFrom(error, { phase: "preflight", target: { id, name: filename, source: host }, destination: context.origin.source, numbers: { index: index + 1, total: permutations.length } });
           errors.push({ index, permutation: perm, error: error.message ?? problem.message, problem });
           await journal?.skip({ index, perm, problem });
           continue;
         }
-        const { mutated, applied, selections, naming, outputNames } = prepared;
+        const { mutated, applied, selections, naming, outputNames, randomSeed } = prepared;
         const job = { prompt: mutated, extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) } };
-        const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
+        const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames, randomSeed }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
         responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
         await request.sent;
       }

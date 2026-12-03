@@ -940,6 +940,8 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
   -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .vz-messages .vz-message-content > p { margin: 0; font: inherit; overflow-wrap: anywhere; }
 .vz-messages > .vz-catalogue-retry { align-self: start; }
+.vz-status-group { display: grid; min-width: 0; gap: 4px; }
+.vz-auto-resolve { justify-self: start; max-width: 100%; min-width: 0; }
 .vz-rlabel { color: var(--foreground); font-size: 12px; font-weight: 400;
   margin-top: 10px; }
 .vz-rlabel:first-child { margin-top: 0; }
@@ -1233,8 +1235,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-parameter:not(.on) { opacity: 0.55;
   background: color-mix(in srgb, var(--surface) 85%, transparent); }
 .vz-parameter-heading.vz-imgrow-head { display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content) auto;
   gap: 8px; align-items: center; cursor: default; }
+.vz-parameter-actions { display: flex; gap: 4px; align-items: center; }
 .vz-parameter.vz-off, .vz-parameter.vz-off .vz-parameter-heading { cursor: pointer; }
 .vz-parameter-name { min-width: 0; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
 .vz-parameter-name .vz-label { font: 400 13px/18px system-ui; }
@@ -1314,6 +1317,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .vz-naming-feedback > p { margin: 0; font: inherit; }
 .vz-output-preview { grid-column: 1 / -1; display: grid; grid-template-rows: 1lh 1lh; gap: 4px; }
+.vz-seed-mode { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 8px; }
+.vz-seed-mode .mode-switch { justify-self: start; max-inline-size: 100%; }
+.vz-seed-hint { grid-column: 1 / -1; color: var(--foreground-mid); }
 .vz-output-empty { visibility: hidden; }
 .vz-output-example { color: var(--foreground); }
 .vz-queued { margin: 0 0 8px; font: 13px/18px system-ui; }

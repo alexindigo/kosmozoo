@@ -63,6 +63,7 @@ export function encodeHistoryRecipe(snapshot, runId) {
     });
   };
   const recipe = Object.fromEntries(Object.entries(RECIPE_FIELDS).map(([domain, fields]) => {
+    if (domain === "seed" && !Object.hasOwn(snapshot, domain)) return [domain, {}];
     const rows = ownRecord(snapshot[domain], null, domain);
     return [domain, Object.fromEntries(Object.entries(rows).map(([id, entry]) => {
       ownRecord(entry, ["metadata", "values", "baseline", "touched"], `${domain}.${id}`);
@@ -86,6 +87,7 @@ export function decodeHistoryRecipe(document) {
   if (data.format !== HISTORY_FORMAT) throw invalid("format", `format ${HISTORY_FORMAT}`, `Unsupported variation history format ${data.format}`);
   ownRecord(data.recipe, Object.keys(RECIPE_FIELDS));
   for (const [domain, fields] of Object.entries(RECIPE_FIELDS)) {
+    if (domain === "seed" && !Object.hasOwn(data.recipe, domain)) continue; // Format 1 before Seed mode.
     for (const [id, entry] of Object.entries(ownRecord(data.recipe[domain], null, domain))) {
       ownRecord(entry, ["metadata", "values", "baseline", "touched"], `${domain}.${id}`);
       for (const section of ["values", "baseline"]) {
@@ -104,7 +106,10 @@ export function decodeHistoryRecipe(document) {
 // active contributors enter the patch, leaving dormant destination buffers alone.
 export function planHistoryOverlay(saved, destination, catalogues, cohortMode) {
   const source = decodeHistoryRecipe(saved), patch = [], warnings = [];
-  const active = Object.values(source).flatMap(rows => Object.values(rows)).filter(entry => entry.values.enabled).length + ["prefix", "suffix"].filter(key => !sameDraft(source.naming.root.values[key], source.naming.root.baseline[key])).length;
+  const seed = source.seed?.root;
+  const restoreSeed = seed && destination.seed?.root && !sameDraft(seed.values.mode, seed.baseline.mode);
+  if (restoreSeed) patch.push({ domain: "seed", id: "root", name: "mode", value: seed.values.mode });
+  const active = Number(!!restoreSeed) + Object.values(source).flatMap(rows => Object.values(rows)).filter(entry => entry.values.enabled).length + ["prefix", "suffix"].filter(key => !sameDraft(source.naming.root.values[key], source.naming.root.baseline[key])).length;
   const parameters = catalogues.map(c => new Map((c.parameters ?? catalogueParams(c)).map(p => [p.id, p])));
   for (const [domain, rows] of Object.entries(source)) for (const [id, entry] of Object.entries(rows)) {
     if (domain === "naming" || !entry.values.enabled) continue;

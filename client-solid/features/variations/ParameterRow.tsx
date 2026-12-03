@@ -25,8 +25,12 @@ export function ParameterRow(props) {
       <span id={`${id}-identity`} hidden>{props.row().label}</span>
       <SingleLineText class="vz-parameter-current vz-imgrow-cur" value={props.enabled() ? props.summary : props.current ?? props.row().current}
         hint={props.row().label} />
-      <IconButton chrome size="sm" variant="plain vz-parameter-remove" title={`Remove ${props.row().label}`}
-        onAction={() => props.onEnable(false)} icon={iconSvg("x")} />
+      <div class="vz-parameter-actions">
+        <IconButton chrome size="sm" variant="plain vz-parameter-reset" title={`Reset ${props.row().label}`}
+          disabled={!props.row().canReset} onAction={() => props.onReset(props.row().id)} icon={iconSvg("refresh")} />
+        <IconButton chrome size="sm" variant="plain vz-parameter-remove" title={`Remove ${props.row().label}`}
+          onAction={() => props.onEnable(false)} icon={iconSvg("x")} />
+      </div>
     </div>
     <Show when={props.enabled() && props.row().conflict}>{conflict => <div class="vz-conflict-note" role="status">
       <SingleLineText class="vz-conflict-reason" value={conflictReason(conflict())} hint={conflictReason(conflict())} />

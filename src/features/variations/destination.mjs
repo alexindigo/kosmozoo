@@ -73,6 +73,12 @@ export async function destinationMissing(app, { graph, hash, name, originContext
 // destination lacks keep the original descriptors, so editing stays stable and
 // the conflict (not a guessed domain) is what blocks the Run.
 export async function inspectDestination(app, { graph, hash, name, original, originContext, destination }) {
+  const result = await inspectDestinationGraph(app, { graph, hash, name, original, originContext, destination });
+  return result.catalogue ?? result;
+}
+
+// Only the engine planner receives the non-transport schema used for graph edits.
+export async function inspectDestinationGraph(app, { graph, hash, name, original, originContext, destination }) {
   const failure = (code, error, status, context = {}) => ({ error, status, problem: variationProblem(code, { phase: "destination", target: { name, source: originContext?.origin?.source }, source: originContext?.origin?.source, destination: destination?.source, ...context }) });
   const local = !destination || originContext && sameOrigin(destination, originContext.origin);
   let inspected;
@@ -101,6 +107,7 @@ export async function inspectDestination(app, { graph, hash, name, original, ori
     if (!catalogue.outputNamingTargets?.length) catalogue.outputNamingTargets = original.outputNamingTargets ?? [];
   }
   const conflicts = local ? {} : destinationConflicts(catalogue.parameters, graph, missing);
-  return { ...catalogue, context: originContext ?? null,
-    destination: { origin: inspected.context.origin, missing, conflicts, unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } };
+  const { outputClasses, declarations, dynamicCombos } = inspected;
+  return { schema: { outputClasses, declarations, dynamicCombos }, catalogue: { ...catalogue, context: originContext ?? null,
+    destination: { origin: inspected.context.origin, missing, conflicts, unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } } };
 }

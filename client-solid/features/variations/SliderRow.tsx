@@ -17,7 +17,7 @@ export function SliderRow(props) {
   return <ParameterRow class="vz-slider-row" row={props.row} enabled={props.enabled} filteredOut={props.filteredOut}
     attributes={{ "data-param-key": props.param.key }}
     current={props.relative ? "varies by image" : fmt(props.current())} summary={props.summary}
-    registerFocus={props.registerFocus} onInsert={props.onInsert} onEnable={checked => props.onToggle(props.param.key, checked)}>
+    registerFocus={props.registerFocus} onInsert={props.onInsert} onReset={props.onReset} onEnable={checked => props.onToggle(props.param.key, checked)}>
     <Show when={props.row().mode} keyed>{mode => <NumericEditor {...props} mode={mode} />}</Show>
   </ParameterRow>;
 }

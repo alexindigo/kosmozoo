@@ -10,7 +10,46 @@ const cases = {
   texts: { id: "text.text", values: { enabled: true, text: "first\n\nsecond", tpl: { kept: "one; two" } } },
   naming: { id: "root", values: { prefix: "prefix_", suffix: "_suffix" } },
   candidates: { id: "custom.value", values: { enabled: true, candidates: ["false"] } },
+  seed: { id: "root", values: { mode: "per-run" } },
 };
+
+Deno.test("editor reset: every enabled row restores its opening values in place with one revision", () => {
+  let publications = 0;
+  const { editor, catalogue } = editorRig({}, { changed: () => publications++ });
+  editor.installCatalogue({ ...catalogue, parameters: [...catalogue.parameters,
+    { id: "custom.value", key: "value", type: "Custom", nodeIds: ["custom"], current: null }] });
+  editor.edit("naming", "root", "prefix", "keep_");
+  for (const [domain, { id, values }] of Object.entries(cases)) {
+    if (!("enabled" in values)) continue;
+    const fields = Object.keys(values);
+    const state = () => Object.fromEntries(fields.map(name => [name, editor.rows(domain)[id][name]]));
+    assertEquals(editor.rows(domain)[id].canReset, false, `${domain}: not added`);
+    editor.setEnabled(id, true);
+    const initial = state();
+    const added = editor.revision();
+    assertEquals(editor.rows(domain)[id].canReset, false, `${domain}: freshly added`);
+    assertEquals(editor.resetOverride(id), false);
+    assertEquals(editor.revision(), added);
+    for (const name of fields) if (name !== "enabled") editor.edit(domain, id, name, values[name]);
+    assertEquals(editor.rows(domain)[id].canReset, true);
+    const revision = editor.revision(), published = publications;
+    assert(editor.resetOverride(id));
+    assertEquals(state(), initial);
+    assertEquals(editor.naming("prefix"), "keep_");
+    assertEquals(editor.revision(), revision + 1);
+    assertEquals(publications, published + 1);
+    assertEquals(editor.rows(domain)[id].canReset, false);
+    assertEquals(editor.resetOverride(id), false);
+    assertEquals(editor.revision(), revision + 1);
+    assertEquals(publications, published + 1);
+  }
+  const id = "text.text";
+  editor.edit("texts", id, "text", "retained edit");
+  editor.setEnabled(id, false);
+  assertEquals(editor.resetOverride(id), false, "Reset must not add a removed row");
+  assertEquals(editor.rows("texts")[id].text, "retained edit");
+  editor.dispose();
+});
 
 Deno.test("editor contract: every declared editable field participates in dirty work; unknown edits cannot create unclassified work", () => {
   for (const [domain, fields] of Object.entries(EDITOR_FIELDS)) {
@@ -22,7 +61,7 @@ Deno.test("editor contract: every declared editable field participates in dirty 
       assert(!editor.dirty());
       editor.edit(domain, cases[domain].id, name, cases[domain].values[name]);
       assert(editor.dirty(), `${domain}.${name} must register work`);
-      assertEquals(domain === "naming" ? editor.naming(name) : editor.rows(domain)[cases[domain].id][name], cases[domain].values[name]); editor.dispose();
+      assertEquals(domain === "seed" ? editor.seedMode().mode : domain === "naming" ? editor.naming(name) : editor.rows(domain)[cases[domain].id][name], cases[domain].values[name]); editor.dispose();
     }
   }
   const { editor } = editorRig();
@@ -30,6 +69,49 @@ Deno.test("editor contract: every declared editable field participates in dirty 
   assertEquals(editor.edit("enums", "choice.value", "filter", "query"), false); assert(!editor.dirty());
   assertEquals(editor.edit("numeric", "n.denoise", "min", .9), false); assert(!editor.dirty());
   assert(editor.problems().every(problem => problem.code === "edit-failed")); editor.dispose();
+});
+
+Deno.test("Seed mode edits once, stays selected while overridden, and is restored by recall", () => {
+  const { editor, catalogue, context, services } = editorRig();
+  const data = { ...catalogue, seedParameters: [{ id: "n.denoise", overrides: ["n.denoise"] }] };
+  editor.installCatalogue(data);
+  assertEquals(editor.seedMode(), { mode: "keep", disabled: false });
+  const baseline = editor.revision();
+  assert(editor.setSeedMode("per-job"));
+  assertEquals(editor.revision(), baseline + 1);
+  editor.setEnabled("n.denoise", true);
+  const revision = editor.revision();
+  assertEquals(editor.seedMode(), { mode: "per-job", disabled: true });
+  assertEquals(editor.setSeedMode("per-run"), false);
+  assertEquals(editor.revision(), revision);
+  editor.setEnabled("n.denoise", false);
+  assertEquals(editor.seedMode(), { mode: "per-job", disabled: false });
+  const target = { id: "fake:image.png", host: "fake", filename: "image.png", origin: context.origin };
+  const fresh = makeVariationEditor({ targets: [target], services, currentOrigin: () => target.origin });
+  const recipe = Object.fromEntries(Object.keys(EDITOR_FIELDS).map(domain => [domain, {}]));
+  recipe.seed.root = { values: { mode: editor.seedMode().mode }, baseline: { mode: "keep" }, touched: ["mode"], metadata: {} };
+  fresh.restoreHistory({ format: 1, recipe, targets: [{ ...target, context, catalogue: data }], leaseId: "fixture" });
+  assertEquals(fresh.seedMode(), editor.seedMode());
+  editor.dispose(); fresh.dispose();
+});
+
+Deno.test("Seed mode in a mixed cohort follows the anchor and explains partial override coverage", () => {
+  const { editor: rig, catalogue, context, services } = editorRig();
+  const override = { ...catalogue, seedParameters: [{ id: "n.denoise", overrides: ["n.denoise"] }] };
+  const other = { ...catalogue, seedParameters: [{ id: "other.seed", overrides: ["other.seed"] }] };
+  for (const anchorWins of [true, false]) {
+    const targets = ["first.png", "second.png"].map(filename => ({ id: `fake:${filename}`, host: "fake", filename, origin: context.origin }));
+    const editor = makeVariationEditor({ targets, services, currentOrigin: () => context.origin });
+    const recipe = Object.fromEntries(Object.keys(EDITOR_FIELDS).map(domain => [domain, {}]));
+    editor.restoreHistory({ format: 1, recipe, targets: targets.map((target, index) => ({ ...target, context,
+      catalogue: (index === 0) === anchorWins ? override : other })), leaseId: "fixture" });
+    assert(editor.setSeedMode("per-job"));
+    editor.setEnabled("n.denoise", true);
+    assertEquals(editor.seedMode(), { mode: "per-job", disabled: anchorWins, partialOverride: true });
+    assertEquals(editor.setSeedMode("per-run"), !anchorWins);
+    editor.dispose();
+  }
+  rig.dispose();
 });
 
 Deno.test("editor contract: one combined configuration consumes all eligible declared fields and reaches owned closure", async () => {

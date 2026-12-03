@@ -29,6 +29,7 @@ import { matchesPickerJudgments } from "./picker-judgments.js";
 import { pickerImage } from "./picker-media.js";
 import { isEntryLeaf } from "/shared/entry-path.mjs";
 import { makeVariationRecipe, validRecipeValue as validValue, freezeRecipe as freeze, moveRecipeImage, recipeField } from "./recipe.js";
+import { sameDraft, hasSeedOverride } from "/shared/features/variations/recipe-model.mjs";
 export { RECIPE_FIELDS as EDITOR_FIELDS } from "./recipe.js";
 const filename = isEntryLeaf;
 const allParameters = catalogue => catalogue.parameters ?? catalogueParams(catalogue);
@@ -43,6 +44,8 @@ const currentValues = catalogue => Object.fromEntries([...parameterIndex(allPara
 // Raw numeric spelling belongs to the recipe; all numeric consumers share this
 // parser. Empty/incomplete text is never coerced to zero or an earlier value.
 const numberText = numericText;
+const resetFields = entry => !entry?.values.enabled ? [] : Object.entries(entry.baseline)
+  .filter(([name, value]) => name !== "enabled" && !sameDraft(entry.values[name], value));
 
 // Kind-specific defaults plug into one catalogue installation lifecycle. Labels,
 // identity validation and seeding always pass through the common owner boundary.
@@ -154,10 +157,11 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   // settlement while a user scrolls an unrelated image picker.
   const rowViews = new WeakMap();
   const viewEntry = (domain, id, entry) => {
+    const canReset = resetFields(entry).length > 0;
     const inputs = [entry.metadata, catalogues.get(anchorTarget.id)?.nodes, ...Object.values(entry.values)];
     const previous = rowViews.get(entry);
     if (domain !== "images" && previous && inputs.length === previous.inputs.length && inputs.every((value, i) => value === previous.inputs[i]))
-      return freeze({ ...previous.value, problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
+      return freeze({ ...previous.value, canReset, problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
     const burnRow = domain === "images" ? burnProjection()?.tiles.get(id) : null;
     const value =
      freeze({ ...entry.metadata, ...snapshotDraft(entry.values), ...(domain === "numeric" ? { increment: increment(entry),
@@ -172,7 +176,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
          ...(domain === "images" ? { acquiring: 0, items: entry.values.items.map((item, index) => ({ ...item, ...(burnRow?.has(index) ? { burnRisk: burnRow.get(index) } : {}) })),
            images: entry.values.items.map((item, index) => ({ ...imageView(id, item, entry.metadata),
              rotatable: item.kind !== "target", rotating: !!rotating.get(id)?.has(imageIdentity(item)), ...(burnRow?.has(index) ? { burnRisk: burnRow.get(index) } : {}) })) } : {}),
-          problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
+          canReset, problems: problems.project(validationProblems()).fields.get(id) ?? [], conflict: conflictFor(id) });
     if (domain !== "images") rowViews.set(entry, { inputs, value });
     return value;
   };
@@ -189,6 +193,32 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     return { ...conflict, host: destination?.source ?? "", parameter: parameter(id), target: targetIdentity(capturedTargets[0]) };
   };
   const unresolvedConflicts = () => locations.filter(entry => conflictFor(entry.id)).length;
+  const conflictEdit = (location, conflict, value) => {
+    if (conflict?.kind !== "value" || !conflict.choices.some(choice => sameJsonValue(choice, value))) return null;
+    const { domain, id } = location;
+    const field = domain === "enums" ? ["picks", [value]]
+      : domain === "candidates" ? ["candidates", [stringifyExactJson(value)]] : null;
+    if (!field) return null;
+    const fields = row(domain, id).values.enabled ? [field] : [["enabled", true], field];
+    return { ...location, fields };
+  };
+  const topConflictEdit = (location, conflict) => conflict?.suggestions?.length
+    ? conflictEdit(location, conflict, conflict.suggestions[0]) : null;
+  const editRows = edits => {
+    if (!alive || deciding || !edits.length) return false;
+    const images = [];
+    for (const { domain, id, fields } of edits) {
+      for (const [name, value] of fields) write(domain, id, name, value);
+      problems.clear(`edit:${id}`); problems.clear(`acquire:${id}`); problems.clear(`rotate:${id}`);
+      if (domain === "images" && fields.some(([name]) => name === "items")) images.push(id);
+    }
+    problems.clear("last-target");
+    for (const id of images) inspectItems(id);
+    recipe.edited(); invalidateClose();
+    if (images.length) { retirePlan(); selectionChanged(); defer(notify); }
+    else notify();
+    return true;
+  };
   const catalogueProblem = () => recallBlock ?? catalogueError;
   const conflictMessage = count => problemText(variationProblem("destination-conflicts", { phase: "destination", target: targetIdentity(capturedTargets[0]), destination: destination?.source, numbers: { conflicts: count }, names: locations.filter(entry => conflictFor(entry.id)).map(entry => parameter(entry.id).label) }));
   const destinationMessage = () => unchecked.length ? problemText(variationProblem("destination-unchecked", { severity: "warning", phase: "destination", target: targetIdentity(capturedTargets[0]), destination: destination?.source, names: unchecked.map(id => parameter(id).label) })) : "";
@@ -473,6 +503,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     !["invalid", "failed", "conflict"].includes(editor.preview().status);
 
   seed("naming", "root", {}, { prefix: "", suffix: "" });
+  seed("seed", "root", {}, { mode: "keep" });
   const editor = {
     rows: view,
     imageCount: id => row("images", id)?.values.items.length ?? 0,
@@ -503,11 +534,19 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       invalidateClose(); notify(); return true;
     },
     resolveConflict(id, value) {
-      const conflict = conflicts[id], location = locations.find(entry => entry.id === id);
-      if (conflict?.kind !== "value" || !location || !conflict.choices.some(choice => sameJsonValue(choice, value))) return false;
-      if (location.domain === "enums") { this.setEnabled(id, true); return this.edit("enums", id, "picks", [value]); }
-      if (location.domain === "candidates") { this.setEnabled(id, true); return this.edit("candidates", id, "candidates", [stringifyExactJson(value)]); }
-      return false;
+      const location = locations.find(entry => entry.id === id);
+      const edit = location && conflictEdit(location, conflictFor(id), value);
+      return !!edit && editRows([edit]);
+    },
+    destinationConflictStatus() {
+      if (!catalogueReady || destinationPending || catalogueProblem() !== null) return { canAutoResolve: false, message: "" };
+      const count = unresolvedConflicts();
+      return { canAutoResolve: count > 0 && locations.some(location => topConflictEdit(location, conflictFor(location.id))),
+        message: count ? conflictMessage(count) : "" };
+    },
+    autoResolveConflicts() {
+      if (!catalogueReady || destinationPending || catalogueProblem() !== null) return false;
+      return editRows(locations.map(location => topConflictEdit(location, conflictFor(location.id))).filter(Boolean));
     },
     generationTime: id => selectedTargets.some(target => target.id === id && originCurrent(target)) ? generationTimes.get(id) ?? null : null,
     removeTarget(id) {
@@ -585,6 +624,12 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     },
     catalogue: catalogueRows,
     setEnabled(id, enabled) { const location = locations.find(row => row.id === id); if (!location) throw new Error(`Unknown parameter: ${id}`); return this.edit(location.domain, id, "enabled", enabled); },
+    resetOverride(id) {
+      const location = locations.find(entry => entry.id === id);
+      if (!location) return false;
+      const fields = resetFields(row(location.domain, id));
+      return fields.length > 0 && editRows([{ ...location, fields }]);
+    },
     candidate(id, index, raw) {
       const values = [...row("candidates", id).values.candidates];
       if (index < 0 || index >= values.length) throw new Error("Unknown candidate");
@@ -610,6 +655,19 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       return this.candidate(id, index, stringifyExactJson({ node, slot }));
     },
     naming: name => row("naming", "root").values[name],
+    seedMode() {
+      const snapshot = captureRows(), disabled = hasSeedOverride(snapshot, catalogues.get(anchorTarget.id) ?? {});
+      const coverage = selectedTargets.map((target, index) => {
+        const catalogue = catalogues.get(target.id);
+        return enginePlan?.[index]?.seedOverridden ?? (catalogue && hasSeedOverride(snapshot, catalogue));
+      });
+      const partialOverride = coverage.includes(true) && coverage.includes(false);
+      return { mode: row("seed", "root").values.mode, disabled, ...(partialOverride ? { partialOverride } : {}) };
+    },
+    setSeedMode(mode) {
+      const current = this.seedMode();
+      return !current.disabled && current.mode !== mode && this.edit("seed", "root", "mode", mode);
+    },
     dirty,
     running: () => running,
     submission: () => submission,
@@ -729,14 +787,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     invalidateClose,
     decision(value) { deciding = !!value; if (deciding) decisionGeneration++; notify(); },
     edit(domain, id, name, value) {
-      if (!alive || deciding) return false;
-      write(domain, id, name, value);
-      problems.clear(`edit:${id}`); problems.clear(`acquire:${id}`); problems.clear(`rotate:${id}`); problems.clear("last-target");
-      if (domain === "images" && name === "items") inspectItems(id);
-      recipe.edited(); invalidateClose();
-      if (domain === "images" && name === "items") { retirePlan(); selectionChanged(); defer(notify); }
-      else notify();
-      return true;
+      if (domain === "seed" && this.seedMode().disabled) return false;
+      return editRows([{ domain, id, fields: [[name, value]] }]);
     },
     addImages(id, items, index) {
       const entry = row("images", id);
@@ -909,7 +961,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         }
         const values = currentValues(first), ranges = batch ? resolveRelativeRanges(payload.ranges, values) : payload.ranges;
         // The opening image's host is compared with the Run destination.
-        const sameHost = reproducesOriginal(capturedTargets[0].host, destination?.source);
+        const randomSeeds = compiled.seedMode !== "keep" && first.seedParameters?.length && !hasSeedOverride(snapshot, first);
+        const sameHost = !randomSeeds && reproducesOriginal(capturedTargets[0].host, destination?.source);
         const plan = permutationPlan(ranges, values, payload.imageParams, { sameHost });
         const axes = plan.axes.map(axis => {
           const entry = snapshot.numeric[axis.id] ?? snapshot.images[axis.id] ?? snapshot.enums[axis.id] ?? snapshot.texts[axis.id] ?? snapshot.candidates[axis.id];

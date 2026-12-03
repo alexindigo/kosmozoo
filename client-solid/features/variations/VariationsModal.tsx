@@ -16,6 +16,8 @@ import { templateLabels, templateValue } from "/shared/features/variations/share
 import { sourceOrigin, sameOrigin } from "/shared/source-origin.mjs";
 import { useAppStore } from "../../store/app-store.js";
 import { SliderRow } from "./SliderRow.js";
+import { ModeSwitch } from "../../components/ModeSwitch.js";
+import { SEED_MODES } from "/shared/features/variations/recipe-model.mjs";
 import { Modal } from "../../components/Modal.js";
 import { snapshotDraft, makeLeaveGuard, focusMemory } from "./draft.js";
 import { makeVariationEditor } from "./editor.js";
@@ -188,6 +190,8 @@ function ModalBody(props) {
   const result = () => read(editor.result);
   const prefix = () => read(() => editor.naming("prefix"));
   const suffix = () => read(() => editor.naming("suffix"));
+  const seed = () => read(() => editor.seedMode());
+  const seedHint = `vz-seed-hint-${props.session}`;
   const [decision, setDecision] = createSignal(null);
   let bodyScroll, editorSurface;
   const keyboardReveal = makeKeyboardReveal({ schedule: requestAnimationFrame, cancel: cancelAnimationFrame,
@@ -327,6 +331,7 @@ function ModalBody(props) {
   onMount(loadCatalogue);
   const chooseDestination = host => { if (editor.setDestination(hostOrigin(host))) loadCatalogue(); };
   const retryCatalogue = () => { if (editor.retryCatalogue()) loadCatalogue(); };
+  const resetOverride = id => editor.resetOverride(id);
   const resolveConflict = (id, value) => editor.resolveConflict(id, value);
 
    const inputSources = createMemo(() => services.inputSources().sort((a, b) => Number(b.source === image.host) - Number(a.source === image.host)));
@@ -469,7 +474,7 @@ function ModalBody(props) {
                     <Show when={r()?.enabled}>
                       <ImageSetPanel id={id} row={r} onEnable={checked => onImgToggle(id, checked)} registerFocus={panelFocusPort(id)}
                          totalSelected={(() => { selectionVersion(); return editor.imageCount(id); })()}
-                         onInsert={onInsertPlaceholder}
+                         onInsert={onInsertPlaceholder} onReset={resetOverride}
                          onFiles={(resources, index) => editor.dropImages(id, resources, name => UPLOAD_IMG_EXT.test(name), index)}
                         onAdd={(items, index) => editor.addImages(id, items, index)} onRemove={item => editor.removeImage(id, item)}
                         onMove={(item, index) => editor.moveImage(id, item, index)} onRotate={(item, direction) => editor.rotateImage(id, item, direction)}
@@ -512,7 +517,7 @@ function ModalBody(props) {
                           onCandidate={(index, raw) => editor.candidate(id, index, raw)} onAdd={() => editor.addCandidate(id)}
                           onRemove={index => editor.removeCandidate(id, index)} onMove={(from, to) => editor.moveCandidate(id, from, to)}
                           onPick={(raw, on) => editor.pickCandidate(id, raw, on)} onConnection={(index, node, slot) => editor.connection(id, index, node, slot)}
-                          onResolve={resolveConflict} /></Show>;
+                          onReset={resetOverride} onResolve={resolveConflict} /></Show>;
                       }
                       if (itemId.startsWith("enum:")) {
                         const id = itemId.slice(5);
@@ -525,6 +530,7 @@ function ModalBody(props) {
                                registerFocus={panelFocusPort(id)}
                               onToggle={onEnumToggle}
                               onPick={onEnumPick}
+                              onReset={resetOverride}
                               onResolve={resolveConflict}
                               onInsert={onInsertPlaceholder}
                               rememberFocus={rememberFocus}
@@ -544,6 +550,7 @@ function ModalBody(props) {
                               onToggle={onTextToggle}
                               onField={onTextField}
                               onTpl={onTextTpl}
+                              onReset={resetOverride}
                               onInsert={onInsertPlaceholder} summary={valueSummary(id)}
                               rememberFocus={rememberFocus}
                             />
@@ -567,6 +574,7 @@ function ModalBody(props) {
                           onToggle={onToggle}
                           onRange={onRange}
                           onIncrement={onIncrement}
+                          onReset={resetOverride}
                           onField={(key, name, value) => editor.edit("numeric", key, name, value)}
                           onInsert={onInsertPlaceholder} summary={valueSummary(key)}
                           registerEditor={registerEditor} rememberFocus={rememberFocus}
@@ -611,12 +619,19 @@ function ModalBody(props) {
                 <span>Example</span>
                 <SingleLineText class="vz-output-example" value={tally().naming.example ?? ""} hint={tally().naming.help} />
                </div>
+               <div class="vz-seed-mode">
+                 <span>Seed</span>
+                 <ModeSwitch label="Seed" value={seed().mode} disabled={seed().disabled} describedBy={seed().disabled || seed().partialOverride ? seedHint : undefined}
+                   options={Object.entries(SEED_MODES).map(([value, label]) => ({ value, label }))} onChange={mode => editor.setSeedMode(mode)} />
+                 <Show when={seed().disabled || seed().partialOverride}><span id={seedHint} class="vz-seed-hint">{seed().partialOverride ? "A seed override takes precedence for some images." : "A seed override takes precedence."}</span></Show>
+               </div>
                <div class="vz-naming-feedback" role="status" title={[...(tally().naming.notices ?? []), ...(tally().naming.problems ?? [])].map(problemText).join("\n")}>
                  <ProblemFeedback problems={[...(tally().naming.notices ?? []), ...(tally().naming.problems ?? [])]} />
                </div>
             </div>
             </div>
              <RunStatus preview={tally()} result={result()} unavailable={unavailable()} onRetry={retryCatalogue}
+               destinationConflict={read(editor.destinationConflictStatus)} onAutoResolve={() => editor.autoResolveConflicts()}
                problems={[...(read(editor.problems)), ...(tally().notices ?? []), ...(tally().naming?.notices ?? []), ...(destinationProblem() ? [destinationProblem()] : [])]} />
             <div class="vz-run-slot">
               <Show when={!unavailable()}><Show when={!running()} fallback={
@@ -658,7 +673,7 @@ function EnumRow(props) {
   return (
     <ParameterRow class="vz-imgrow vz-enumrow" row={r} enabled={() => r().enabled} filteredOut={props.filteredOut}
       attributes={{ "data-enum-id": props.p.id }} onEnable={checked => props.onToggle(props.p.id, checked)}
-      registerFocus={props.registerFocus} onInsert={props.onInsert} onResolve={props.onResolve} summary={`${r().picks.length} ${r().picks.length === 1 ? "option" : "options"}`}>
+      registerFocus={props.registerFocus} onInsert={props.onInsert} onReset={props.onReset} onResolve={props.onResolve} summary={`${r().picks.length} ${r().picks.length === 1 ? "option" : "options"}`}>
         <div class="vz-imgrow-body vz-enum-body">
           <Show when={r().values.length > 10}>
             <div class="vz-enum-filter-line">
@@ -764,7 +779,7 @@ function TextRow(props) {
   return (
     <ParameterRow class="vz-imgrow vz-textrow" row={r} enabled={() => r().enabled} filteredOut={props.filteredOut}
       attributes={{ "data-text-id": props.p.id }} onEnable={checked => props.onToggle(props.p.id, checked)}
-      registerFocus={props.registerFocus} onInsert={props.onInsert} summary={props.summary}>
+      registerFocus={props.registerFocus} onInsert={props.onInsert} onReset={props.onReset} summary={props.summary}>
         <div class="vz-imgrow-body vz-enum-body">
           <AutoSizeTextArea
             {...focus}

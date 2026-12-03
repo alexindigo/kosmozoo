@@ -146,6 +146,188 @@ Deno.test("history HTTP: newline text variations queue only addressable prefixes
   } finally { await engine.close(); await fake.shutdown(); }
 });
 
+Deno.test("history Seed mode: exact linked seeds reach prompts and are recorded at the selected scope", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-history-seed-" }), jobs = [];
+  const min = 18446744073709551610n, max = 18446744073709551615n;
+  const graph = { source: { class_type: "Seed", inputs: { seed: 7 } },
+    sampler: { class_type: "KSampler", inputs: { seed: ["source", 0], steps: 20 } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["sampler", 0] } } };
+  const png = testPng(10, 10, undefined, graph);
+  const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
+    const path = new URL(req.url).pathname;
+    if (path === "/api/object_info") return new Response(stringifyExactJson({ Seed: { input: { required: { seed: ["INT", { min, max }] } }, output: ["INT"] }, SaveImage: { output_node: true, input: {} } }));
+    if (path === "/api/view") return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
+    if (path === "/api/prompt") {
+      jobs.push(parseExactJson(await req.text()));
+      return Response.json({ prompt_id: `seed-${jobs.length}`, node_errors: {} });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir,
+    KOZMOZOO_CACHE: `${dir}/cache`, KOZMOZOO_HOSTS: `fake=127.0.0.1:${fake.addr.port}`, KOZMOZOO_PLUGINS: `${dir}/no-plugins` } });
+  const call = async (path, body) => {
+    const response = await engine.router.handle(new Request(`http://localhost/api/features/variations${path}`, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body),
+    }));
+    const data = parseExactJson(await response.text());
+    assertEquals(response.status, 200, stringifyExactJson(data));
+    return data;
+  };
+  try {
+    const filenames = ["source_00001_.png", "source_00002_.png"];
+    const targets = [];
+    for (const filename of filenames) {
+      await engine.ctx.ingest.ensure("fake", filename);
+      const probe = await call(`/probe/fake%3A${filename}`);
+      targets.push({ id: `fake:${filename}`, host: "fake", filename, origin: probe.context.origin, context: probe.context });
+    }
+    for (const mode of ["per-run", "per-job"]) {
+      const start = jobs.length, recipe = makeVariationRecipe();
+      recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+      recipe.seed("seed", "root", {}, { mode: "keep" });
+      recipe.write("seed", "root", "mode", mode);
+      const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
+      await call("/history", { runId, format: 1, cohortMode: "bulk", targets, recipe: encoded.recipe, resources: encoded.resources });
+      const prepared = await call(`/history/${runId}/prepare`, {});
+      for (const [index, target] of targets.entries()) {
+        const result = await call(`/history/${runId}/targets/${index}/run`, { destination: target.origin, manifestDigest: prepared.manifestDigest });
+        assertEquals(result.state, "confirmed", stringifyExactJson(result));
+      }
+      const log = await call(`/history/${runId}`), queued = jobs.slice(start).map(job => job.prompt);
+      assertEquals(log.recipe.seed.root.values.mode, mode);
+      assertEquals(queued.length, 2);
+      for (const job of queued) {
+        assertEquals(job.sampler.inputs.seed, ["source", 0]);
+        assert(typeof job.source.inputs.seed === "bigint" && job.source.inputs.seed >= min && job.source.inputs.seed <= max);
+      }
+      if (mode === "per-run") {
+        assertEquals(queued.map(job => String(job.source.inputs.seed)), [log.randomSeed, log.randomSeed]);
+        assert(log.effects.filter(effect => effect.kind === "permutation").every(effect => !Object.hasOwn(effect, "randomSeed")));
+      } else {
+        assert(!Object.hasOwn(log, "randomSeed"));
+        assertEquals(log.effects.filter(effect => effect.kind === "permutation").map(effect => effect.randomSeed), queued.map(job => String(job.source.inputs.seed)));
+      }
+    }
+  } finally { await engine.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("history Seed mode follows the edited output path and leaves detached samplers untouched", async t => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-history-pruned-seed-" }), jobs = [];
+  const graph = {
+    live: { class_type: "KSampler", inputs: { seed: 9, steps: 20 } },
+    spare: { class_type: "SpareSampler", inputs: { seed: 4, steps: 20 } },
+    narrow: { class_type: "NarrowSampler", inputs: { seed: 7, steps: 20 } },
+    dead: { class_type: "IndependentSampler", inputs: { seed: 5, steps: 20 } },
+    text: { class_type: "Text", inputs: { value: "no seed" } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "live", images: ["live", 0] } },
+    other: { class_type: "SaveImage", inputs: { filename_prefix: "dead", images: ["dead", 0] } },
+  };
+  const png = testPng(10, 10, undefined, graph);
+  const seedless = testPng(10, 10, undefined, { ...graph,
+    save: { ...graph.save, inputs: { ...graph.save.inputs, images: ["text", 0] } },
+  });
+  const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
+    const path = new URL(req.url).pathname;
+    if (path === "/api/object_info") return Response.json({
+      KSampler: { input: { required: { seed: ["INT", { min: 9, max: 9 }] } } },
+      SpareSampler: { input: { required: { seed: ["INT", { min: 4, max: 8 }] } } },
+      NarrowSampler: { input: { required: { seed: ["INT", { min: 7, max: 7 }] } } },
+      SaveImage: { output_node: true, input: {} },
+    });
+    if (path === "/api/view") {
+      const bytes = new URL(req.url).searchParams.get("filename") === "live_00002_.png" ? seedless : png;
+      return new Response(req.method === "HEAD" ? null : bytes, { headers: { ETag: '"fixture"', "Content-Length": String(bytes.length) } });
+    }
+    if (path === "/api/prompt") { jobs.push(await req.json()); return Response.json({ prompt_id: `pruned-${jobs.length}`, node_errors: {} }); }
+    return new Response(null, { status: 404 });
+  });
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir,
+    KOZMOZOO_CACHE: `${dir}/cache`, KOZMOZOO_HOSTS: `fake=127.0.0.1:${fake.addr.port}`, KOZMOZOO_PLUGINS: `${dir}/no-plugins` } });
+  const call = async (path, body, status = 200) => {
+    const response = await engine.router.handle(new Request(`http://localhost/api/features/variations${path}`, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body),
+    }));
+    const data = parseExactJson(await response.text());
+    assertEquals(response.status, status, stringifyExactJson(data));
+    return data;
+  };
+  try {
+    const filename = "live_00001_.png";
+    await engine.ctx.ingest.ensure("fake", filename);
+    const { context, parameters } = await call(`/probe/fake%3A${filename}`);
+    const target = { id: `fake:${filename}`, host: "fake", filename, origin: context.origin, context };
+    const recipe = makeVariationRecipe();
+    recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+    recipe.seed("seed", "root", {}, { mode: "per-job" });
+    const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
+    await call("/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources });
+    const prepared = await call(`/history/${runId}/prepare`, {});
+    const result = await call(`/history/${runId}/targets/0/run`, { destination: target.origin, manifestDigest: prepared.manifestDigest });
+    assertEquals(result.state, "confirmed", stringifyExactJson(result));
+    assertEquals(jobs.length, 1);
+    assertEquals(jobs[0].prompt.live.inputs.seed, 9);
+    assertEquals(jobs[0].prompt.dead?.inputs.seed ?? 5, 5, "disconnected sampler must not receive a write");
+    assert(!Object.hasOwn(jobs[0].prompt, "other"));
+    const log = await call(`/history/${runId}`);
+    assertEquals(log.effects.filter(effect => effect.kind === "permutation").map(effect => effect.randomSeed), ["9"]);
+    assertEquals(jobs[0].prompt.spare.inputs.seed, 4);
+
+    const seedlessName = "live_00002_.png";
+    await engine.ctx.ingest.ensure("fake", seedlessName);
+    const seedlessProbe = await call(`/probe/fake%3A${seedlessName}`);
+    assertEquals(seedlessProbe.seedParameters, []);
+    const seedlessTarget = { id: `fake:${seedlessName}`, host: "fake", filename: seedlessName,
+      origin: seedlessProbe.context.origin, context: seedlessProbe.context };
+    const rewire = async (mode, subject, images, nodes) => {
+      const draft = makeVariationRecipe();
+      draft.seed("naming", "root", {}, { prefix: "", suffix: "" });
+      draft.seed("seed", "root", {}, { mode });
+      draft.seed("candidates", images.id, { ...images, candidateKind: "connection" }, {
+        enabled: true, candidates: nodes.map(node => JSON.stringify({ node, slot: "0" })),
+      });
+      const id = crypto.randomUUID(), encoded = encodeHistoryRecipe(draft.capture(), id);
+      await call("/history", { runId: id, format: 1, cohortMode: "single", targets: [subject], recipe: encoded.recipe, resources: encoded.resources });
+      return id;
+    };
+    for (const [label, subject, rows] of [["original sampler", target, parameters], ["no original seed", seedlessTarget, seedlessProbe.parameters]]) {
+      const images = rows.find(p => p.id === "save.images");
+      for (const mode of ["per-job", "per-run"]) await t.step(`${label}, ${mode}`, async () => {
+        // Per job can use disjoint ranges. Per run must intersect both edited jobs.
+        const nodes = mode === "per-job" ? ["spare", "live"] : ["spare", "narrow"];
+        const start = jobs.length, id = await rewire(mode, subject, images, nodes);
+        const prepared = await call(`/history/${id}/prepare`, {});
+        const result = await call(`/history/${id}/targets/0/run`, { destination: subject.origin, manifestDigest: prepared.manifestDigest });
+        assertEquals(result.state, "confirmed", stringifyExactJson(result));
+        const queued = jobs.slice(start).map(job => job.prompt), log = await call(`/history/${id}`);
+        assertEquals(queued.map(p => p.save.inputs.images), nodes.map(node => [node, 0]));
+        const values = queued.map((prompt, i) => {
+          assertEquals(prompt.live.inputs.seed, 9);
+          assertEquals(prompt.dead.inputs.seed, 5);
+          if (nodes[i] !== "spare") assertEquals(prompt.spare.inputs.seed, 4, "detached sampler stays untouched");
+          const seed = prompt[nodes[i]].inputs.seed;
+          if (nodes[i] === "spare") assert(seed >= 4 && seed <= 8, "use the final carrier's declared bounds");
+          return String(seed);
+        });
+        const effects = log.effects.filter(effect => effect.kind === "permutation");
+        if (mode === "per-run") {
+          assertEquals(log.randomSeed, "7");
+          assertEquals(values, ["7", "7"]);
+          assert(effects.every(effect => !Object.hasOwn(effect, "randomSeed")));
+        } else {
+          assert(!Object.hasOwn(log, "randomSeed"));
+          assertEquals(effects.map(effect => effect.randomSeed), values);
+        }
+      });
+    }
+    await t.step("Per run rejects disjoint final ranges during capture", async () => {
+      const start = jobs.length, id = await rewire("per-run", target, parameters.find(p => p.id === "save.images"), ["spare", "live"]);
+      const rejected = await call(`/history/${id}/prepare`, {}, 500);
+      assert(stringifyExactJson(rejected).includes("no common integer range"));
+      assertEquals(jobs.length, start);
+    });
+  } finally { await engine.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
+});
+
 Deno.test("history job streaming: invalid middle job has durable unsent evidence and no accepted proof", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-history-job-stream-" }), jobs = [];
   const graph = { text: { class_type: "Text", inputs: { value: "original" } },
@@ -565,7 +747,7 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     assertEquals(overPrepared.status, 200, stringifyExactJson(overPrepared));
     assertEquals((await call("POST", `/history/${overId}/finish`, {})).status, 200);
     const overDetail = (await call("GET", `/history/${overId}`)).data;
-    assertEquals(overDetail.admission, preview.data);
+    assertEquals(overDetail.admission, preview.data.map(({ seedOverridden: _seedOverridden, ...admission }) => admission));
     assertEquals(overDetail.outcome, "rejected");
     assertEquals(overPrepared.data.admittedTotal, 0, "workload size cannot become admitted submission work");
     assertEquals((await run(overId, overPrepared.data, nextTarget.origin)).status, 409);
@@ -651,9 +833,10 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     let relativeRecipe;
     for (const hasSeed of [false, true]) {
       const filename = `relative-${hasSeed}_00001_.png`, id = `fake:${filename}`;
+      const sampler = hasSeed ? "n" : "alternate";
       const siblingGraph = { text: { class_type: "Text", inputs: { value: { __value__: "original" } } },
-        ...(hasSeed ? { n: { class_type: "Test", inputs: { seed: 42 } } } : {}),
-        save: { class_type: "SaveImage", inputs: { images: ["text", 0], filename_prefix: "source" } } };
+        [sampler]: { class_type: "KSampler", inputs: { seed: 42, positive: ["text", 0] } },
+        save: { class_type: "SaveImage", inputs: { images: [sampler, 0], filename_prefix: "source" } } };
       outputs.set(filename, testPng(10, 10, undefined, siblingGraph));
       await engine.ctx.ingest.ensure("fake", filename);
       const catalogue = (await call("GET", `/probe/${encodeURIComponent(id)}`)).data;
@@ -664,6 +847,7 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       relativeRecipe.seed("numeric", seed.id, { ...seed, ...numeric.metadata }, { ...numeric.defaults, enabled: true, mode: "range", min: "1", max: "1", rawIncrement: "1" });
       relativeRecipe.seed("texts", "text.value", catalogue.parameters.find(p => p.id === "text.value"), { enabled: true, text: "changed", tpl: {} });
       relativeRecipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+      relativeRecipe.seed("seed", "root", {}, { mode: "per-job" });
     }
     const relativeId = crypto.randomUUID(), relative = encodeHistoryRecipe(relativeRecipe.capture(), relativeId);
     assertEquals((await call("POST", "/history", { runId: relativeId, format: 1, cohortMode: "bulk", targets: relativeTargets, recipe: relative.recipe, resources: relative.resources })).status, 200);
@@ -688,6 +872,11 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       const { prompt } = parseExactJson(body);
       return [prompt.text.inputs.value, prompt.n?.inputs.seed];
     }), [["changed", undefined], ["changed", 43]]);
+    const mixedEffect = index => parseExactJson(engine.ctx.store.variationLogEffect(relativeId, index, "job-0").request_json);
+    const randomSeed = mixedEffect(0).randomSeed;
+    assert(typeof randomSeed === "string" && /^\d+$/.test(randomSeed));
+    assertEquals(String(parseExactJson(jobs[relativeStart]).prompt.alternate.inputs.seed), randomSeed);
+    assertEquals(mixedEffect(1).randomSeed, undefined, "applicable override wins");
     assertEquals((await call("DELETE", `/history/${relativeId}`)).status, 200);
     // Four parked indices hold no capacity ahead of index 0. A second run's
     // held reply consumes one of the three slots; finish drains only admitted

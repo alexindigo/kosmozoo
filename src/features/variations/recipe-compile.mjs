@@ -147,11 +147,12 @@ export function compileRecipe(snapshot, { catalogue, target, batch = false, look
       if (!preview && !imageParams[id].values.length) throw fail("template-empty", entry.metadata, { names: Object.keys(substitutions).filter(label => !substitutions[label].length) });
     }
   }
+  const seedMode = snapshot.seed?.root ? read("seed", "root", "mode") : "keep";
   const payload = freezeRecipe({ ranges, imageParams: compileDiscreteAxes(imageParams, parameters, catalogue.nodes), automaticNaming: true,
     prefix: read("naming", "root", "prefix"), suffix: read("naming", "root", "suffix"), ...(batch ? { relative: true } : {}) });
   const dispositions = recipeDispositions(snapshot, bindings);
   const estimate = freezeRecipe({ ...payload, imageParams: { ...payload.imageParams,
     ...Object.fromEntries(Object.entries(estimates).map(([id, values]) => [id, { ...payload.imageParams[id], values }])) } });
-  return { payload, estimate, transfers, bindings: freezeRecipe(bindings), dispositions,
+  return { payload, estimate, seedMode, transfers, bindings: freezeRecipe(bindings), dispositions,
     uploads: [...new Map(uploads.map(item => [imageIdentity(item), item])).values()], uploadHashes };
 }

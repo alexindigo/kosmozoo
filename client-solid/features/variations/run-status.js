@@ -5,12 +5,13 @@ const previewTier = preview => ["invalid", "conflict", "failed"].includes(previe
   : preview.problemMessage || preview.status === "blocked" ? [...(preview.problems?.values() ?? [])].some(problem => problemTier(problem) === "blocking") ? "blocking" : "explanation"
   : ["checking", "reading"].includes(preview.status) ? "progress" : preview.n === 0 ? "explanation" : "ready";
 const tone = tier => ["blocking", "explanation"].includes(tier) ? "vz-readiness-error" : "vz-field-help";
-export function runStatus({ preview, result, unavailable, problems = [] }) {
+export function runStatus({ preview, result, unavailable, problems = [], destinationConflict }) {
   const current = [];
+  if (destinationConflict?.message) current.push({ text: destinationConflict.message, tier: "blocking" });
   if (unavailable) current.push({ text: unavailable, tier: "blocking" });
   const active = preview.problemMessage || ["invalid", "conflict", "failed", "blocked", "checking", "reading"].includes(preview.status);
   if (!result || active) {
-    if (preview.message) current.push({ text: preview.message, tier: previewTier(preview) });
+    if (preview.message && preview.message !== destinationConflict?.message) current.push({ text: preview.message, tier: previewTier(preview) });
     if (!result && preview.uncheckedMessage) current.push({ text: preview.uncheckedMessage, tier: "warning" });
   }
   for (const problem of problemPresentation(problems).problems) current.push({ text: problemText(problem), tier: problemTier(problem) });

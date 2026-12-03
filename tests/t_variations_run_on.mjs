@@ -2,18 +2,19 @@ import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { makeVariationEditor } from "../client-solid/features/variations/editor.js";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
 import { cataloguePresentation } from "../client-solid/features/variations/field-filter.js";
+import { runStatus } from "../client-solid/features/variations/run-status.js";
 import { permutationPlan, generatePermutations, automaticNaming, reproducesOriginal } from "../src/features/variations/shared.mjs";
 import { editorRig } from "./helpers/variation-editor.mjs";
 import { preparedRun, targetEffectCounts } from "./helpers/variation-history-stream.mjs";
 const conflictMessage = names => `image.png: ${names.length} destination conflicts block Run on other: ${names.join(", ")}. Choose available values below or another destination.`;
 const catalogueFailure = cause => `Could not read image.png's workflow for other: ${cause}. Your edits are kept. Retry the check or choose a reachable destination.`;
 
-function rig() {
+function rig(changed) {
   const base = editorRig(); base.editor.dispose();
   const origin = base.context.origin, other = { ...origin, source: "other", address: "other:8188", incarnation: "other-incarnation" };
   const current = { [origin.source]: origin, other };
   const editor = makeVariationEditor({ targets: [{ id: "fake:image.png", host: "fake", filename: "image.png", origin }], destination: other,
-    services: base.services, currentOrigin: host => current[host] });
+    services: base.services, currentOrigin: host => current[host], changed });
   const install = conflicts => editor.installCatalogue({ ...base.catalogue, destination: { origin: other, missing: [], conflicts } });
   return { ...base, editor, origin, other, current, install };
 }
@@ -52,6 +53,46 @@ Deno.test("run on: value conflicts are red until resolved; node conflicts block"
   assertEquals(r.editor.preview().message, conflictMessage(["Text #text \u00b7 text"]));
   assertEquals(r.editor.resolveConflict("text.text", "x"), false);
   r.editor.dispose();
+});
+
+Deno.test("run on: Auto resolve applies the first suggestion for each eligible conflict in one edit", () => {
+  let publications = 0;
+  const pending = rig(() => publications++), manual = rig();
+  const install = r => r.editor.installCatalogue({ ...r.catalogue,
+    parameters: [...r.catalogue.parameters, { id: "typed.value", key: "value", type: "Typed", nodeIds: ["typed"],
+      valueKind: "boolean", currentValue: true, schema: { status: "known", type: "COMBO", options: [true, false] } }],
+    destination: { origin: r.other, missing: [], conflicts: {
+      "choice.value": { kind: "value", current: "first", choices: ["second", "third"], suggestions: ["third", "second"] },
+      "typed.value": { kind: "value", current: true, choices: [false], suggestions: [false] },
+      "submit.text": { kind: "value", current: "other", choices: ["unmatched"], suggestions: [] },
+      "text.text": { kind: "node", type: "Text" },
+    } } });
+  const e = pending.editor;
+  assertEquals(e.destinationConflictStatus().canAutoResolve, false);
+  install(pending); install(manual);
+  assert(e.destinationConflictStatus().canAutoResolve);
+  const before = e.destinationConflictStatus().message;
+  assertEquals(runStatus({ preview: e.preview(), destinationConflict: e.destinationConflictStatus() }).items
+    .filter(item => item.text === before).length, 1);
+  const revision = e.revision(), published = publications;
+  assert(e.autoResolveConflicts());
+  assertEquals(e.revision(), revision + 1);
+  assertEquals(publications, published + 1);
+  assertEquals(e.rows("enums")["choice.value"].picks, ["third"]);
+  assertEquals(e.rows("candidates")["typed.value"].candidates, ["false"]);
+  assert(manual.editor.resolveConflict("choice.value", "third"));
+  assert(manual.editor.resolveConflict("typed.value", false));
+  assertEquals(e.rows("enums"), manual.editor.rows("enums"));
+  assertEquals(e.rows("candidates"), manual.editor.rows("candidates"));
+  const remaining = conflictMessage(["Text #text \u00b7 text", "Text #submit \u00b7 text"]);
+  assertEquals(e.destinationConflictStatus(), { canAutoResolve: false, message: remaining });
+  assertEquals(e.preview().message, remaining);
+  assertEquals(runStatus({ preview: { status: "invalid", message: "Other recipe error" }, destinationConflict: e.destinationConflictStatus() })
+    .items.map(item => item.text), [remaining, "Other recipe error"]);
+  assertEquals(e.autoResolveConflicts(), false);
+  assertEquals(e.revision(), revision + 1);
+  assertEquals(publications, published + 1);
+  e.dispose(); manual.editor.dispose();
 });
 
 Deno.test("run on: the issued ticket captures the destination and history binds preparation and dispatch to it", async () => {
