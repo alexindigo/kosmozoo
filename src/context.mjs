@@ -99,6 +99,9 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   }), fakes.jobs != null);
   const sourceActivity = remember("sourceActivity", fakes.sourceActivity ?? new SourceActivity({ store, hosts, inventory, jobs,
     onMembership: () => prefetch.reconcile?.(),
+    registry: { lifetime, backingFor: scopedBackings.backingFor, binding: clientAt,
+      useAssetsPlus: () => !!settings.get("core.delete", "useAssetsPlus", true),
+      scheduleDeadline: fakes.sourceProbeDeadline, clock: fakes.sourceRegistryClock },
   }), fakes.sourceActivity != null);
   const desktop = remember("desktop", fakes.desktop ?? directoryPortal({ mode: () => runtime?.()?.mode, env }), fakes.desktop != null);
 
@@ -152,7 +155,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   }
   ctx.features = features.map((f) => f.name);
 
-  if (start) { prefetch.start(); jobs.start(); }
+  if (start) { sourceActivity.refresh(); prefetch.start(); jobs.start(); }
   return { ctx, router, discovered, close };
   } catch (error) {
     try { await close(); }

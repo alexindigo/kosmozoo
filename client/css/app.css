@@ -86,10 +86,12 @@ body.resizing { cursor: col-resize; user-select: none; }
 /* host picker (dropdown panel) */
 #hostPicker { position: relative; }
 #hostBtn { display: flex; align-items: center; gap: 7px; }
-#hostBtn .chev { font-size: 14px; line-height: 1; color: var(--foreground-dim) }
+#hostBtn .chev { display: grid; place-items: center; color: var(--foreground-dim) }
 .hdot { width: 7px; height: 7px; border-radius: 50%; background: var(--secondary);
   flex: 0 0 auto; }
 .hdot.off { background: var(--foreground-dim); }
+.hdot.unknown { box-shadow: inset 0 0 0 1px var(--foreground-dim); background: transparent; }
+.hdot.stale { box-shadow: inset 0 0 0 1px var(--attention); background: transparent; }
 #hostDrop { position: absolute; top: calc(100% + var(--dropdown-gap)); left: 0; z-index: var(--z-dropdown);
   background: var(--focused-background); border: 1px solid var(--border); border-radius: 8px;
   padding: 8px; min-width: 280px; display: flex; flex-direction: column;
@@ -103,6 +105,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .hostpick .haddr { flex: 1; color: var(--foreground-dim); font-size: 11px;
   font-family: ui-monospace, monospace;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hostpick .hstatus { flex: 0 0 auto; font-size: 11px; white-space: nowrap; }
 .hostpick .rm { padding: 0 6px; font-size: 11px; color: var(--negative-dim); flex: 0 0 auto;
   background: none; border: none; cursor: pointer; }
 .hostpick .rm:hover { color: var(--negative); }

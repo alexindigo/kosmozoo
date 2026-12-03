@@ -22,12 +22,13 @@ export function viewUrl(addr, name, kind) {
 }
 
 // Online probe: only the status code of /api/system_stats is inspected.
-export async function probe(addr, { fetcher = fetch } = {}) {
+export async function probe(addr, { fetcher = fetch, signal } = {}) {
   try {
-    const r = await fetcher(`http://${addr}/api/system_stats`, { signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
+    const r = await fetcher(`http://${addr}/api/system_stats`, { signal: signal ?? AbortSignal.timeout(HOST_TIMEOUT_MS) });
     await r.body?.cancel();
     return r.status === 200;
-  } catch {
+  } catch (error) {
+    if (signal) throw error; // a failed check is not confirmed offline
     return false;
   }
 }
@@ -176,7 +177,7 @@ export async function write(addr, name, bytes, { fetcher = fetch } = {}) {
 // a 60 s TTL; network errors and odd shapes fall through uncached.
 const ASSETS_PLUS_TTL_MS = 60_000;
 
-export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch } = {}) {
+export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch, signal } = {}) {
   const c = cache.get(addr);
   if (c && Date.now() - c.t < ASSETS_PLUS_TTL_MS) return c.v;
   try {
@@ -184,7 +185,7 @@ export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch }
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ relpaths: ["__kosmozoo_capability_probe__"], mode: "trash" }),
-      signal: AbortSignal.timeout(HOST_TIMEOUT_MS),
+      signal: signal ?? AbortSignal.timeout(HOST_TIMEOUT_MS),
     });
     if (r.ok) {
       const d = await r.json();
@@ -192,10 +193,15 @@ export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch }
         cache.set(addr, { v: true, t: Date.now() });
         return true;
       }
-    } else if (r.status === 404) {
-      cache.set(addr, { v: false, t: Date.now() }); // no extension
+    } else {
+      await r.body?.cancel();
+      if (r.status === 404) {
+        cache.set(addr, { v: false, t: Date.now() }); // no extension
+        return false;
+      }
     }
-  } catch { /* unreachable — not definitive, not cached */ }
+    if (signal) throw new Error(`AssetsPlus capability: incompatible response (${r.status})`);
+  } catch (error) { if (signal) throw error; /* not definitive; mutation check falls through */ }
   return false;
 }
 
@@ -530,28 +536,34 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
       timeoutError: new InventoryError("discovery-timeout", `ComfyUI discovery deadline: ${path}`),
       onTimeout: (error) => timeout.abort(error) });
   };
+  async function readConfig(signal, shared) {
+    const path = "/api/assets_plus/config";
+    const r = shared ? await request(path, signal) : await (async () => {
+      const response = await fetcher(`http://${addr}${path}`, { signal });
+      const payload = response.ok ? await response.json() : null;
+      if (!response.ok) await response.body?.cancel();
+      return { status: response.status, ok: response.ok, payload };
+    })();
+    if (r.status === 404 && (!shared || !recursiveKnown)) {
+      return { supported: false, reason: "AssetsPlus is unavailable; stock ComfyUI lists output root only" };
+    }
+    if (!r.ok) throw new Error(`ComfyUI inventory config: ${r.status}`);
+    const d = r.payload;
+    if (!d || typeof d.recursive !== "boolean" || !Array.isArray(d.allowed_extensions) ||
+        d.allowed_extensions.some((x) => typeof x !== "string") ||
+        !Number.isInteger(d.list_limit) || d.list_limit <= 0 ||
+        (d.scan_depth !== null && !Number.isInteger(d.scan_depth))) {
+      throw new Error("ComfyUI inventory config: incompatible response");
+    }
+    return { supported: true, reason: null };
+  }
   async function discover(signal = owner.signal) {
     assertAlive();
     if (config && clock() - config.at < ASSETS_PLUS_TTL_MS) return config.value;
     if (configTask) return configTask;
     configTask = (async () => {
-      const r = await request("/api/assets_plus/config", signal);
+      const value = await readConfig(signal, true);
       assertAlive();
-      let value;
-      if (r.status === 404 && !recursiveKnown) {
-        value = { supported: false, reason: "AssetsPlus is unavailable; stock ComfyUI lists output root only" };
-      } else {
-        if (!r.ok) throw new Error(`ComfyUI inventory config: ${r.status}`);
-        const d = r.payload;
-        assertAlive();
-        if (!d || typeof d.recursive !== "boolean" || !Array.isArray(d.allowed_extensions) ||
-            d.allowed_extensions.some((x) => typeof x !== "string") ||
-            !Number.isInteger(d.list_limit) || d.list_limit <= 0 ||
-            (d.scan_depth !== null && !Number.isInteger(d.scan_depth))) {
-          throw new Error("ComfyUI inventory config: incompatible response");
-        }
-        value = { supported: true, reason: null };
-      }
       config = { at: clock(), value };
       return value;
     })().finally(() => { configTask = null; });
@@ -685,7 +697,10 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
     peekInventory: owner.peekInventory,
     observeMetadata: (name, options) => metadata.observe(name, options),
     inventoryDiagnostics: () => metadata.stats(),
-    async subfolders() {
+    async subfolders({ signal } = {}) {
+      // Registry checks obey their own total deadline and do not share/alter
+      // inventory discovery, which can be serving live consumers.
+      if (signal) return await readConfig(signal, false);
       try { return await discover(); }
       catch (error) { return { supported: recursiveKnown ? true : null, reason: error.message }; }
     },
@@ -696,7 +711,7 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
       metadata.dispose();
       await Promise.allSettled([configTask].filter(Boolean));
     },
-    hasAssetsPlus: () => hasAssetsPlus(addr, assetsPlus, { fetcher }),
+    hasAssetsPlus: ({ signal } = {}) => hasAssetsPlus(addr, signal ? undefined : assetsPlus, { fetcher, signal }),
     objectInfo: (options) => objectInfo(addr, objectInfoCache, { fetcher, ...options }),
     progressSocket: () => new WebSocket(`ws://${addr}/ws?clientId=${crypto.randomUUID()}`),
     enqueue: (prompt) => submissions.submit(prompt).result,
@@ -745,7 +760,7 @@ export const createBinding = comfyClient;
 export function createDriver(fetcher) {
   return {
     validName,
-    probe: addr => probe(addr, { fetcher }),
+    probe: (addr, options) => probe(addr, { ...options, fetcher }),
     list: (addr, kind, options) => list(addr, kind, { ...options, fetcher }),
     stat: (addr, name, kind) => stat(addr, name, kind, { fetcher }),
     read: (addr, name, kind, options) => read(addr, name, kind, { ...options, fetcher }),

@@ -35,7 +35,8 @@ the resources; a collection's `capabilities` answer what its backing can do.
 | Route | Methods | Notes |
 |---|---|---|
 | `/api/runtime` | GET | version1 cached engine identity: `protocol`, `version`, instance nonce, source-input version, mode, startup/ready/stopping status, actual binding and configured bind; plus `app: {version, revision}` from the startup-read `VERSION` and optional build revision (separate from the lease protocol); no SQL/source/plugin work, no absolute state path; identity plumbing, not authentication |
-| `/api/collections` | GET | configured collections, captured `incarnation`/`sourceVersion` and flags, online probe, `kind`, `capabilities` (`list`/`read`/`add`/`delete` ∈ `trash`/`unlink`/`hide`, `rename`, `subfolders: {supported,reason}`) |
+| `/api/collections` | GET | cached collections with `incarnation`, `sourceVersion`, flags, `kind`, nullable `online` and `capabilities`, and `stale`; schedules background revalidation without awaiting upstream |
+| `/api/collections/refresh` | POST | request an immediate refresh of all configured addresses, joining any in-flight probes; returns 202 without awaiting upstream |
 | `/api/collections` | POST | add a source-backed collection `{name, address, pinned?, autoRefresh?}`; flags default false; repeating the same name/address preserves existing flags; different address is 409 |
 | `/api/collections/<id>` | PATCH | partial `{pinned?: boolean, autoRefresh?: boolean}`; validates the complete object before writing; invalid fields/types/null/arrays/malformed JSON are 400, unknown source is 404, empty object is a no-op; returns saved booleans and their committed `sourceVersion` without host/folder probing |
 | `/api/collections/<id>` | DELETE | remove; refuses the last collection |
@@ -803,11 +804,16 @@ retirement. Compatibility collection helpers persist only; they do not write the
 
 Source versions are `{epoch, incarnation, attributesRevision}`, distinct from Jobs
 and inventory versions. Only incarnation is stored in SQLite; epoch and attribute
-revision belong to the running source stream. Discovery/mutation replies capture
-the actual row/version before probing. Bootstrap and stream share the same source
-identity. SSE `sources` events carry `id: <epoch>:<revision>` and JSON
+revision belong to the running source stream. Bootstrap and stream share the same
+source identity. The registry owns one refresh per address. Collections GETs return
+the snapshot and request revalidation of unknown, stale, offline, or at least
+15-second-old observations. Offline or failed probes retry without a read, using
+1-second exponential backoff capped at 30 seconds. Reads do not bypass pending
+backoff; explicit refresh does. Removing the last member or closing the engine
+cancels the address's retry and pending probe. SSE connects and source publication
+only consume the snapshot. SSE `sources` events carry `id: <epoch>:<revision>` and JSON
 `{version:1,epoch,revision,sources:{id:{address,kind,incarnation,pinned,autoRefresh,
-sourceVersion,activity,arrivals}}}`. The entire source map is authoritative; absence removes
+sourceVersion,online,capabilities,stale,activity,arrivals}}}`. The entire source map is authoritative; absence removes
 a source, and revision jumps are legal latest snapshots. Whole-frame validation
 precedes any application. Unknown/incomplete/malformed frames retain accepted state
 and require controlled resynchronization. Exact own source keys are preserved.

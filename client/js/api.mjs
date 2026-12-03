@@ -5,7 +5,7 @@ import { validItemArrivals } from './source-events.mjs';
 import { validOrigin } from '/shared/source-origin.mjs';
 import { collectionEntriesUrl, entryUrl, entryBytesUrl, outputMutationUrl } from "./entry-url.mjs";
 export { collectionEntriesUrl, entryUrl, entryBytesUrl, outputDisplayUrl, resourceSource, parseResourceSource } from "./entry-url.mjs";
-export { compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot } from "./source-events.mjs";
+export { compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot, validRegistryObservation } from "./source-events.mjs";
 export { validItemArrivals } from './source-events.mjs';
 export { containsSequence, insertRange, subtractRanges, equalRanges } from './sequence-ranges.mjs';
 
@@ -62,6 +62,7 @@ export const api = {
   subscribeSources: callbacks => subscribeSources(callbacks, { items: true }),
   runtime: (options) => req("GET", "/api/runtime", undefined, options),
   collections: (options) => req("GET", "/api/collections", undefined, options),
+  refreshCollections: () => req("POST", "/api/collections/refresh"),
   addCollection: (name, address) => req("POST", "/api/collections", { name, address }),
   removeCollection: (name) => req("DELETE", `/api/collections/${enc(name)}`),
   patchCollection: (name, attributes) => req("PATCH", `/api/collections/${enc(name)}`, attributes),

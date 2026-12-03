@@ -19,9 +19,13 @@ export function makeSourceRegistry({ createRecord, onRetire, judgmentPrefs = () 
     const unseen = makeUnseenItems({ changed: () => setUnseenRevision(n => n+1) });
     const attention = createMemo(() => { unseenRevision(); return unseen.attention(judgmentPrefs()); });
     let inventorySequence = null;
-    // Inventory owns reachability once observed; discovery cannot undo it.
-    const host = createMemo(() => state.reachability === undefined ? state.host : { ...state.host, online: state.reachability });
+    // Inventory still owns its session outage. Only legacy hosts borrow that
+    // reachability for display; it cannot mask authoritative registry recovery.
+    const host = createMemo(() => state.host.stale !== undefined || state.reachability === undefined
+      ? state.host : { ...state.host, online: state.reachability });
     return { ...createRecord(id, source),
+      streamRegistry: false,
+      get registryHost() { return state.host; },
       get host() { return host(); },
       get reachability() { return state.reachability; },
       setReachability(value) { setState("reachability", value); },

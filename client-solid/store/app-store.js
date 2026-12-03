@@ -14,7 +14,7 @@
 
 import { createSignal, createMemo, createEffect, on, onCleanup, getOwner, createContext, useContext, untrack, batch } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { api, outputDisplayUrl, resourceSource, parseResourceSource, compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot } from "/js/api.mjs";
+import { api, outputDisplayUrl, resourceSource, parseResourceSource, compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot, validRegistryObservation } from "/js/api.mjs";
 import { metaFromPngBytes } from "/shared/extractor.mjs";
 import { makeKeymap, comboFromEvent } from "/js/keys.mjs";
 import {
@@ -1669,12 +1669,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     });
   }
 
-  // wire shape → store shape; capabilities.delete drives the affordances
+  const registryObservation = ({ online, capabilities, stale }) => ({ online, capabilities, stale });
+  // Wire shape -> store shape; capabilities.delete drives the affordances.
   const toHosts = (colls) => Object.fromEntries(Object.entries(colls ?? {}).map(([n, c]) => [n, {
     address: c.address, kind: c.kind, online: c.online,
     pinned: !!c.pinned, autoRefresh: !!c.autoRefresh,
     incarnation: c.incarnation, sourceVersion: c.sourceVersion,
     capabilities: c.capabilities ?? null,
+    ...(validRegistryObservation(c) ? registryObservation(c) : {}),
   }]));
 
   let booted = false;
@@ -1723,13 +1725,15 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const next = Object.fromEntries(Object.entries(frame.sources).map(([id, value]) => {
           const record = sourceRecords.get(id), keep = record && sameSource(record, value);
           const flags = keep ? record.confirmed : value;
-          return [id, { ...(keep ? hostsView()[id] : { online: null, capabilities: null }), address: value.address,
+          return [id, { ...(keep ? record.registryHost : { online: null, capabilities: null }),
+            ...(value.stale !== undefined ? registryObservation(value) : {}), address: value.address,
             kind: value.kind, incarnation: value.incarnation,
             pinned: flags.pinned, autoRefresh: flags.autoRefresh, sourceVersion: flags.sourceVersion }];
         }));
         sourceRecords.reconcile(next);
         for (const [id, value] of Object.entries(frame.sources)) {
           const record = sourceRecords.get(id);
+          if (value.stale !== undefined) record.streamRegistry = true;
           confirmAttributes(record, value);
           acceptActivity(record, value.activity);
           record.acceptArrivals(value.arrivals);
@@ -1763,16 +1767,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       resyncSources(); return false;
     }
     membershipFloor = membershipFloor?.epoch === cursor.epoch && membershipFloor.revision > cursor.revision ? membershipFloor : cursor;
+    const observation = !removed && validRegistryObservation(reply) ? registryObservation(reply) : { online: reply.online };
     batch(() => {
       if (removed) sourceRecords.delete(id);
       else {
         const record = sourceRecords.get(id);
         if (record && sameSource(record, reply)) {
           if (!confirmAttributes(record, reply)) resyncSources();
-          record.patchHost({ online: reply.online });
+          if (!record.streamRegistry) record.patchHost(observation);
         } else sourceRecords.reconcile({ ...hostsView(), [id]: {
           address: reply.address, kind: reply.kind, incarnation: reply.incarnation, sourceVersion: reply.sourceVersion,
-          pinned: reply.pinned, autoRefresh: reply.autoRefresh, online: reply.online, capabilities: null,
+          pinned: reply.pinned, autoRefresh: reply.autoRefresh, capabilities: null, ...observation,
         } });
       }
       registryRevision++;
@@ -1821,8 +1826,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   function resyncSources() { deliveryDispose?.resync?.(); }
 
   const bootstrapDiscovery = {};
+  const discoveryTargets = () => [...sourceRecords.values()].filter(record => !record.streamRegistry);
   const sourceDiscovery = makeSourceDiscovery({
-    capture: () => ({ targets: sourcesReady() ? [...sourceRecords.values()] : [bootstrapDiscovery],
+    capture: () => ({ targets: sourcesReady() ? discoveryTargets() : [bootstrapDiscovery],
       revision: registryRevision, stamps: new Map([...sourceRecords].map(([id, r]) => [id, { record: r, revision: r.revision }])) }),
     read: options => api.collections(options),
     accept: acceptDiscovery,
@@ -1837,15 +1843,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // Discovery enriches current stream identities; it never owns membership.
       next = Object.fromEntries([...sourceRecords].map(([id, record]) => {
         const discovered = next[id];
-        if (stamps.get(id)?.record !== record || !sameSource(record, discovered)) return [id, { ...hostsView()[id] }];
+        if (record.streamRegistry || stamps.get(id)?.record !== record || !sameSource(record, discovered)) return [id, record.registryHost];
         if (knownCapabilities(discovered.capabilities)) accepted.push(record);
-        return [id, { ...hostsView()[id], online: discovered.online,
-          capabilities: enrichCapabilities(hostsView()[id].capabilities, discovered.capabilities) }];
+        return [id, { ...record.registryHost, ...(discovered.stale !== undefined ? registryObservation(discovered) : {
+          online: discovered.online, capabilities: enrichCapabilities(record.registryHost.capabilities, discovered.capabilities),
+        }) }];
       }));
     } else {
       for (const [id, source] of Object.entries(next)) {
         const record = sourceRecords.get(id);
-        source.capabilities = enrichCapabilities(record && sameSource(record, source) ? record.host.capabilities : null, source.capabilities);
+        if (source.stale === undefined) source.capabilities = enrichCapabilities(
+          record && sameSource(record, source) ? record.registryHost.capabilities : null, source.capabilities);
       }
     }
     for (const [id, source] of Object.entries(next)) {
@@ -1868,7 +1876,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return accepted;
   }
 
-  function refreshHosts(options) { return sourceDiscovery.refresh(options); }
+  function refreshHosts(options) {
+    if (streamEpoch && Object.keys(hostsView()).length && !discoveryTargets().length) return Promise.resolve(true);
+    return sourceDiscovery.refresh(options);
+  }
 
   function dispose() {
     if (disposed) return;
@@ -2326,6 +2337,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       async refresh() {
         const s = sourceSession;
         try {
+          if (Object.values(hostsView()).some(host => host.stale !== undefined)) await api.refreshCollections();
           await refreshHosts();
           if (ownsSession(s)) await requestRefresh(s);
         } catch (error) { if (ownsSession(s)) actions.status.error(`couldn't refresh sources: ${error.message}`); }

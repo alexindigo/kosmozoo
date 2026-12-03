@@ -7,7 +7,7 @@
 
 import { backingFor as defaultBackingFor, EXT_MIME, validEntryName } from "./backings/index.mjs";
 import { compareInventory } from "./backings/inventory.mjs";
-import { capabilities, normalizeAddress, validateCollection, validateAttributes, sourceAttributes } from "./collections.mjs";
+import { normalizeAddress, validateCollection, validateAttributes, sourceAttributes } from "./collections.mjs";
 import { sniffMime } from "./extractor.mjs";
 import { sourceOrigin, sameOrigin, expectedOrigin } from "./source-origin.mjs";
 import { waitFor } from "./lifetime.mjs";
@@ -112,7 +112,6 @@ export function makeRouter(ctx) {
     return null;
   };
 
-  const useAssetsPlus = () => ctx.settings.get("core.delete", "useAssetsPlus", true);
   const byteOriginError = (req, id) => {
     let expected;
     try { expected = expectedOrigin(req); } catch (error) { return Response.json({ error: error.message }, { status: 400 }); }
@@ -164,25 +163,14 @@ export function makeRouter(ctx) {
 
   add("GET", "/api/events", req => ctx.sourceActivity.open(req));
 
-  add("GET", "/api/collections", async () => {
-    const out = [];
-    // Capture identity and committed attributes before any asynchronous probe.
-    for (const [id, source] of Object.entries(ctx.sourceActivity.snapshot().sources)) {
-      const { address, kind, pinned, autoRefresh, incarnation, sourceVersion } = source;
-      const c = { address, kind };
-      const comfy = ctx.inventory.binding(address);
-      const online = await backingFor(address).probe(address);
-      out.push([id, {
-        address, kind, pinned, autoRefresh, incarnation, sourceVersion,
-        online,
-        capabilities: await capabilities(c, {
-          online,
-          useAssetsPlus: useAssetsPlus(),
-          comfy,
-        }),
-      }]);
-    }
-    return Response.json(Object.fromEntries(out));
+  add("GET", "/api/collections", () => Response.json(Object.fromEntries(
+    Object.entries(ctx.sourceActivity.readCollections()).map(([id, { activity: _activity, arrivals: _arrivals, ...source }]) => [id, source]),
+  )));
+
+  add("POST", "/api/collections/refresh", () => {
+    if (!ctx.sourceActivity.acceptingChanges()) return Response.json({ error: "sources are stopping" }, { status: 503 });
+    ctx.sourceActivity.refresh();
+    return Response.json({ accepted: true }, { status: 202 });
   });
 
   // Collections are user-managed at runtime (source-backed only in this plan).
@@ -217,7 +205,6 @@ export function makeRouter(ctx) {
       name,
       ...source,
       sourceCursor,
-      online: await backingFor(address).probe(address),
     });
   });
 
@@ -542,7 +529,9 @@ export function makeRouter(ctx) {
     try { body = await readJson(req); }
     catch { return Response.json({ error: "Settings patch must be a JSON object" }, { status: 400 }); }
     if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "Settings patch must be a JSON object" }, { status: 400 });
-    await ctx.settings.patch(ns, body);
+    const saved = ctx.settings.patch(ns, body);
+    if (ns === "core.delete") ctx.sourceActivity?.policyChanged();
+    await saved;
     return Response.json(ctx.settings.getNs(ns));
   });
 
