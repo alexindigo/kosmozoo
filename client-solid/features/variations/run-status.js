@@ -1,4 +1,4 @@
-// Readonly presentation: ordinary messages share the bounded slot; burn text does not.
+// Readonly presentation: ordinary messages share the bounded slot; job warnings have their own row.
 import { problemPresentation, problemTier, byPrecedence } from "./problem-presentation.js";
 import { problemText, effectMessage } from "/shared/features/variations/problems.mjs";
 const previewTier = preview => ["invalid", "conflict", "failed"].includes(preview.status) ? "blocking"
@@ -22,6 +22,8 @@ export function runStatus({ preview, result, unavailable, problems = [], destina
       text: result.adopted || result.ok ? `Queued ${result.submitted} of ${result.total} jobs` : `${result.submitted} reported of ${result.total} jobs; complete acceptance is not confirmed.`, class: result.ok ? "vz-queued vz-ok" : "vz-queued" });
     items.push({ text: `${active ? "Previous Run: " : ""}${result.reason ?? result.text ?? ""}`, class: result.ok ? "vz-error vz-neutral" : "vz-error" });
   }
-  const burn = preview.burn ? { text: preview.burn.text, red: preview.burn.red > 0 } : null;
-  return { items, burn, retry: preview.status === "failed", fullText: [...items.map(item => item.text), burn?.text].filter(Boolean).join("\n") };
+  const warnings = [];
+  if (preview.burn) warnings.push({ text: preview.burn.text, red: preview.burn.red > 0 });
+  if (preview.stepWarning) warnings.push({ text: preview.stepWarning.text, red: false });
+  return { items, warnings, retry: preview.status === "failed", fullText: [...items, ...warnings].map(item => item.text).filter(Boolean).join("\n") };
 }

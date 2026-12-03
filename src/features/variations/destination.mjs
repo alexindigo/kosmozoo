@@ -4,6 +4,7 @@
 import { sameOrigin, validOrigin } from "../../source-origin.mjs";
 import { parameterContract, parameterCurrent, sameJsonValue, stringifyExactJson } from "../../parameters.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
+import { isModelFile, modelIdentity } from "./model-identity.mjs";
 import { variationProblem } from "./problems.mjs";
 
 const CHANNELS = ["params", "stringParams", "enumParams", "textParams", "parameters"];
@@ -25,14 +26,21 @@ function distance(a, b) {
 // Up to `limit` destination choices that read most like the missing value.
 // Folders and extensions are noise for model files; weak matches are omitted.
 export function closestChoices(current, values, limit = 3) {
+  return rankedChoices(current, values, false, limit).map(entry => entry.value);
+}
+
+function rankedChoices(current, values, model, limit = 3) {
   const key = value => text(value).toLowerCase().split(/[\\/]/).at(-1).replace(/\.[a-z0-9]{2,12}$/, "").slice(0, 160);
   const wanted = key(current);
   if (!wanted) return [];
+  const identity = model ? modelIdentity(current) : "";
   return values.map(value => {
     const candidate = key(value);
-    return { value, score: 1 - distance(wanted, candidate) / Math.max(wanted.length, candidate.length, 1) };
-  }).filter(entry => entry.score >= 0.4).sort((a, b) => b.score - a.score || text(a.value).localeCompare(text(b.value)))
-    .slice(0, limit).map(entry => entry.value);
+    const counterpart = !!identity && identity === modelIdentity(value);
+    return { value, counterpart, score: 1 - distance(wanted, candidate) / Math.max(wanted.length, candidate.length, 1) };
+  }).filter(entry => entry.counterpart || entry.score >= 0.4)
+    .sort((a, b) => Number(b.counterpart) - Number(a.counterpart) || b.score - a.score || text(a.value).localeCompare(text(b.value)))
+    .slice(0, limit);
 }
 
 // Conflicts are evidence-based: a class the host does not list, or a value
@@ -48,7 +56,10 @@ export function destinationConflicts(parameters, graph, missing) {
     if (choices?.evidence !== "closed" || !choices.values.length) continue;
     const current = parameterCurrent(parameter);
     if (choices.values.some(value => sameJsonValue(value, current))) continue;
-    conflicts[parameter.id] = { kind: "value", current, choices: choices.values, suggestions: closestChoices(current, choices.values) };
+    const model = choices.values.every(isModelFile);
+    const suggestions = model ? rankedChoices(current, choices.values, true).map(({ value, counterpart }) => ({ value, counterpart }))
+      : closestChoices(current, choices.values);
+    conflicts[parameter.id] = { kind: "value", current, choices: choices.values, ...(model ? { model } : {}), suggestions };
   }
   return conflicts;
 }

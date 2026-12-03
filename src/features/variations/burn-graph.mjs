@@ -9,13 +9,15 @@ export function exactBurnSeed(value) {
 
 const graphNodes = graph => graph && typeof graph === "object" && !Array.isArray(graph)
   ? Object.entries(graph).filter(([, node]) => node && typeof node === "object") : [];
-const seedRoots = nodes => [
+const samplerNodes = nodes => [
   ...nodes.filter(([, node]) => node.class_type === "KSampler"),
   ...nodes.filter(([, node]) => {
     const type = String(node.class_type ?? "").toLowerCase();
     return node.class_type !== "KSampler" && type.includes("sampler") && !type.includes("select") && typeof node.inputs?.steps === "number" && node.inputs?.seed != null;
   }),
-].map(entry => [entry, "seed"]).concat(nodes.filter(([, node]) => String(node.class_type ?? "").toLowerCase().includes("randomnoise")).map(entry => [entry, "noise_seed"]));
+];
+const seedRoots = (nodes, samplers = samplerNodes(nodes)) => samplers.map(entry => [entry, "seed"])
+  .concat(nodes.filter(([, node]) => String(node.class_type ?? "").toLowerCase().includes("randomnoise")).map(entry => [entry, "noise_seed"]));
 const followedSeed = (graph, value) => {
   const id = String(value[0]);
   return Object.hasOwn(graph, id) && graph[id] ? [id, graph[id]] : null;
@@ -40,11 +42,12 @@ export function samplerSeedParameters(graph, outputIds = null, acceptEdge) {
 
 // Same carrier discovery as the display extractor, but never read seeds from
 // its rounded projection. Discover once, then overlay admitted assignments.
-export function burnGraphReader(graph) {
-  const nodes = graphNodes(graph);
+export function burnGraphReader(graph, outputIds = null, acceptEdge) {
+  const kept = outputIds === null ? null : dependencyClosure(graph, outputIds, acceptEdge);
+  const nodes = graphNodes(graph).filter(([id]) => !kept || kept.has(id));
   const first = bit => nodes.find(([, node]) => String(node.class_type ?? "").toLowerCase().includes(bit));
   const unet = first("unetloader"), checkpoint = first("checkpointloader");
-  const roots = [...seedRoots(nodes), [first("seed"), "seed"]];
+  const samplers = samplerNodes(nodes), roots = [...seedRoots(nodes, samplers), [first("seed"), "seed"]];
   const input = (entry, key, assigned) => {
     if (!entry) return null;
     const [id, node] = entry;
@@ -60,14 +63,20 @@ export function burnGraphReader(graph) {
     }
     return exactBurnSeed(value);
   };
-  return assigned => {
+  const modelName = assigned => {
     const model = input(unet, "unet_name", assigned), fallback = input(checkpoint, "ckpt_name", assigned);
+    return basename((typeof model === "string" || typeof model === "number") && model ||
+      (typeof fallback === "string" || typeof fallback === "number") && fallback || null) || null;
+  };
+  const read = assigned => {
     let seed = null;
     for (const [entry, key] of roots) if ((seed = seedInput(entry, key, assigned)) !== null) break;
-    return {
-      model: basename((typeof model === "string" || typeof model === "number") && model ||
-        (typeof fallback === "string" || typeof fallback === "number") && fallback || null) || null,
-      seed,
-    };
+    return { model: modelName(assigned), seed };
   };
+  // Custom sampler graphs carry the steps on a scheduler instead.
+  read.stepSettings = () => {
+    const steps = input(samplers[0] ?? first("scheduler"), "steps");
+    return { model: modelName(), steps: Number.isSafeInteger(steps) && steps > 0 ? steps : null };
+  };
+  return read;
 }

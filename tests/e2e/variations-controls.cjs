@@ -10,15 +10,22 @@ const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:19914';
 const DEST = process.env.E2E_FAKE2 ?? 'http://127.0.0.1:19911';
 const STORE = `(await import('/store/instance.js')).appStore`;
 const filename = 'misty-ridge.png';
+const unmatchedFile = 'misty-ridge-turbo.png';
 const model = 'flux1-dev.safetensors';
-const replacement = 'flux1-schnell.safetensors';
+const unmatchedModel = 'flux1-dev-turbo.safetensors';
+const replacement = 'flux1-dev-fp8.safetensors';
+const samplers = ['euler', 'dpmpp_2m_sde', 'dpmpp_3m'];
 const graph = {
   '4': { class_type: 'UNETLoader', inputs: { unet_name: model } },
-  '7': { class_type: 'KSampler', inputs: { model: ['4', 0], steps: 20, seed: 42 } },
+  '5': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'dpmpp_2m' } },
+  '7': { class_type: 'KSampler', inputs: { model: ['4', 0], sampler: ['5', 0], steps: 20, seed: 42 } },
   '8': { class_type: 'SaveImage', inputs: { images: ['7', 0], filename_prefix: 'misty-ridge' } },
 };
 const row = '[data-param-key="7.steps"]';
 const modelRow = '[data-enum-id="4.unet_name"]';
+const samplerRow = '[data-enum-id="5.sampler_name"]';
+const pick = row => `${row} .vz-conflict-pick`;
+const selected = row => `${row} .vz-enum-picked .vz-enum-opt-name`;
 const reset = `${row} .vz-parameter-reset`;
 const remove = `${row} .vz-parameter-remove`;
 const auto = '.vz-auto-resolve';
@@ -43,12 +50,18 @@ async function json(url, body) {
 async function fixture() {
   const source = await json(`${FAKE}/api/object_info`);
   const dest = structuredClone(source);
-  source.UNETLoader.input.required.unet_name[0] = [model];
+  source.UNETLoader.input.required.unet_name[0] = [model, unmatchedModel];
   dest.UNETLoader.input.required.unet_name[0] = [replacement];
+  dest.KSamplerSelect.input.required.sampler_name[0] = samplers;
   await json(`${DEST}/__test/activity`, { objectInfo: dest });
-  await json(`${FAKE}/__test/activity`, { objectInfo: source, publish: [{
-    name: filename, fixture: 'flux-basic.png', graph, mtime: 2100000200,
-  }] });
+  await json(`${FAKE}/__test/activity`, { objectInfo: source, publish: [
+    { name: filename, fixture: 'flux-basic.png', graph, mtime: 2100000200 },
+    { name: unmatchedFile, fixture: 'flux-basic.png', mtime: 2100000199, graph: {
+      ...graph,
+      '4': { class_type: 'UNETLoader', inputs: { unet_name: unmatchedModel } },
+      '5': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'euler' } },
+    } },
+  ] });
 }
 
 // Only the documented shared body scrolls horizontally, not the page. Pan to
@@ -117,11 +130,19 @@ test('Variations controls in Chromium', async t => {
     await cdp.poll(`!${el('.vz-panel')}`);
   }
 
-  async function editor(fn) {
-    await invoke('variations.open', { id: `fake:${filename}` });
+  async function editor(fn, file = filename) {
+    await invoke('variations.open', { id: `fake:${file}` });
     await cdp.poll(exists('.vz-panel'));
     try { await fn(); } finally { await close(); }
   }
+
+  async function chooseAnother() {
+    // The native popup is browser chrome; only the destination setup uses a
+    // change event. Auto resolve itself is a real pointer click.
+    await cdp.poll(exists('.vz-run-on-select option[value="another"]'));
+    await cdp.evaluate(`(()=>{const s=${el('.vz-run-on-select')}; s.value='another'; s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  }
+  const conflicts = n => `${text(conflict)}?.includes('${n} destination conflicts block Run on another')`;
 
   const expectMode = (label, disabled = false) => cdp.poll(`(()=>{
     const s=${el(seed)}, b=s&&[...s.querySelectorAll('button')];return b?.length===3 &&
@@ -165,15 +186,13 @@ test('Variations controls in Chromium', async t => {
       await cdp.poll(`!${el(`${row}.on`)}`);
     }));
 
-    await t.test(`${size}: Auto resolve is above the conflict and applies its first suggestion`, () => editor(async () => {
+    await t.test(`${size}: Auto resolve is above the conflicts and applies a model counterpart and top sampler suggestion`, () => editor(async () => {
       await addParameter(cdp, '4.unet_name');
-      // The native select's option popup is browser chrome; use its change
-      // event to set up the conflict. Auto resolve itself is a real click.
-      await cdp.poll(exists('.vz-run-on-select option[value="another"]'));
-      await cdp.evaluate(`(()=>{const s=${el('.vz-run-on-select')}; s.value='another'; s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
-      const first = `${modelRow} .vz-conflict-pick`;
-      const message = `${text(conflict)}?.includes('1 destination conflicts block Run on another')`;
-      await settledCount(cdp, undefined, { and: `${message} && ${text(first)} === ${q(replacement)}` });
+      await addParameter(cdp, '5.sampler_name');
+      await chooseAnother();
+      await settledCount(cdp, undefined, { and: `${conflicts(2)} && ${text(pick(modelRow))} === ${q(replacement)} && ${exists(pick(samplerRow))}` });
+      const suggestions = await cdp.evaluate(`[...document.querySelectorAll(${q(pick(samplerRow))})].map(button => button.textContent)`);
+      assert.deepEqual(suggestions, ['dpmpp_3m', 'dpmpp_2m_sde'], 'the sampler has two ranked choices');
       await reveal(cdp, true);
       await shot(cdp, 'auto-resolve', size);
       assert(await cdp.evaluate(exists(auto)), 'Auto resolve button is missing');
@@ -183,9 +202,18 @@ test('Variations controls in Chromium', async t => {
         assert(m.top - a.bottom <= a.height && Math.abs(a.left - m.left) <= 1, 'button is directly above and aligned with the message');
       });
       await cdp.clickAt(auto);
-      const selected = `${modelRow} .vz-enum-picked .vz-enum-opt-name`;
-      await settledCount(cdp, 1, { and: `!${el(auto)} && !${el(first)} && !(${message}) && ${text(selected)} === ${q(replacement)}` });
+      await settledCount(cdp, 1, { and: `!${el(auto)} && !${el(conflict)} && !${el('.vz-conflict-pick')} && !${el('.vz-run')}.disabled &&
+        ${text(selected(modelRow))} === ${q(replacement)} && ${text(selected(samplerRow))} === ${q(suggestions[0])}` });
     }));
+
+    await t.test(`${size}: Auto resolve is absent when the only conflict has no model counterpart`, () => editor(async () => {
+      await addParameter(cdp, '4.unet_name');
+      await chooseAnother();
+      await settledCount(cdp, undefined, { and: `${conflicts(1)} && ${text(pick(modelRow))} === ${q(replacement)}` });
+      assert.equal(await cdp.evaluate(exists(auto)), false, 'a manual-only model suggestion must not enable Auto resolve');
+      assert.equal(await cdp.evaluate(text(`${modelRow} .vz-conflict-reason`)), 'No equivalent model on another, choose one');
+      assert(await cdp.evaluate(`${el('.vz-run')}.disabled`), 'the unmatched model still blocks Run');
+    }, unmatchedFile));
 
     await t.test(`${size}: Seed sits under Example, switches modes, and yields to an override`, () => editor(async () => {
       // Change a nonseed field so Example is visible in Keep and on the base.

@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { makeVariationEditor } from "../client-solid/features/variations/editor.js";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
-import { cataloguePresentation } from "../client-solid/features/variations/field-filter.js";
+import { cataloguePresentation, conflictReason } from "../client-solid/features/variations/field-filter.js";
 import { runStatus } from "../client-solid/features/variations/run-status.js";
 import { permutationPlan, generatePermutations, automaticNaming, reproducesOriginal } from "../src/features/variations/shared.mjs";
 import { editorRig } from "./helpers/variation-editor.mjs";
@@ -93,6 +93,47 @@ Deno.test("run on: Auto resolve applies the first suggestion for each eligible c
   assertEquals(e.revision(), revision + 1);
   assertEquals(publications, published + 1);
   e.dispose(); manual.editor.dispose();
+});
+
+Deno.test("run on: Auto resolve skips models without counterparts and keeps their manual choices and Run gate", async () => {
+  const r = rig(), e = r.editor;
+  const former = "synthetic-model-fp8.ckpt", equivalent = "synthetic-model-bf16.ckpt", turbo = "synthetic-model-turbo.ckpt";
+  const model = (id, currentValue, options) => ({ id, key: "model", type: "Loader", nodeIds: [id.split(".")[0]],
+    valueKind: "string", currentValue, schema: { status: "known", type: "COMBO", options } });
+  const parameters = r.catalogue.parameters.map(parameter => parameter.id === "choice.value"
+    ? { ...parameter, schema: { status: "known", type: "COMBO", options: ["second", "third"] } } : parameter);
+  e.installCatalogue({ ...r.catalogue, parameters: [...parameters,
+    model("first.model", former, [equivalent, turbo]), model("second.model", former, [turbo])],
+    destination: { origin: r.other, missing: [], conflicts: {
+      "first.model": { kind: "value", model: true, current: former, choices: [turbo, equivalent],
+        suggestions: [{ value: equivalent, counterpart: true }, { value: turbo, counterpart: false }] },
+      "second.model": { kind: "value", model: true, current: former, choices: [turbo], suggestions: [{ value: turbo, counterpart: false }] },
+      "choice.value": { kind: "value", current: "first", choices: ["second", "third"], suggestions: ["third", "second"] },
+    } } });
+  assert(e.destinationConflictStatus().canAutoResolve);
+  const before = e.revision();
+  assert(e.autoResolveConflicts());
+  assertEquals(e.revision(), before + 1);
+  const rows = e.rows("enums");
+  assertEquals(rows["first.model"].picks, [equivalent]);
+  assertEquals(rows["first.model"].conflict, null);
+  assertEquals(rows["choice.value"].picks, ["third"]);
+  assertEquals(rows["second.model"].enabled, false);
+  assertEquals(rows["second.model"].picks, [former]);
+  const conflict = e.catalogue().find(row => row.id === "second.model").conflict;
+  assertEquals(conflictReason(conflict), "No equivalent model on other, choose one");
+  assertEquals(conflict.suggestions, [{ value: turbo, counterpart: false }]);
+  const remaining = e.destinationConflictStatus();
+  assertEquals(remaining.canAutoResolve, false);
+  assert(remaining.message.includes("1 destination conflict"));
+  assertEquals(runStatus({ preview: e.preview(), destinationConflict: remaining }).items.map(item => item.text), [remaining.message]);
+  assertEquals(e.autoResolveConflicts(), false);
+  assertEquals((await e.run()).status, "invalid");
+  assertEquals(r.requests.length, 0);
+  assert(e.resolveConflict("second.model", turbo));
+  assertEquals(e.destinationConflictStatus().message, "");
+  assertEquals(e.preview().status, "ready", e.preview().message);
+  e.dispose();
 });
 
 Deno.test("run on: the issued ticket captures the destination and history binds preparation and dispatch to it", async () => {

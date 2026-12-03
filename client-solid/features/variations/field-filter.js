@@ -15,7 +15,9 @@ export const parameterContext = row => row.valueKind === "connection"
 // One wording for a destination conflict, in catalogue cards and editor cards.
 const valueText = value => typeof value === "string" ? value : stringifyExactJson(value);
 export const conflictValue = valueText;
-export const conflictReason = conflict => problemText(variationProblem(conflict.kind === "node" ? "destination-missing" : "destination-value", {
+export const conflictReason = conflict => conflict.model && !conflict.suggestions.some(choice => choice.counterpart)
+  ? `No equivalent model on ${conflict.host}, choose one`
+  : problemText(variationProblem(conflict.kind === "node" ? "destination-missing" : "destination-value", {
   phase: "destination", destination: conflict.host, parameter: conflict.parameter, target: conflict.target,
   names: [conflict.type], value: conflict.current, numbers: { options: conflict.choices?.length } }));
 

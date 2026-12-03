@@ -37,8 +37,8 @@ export function ParameterRow(props) {
       <Show when={props.onResolve && conflict().suggestions?.length}>
         <div class="vz-conflict-suggestions">
           <SingleLineText class="vz-conflict-label" value={`Closest on ${conflict().host}:`} />
-          <For each={conflict().suggestions}>{value => <button type="button" class="vz-conflict-pick"
-            onClick={() => props.onResolve(props.row().id, value)}><SingleLineText value={conflictValue(value)} /></button>}</For>
+          <For each={conflict().suggestions}>{suggestion => <button type="button" class="vz-conflict-pick"
+            onClick={() => props.onResolve(props.row().id, suggestion.value)}><SingleLineText value={conflictValue(suggestion.value)} /></button>}</For>
         </div>
       </Show>
     </div>}</Show>

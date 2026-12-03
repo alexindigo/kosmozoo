@@ -18,6 +18,7 @@ import { estimateGenerationTime, knownGenerationTime } from "./time-estimate.js"
 import { observeSubmission } from "./submission-progress.js";
 import { planPresentation } from "./plan-presentation.js";
 import { burnGroups, burnSummary, burnTooltip, compareBurnRisk } from "./burn-risk.js";
+import { stepWarning } from "./step-warning.js";
 import { burnGraphReader } from "/shared/features/variations/burn-graph.mjs";
 import { metaFromBytes } from "/shared/extractor.mjs";
 import { variationProblem, problemFrom, problemText, problemError } from "/shared/features/variations/problems.mjs";
@@ -190,7 +191,8 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         : location.domain === "candidates" ? entry.values.candidates.map(raw => { try { return parseExactJson(raw); } catch { return undefined; } }) : null;
       if (values?.length && values.every(value => conflict.choices.some(choice => sameJsonValue(choice, value)))) return null;
     }
-    return { ...conflict, host: destination?.source ?? "", parameter: parameter(id), target: targetIdentity(capturedTargets[0]) };
+    const suggestions = conflict.model ? conflict.suggestions : conflict.suggestions?.map(value => ({ value }));
+    return { ...conflict, suggestions, host: destination?.source ?? "", parameter: parameter(id), target: targetIdentity(capturedTargets[0]) };
   };
   const unresolvedConflicts = () => locations.filter(entry => conflictFor(entry.id)).length;
   const conflictEdit = (location, conflict, value) => {
@@ -202,8 +204,10 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const fields = row(domain, id).values.enabled ? [field] : [["enabled", true], field];
     return { ...location, fields };
   };
-  const topConflictEdit = (location, conflict) => conflict?.suggestions?.length
-    ? conflictEdit(location, conflict, conflict.suggestions[0]) : null;
+  const topConflictEdit = (location, conflict) => {
+    const suggestion = conflict?.model ? conflict.suggestions.find(choice => choice.counterpart) : conflict?.suggestions?.[0];
+    return suggestion ? conflictEdit(location, conflict, suggestion.value) : null;
+  };
   const editRows = edits => {
     if (!alive || deciding || !edits.length) return false;
     const images = [];
@@ -340,7 +344,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       }
       if (rowRisks.size) tiles.set(id, rowRisks);
     }
-    return burnCache = { plan: burnPlan, tiles, summary: burnSummary(red, yellow, total) };
+    return burnCache = { plan: burnPlan, tiles, summary: burnSummary(red, yellow, total), stepWarning: stepWarning(enginePlan) };
   }
   const rotatedFile = async (original, degrees) => {
     const key = imageIdentity(original);
@@ -403,7 +407,19 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       const snapshot = captureRows();
       for (const entry of Object.values(snapshot.numeric)) if (entry.values.enabled) compileNumericOperation(entry.values, entry.metadata, { batch });
       compile(snapshot, null, true);
-    } catch (error) { if (error.problem) found.push(problemFrom(error, { target: targetIdentity(capturedTargets[0]) })); }
+    } catch (error) {
+      if (error.problem) {
+        const local = error.problem;
+        const planned = enginePlan?.find(result => selectedTargets[result.index]?.id === anchorTarget.id)?.problem;
+        // Both compilers check the same closed choice. The plan owns that
+        // diagnostic for its target; preflight is only its fallback. Keep
+        // local feedback for checks the plan did not reach, and do not let
+        // another target's result claim the anchor's feedback.
+        const planOwnsChoice = local.code === "value-choice" && planned?.code === local.code &&
+          planned.parameter?.id === local.parameter?.id && sameJsonValue(planned.value, local.value);
+        if (!planOwnsChoice) found.push(problemFrom(error, { target: targetIdentity(anchorTarget) }));
+      }
+    }
     return validationCache = found;
   };
   // A request names both hosts: the image's own and the one it runs on.
@@ -495,8 +511,9 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const remoteReferences = [...recipe.entries("images")].some(([, entry]) => entry.values.enabled && entry.values.items.some(item => item.kind === "pexels" || imageReference(item) && !localImageReference(item, { origin: destination ?? capturedTargets[0].origin })));
     if (remoteReferences && !presentation.message && n !== null) presentation.message = "Image count is an estimate until Run archives and compares the referenced bytes.";
     // Reference discovery is address-only; byte dedupe becomes exact at sealing.
-    const burn = burnProjection()?.summary;
-    return { ...preview, ...presentation, ...(burn ? { burn } : {}), exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
+    const warnings = burnProjection();
+    return { ...preview, ...presentation, ...(warnings?.summary ? { burn: warnings.summary } : {}),
+      ...(warnings?.stepWarning ? { stepWarning: warnings.stepWarning } : {}), exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
       timeEstimate: estimateGenerationTime(n > 0 ? 1 : null, times) };
   };
   const canRun = () => (!services.plan || catalogueReady && catalogueError === null && !destinationPending && !enginePlanPending && !enginePlanError && enginePlan?.some(target => !target.problem && target.count > 0)) &&

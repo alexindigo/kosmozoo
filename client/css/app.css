@@ -1269,7 +1269,8 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-range-fields > .vz-range-field:last-child { margin-left: auto; }
 .vz-range-field .vz-row-inc { display: flex; gap: 4px; align-self: stretch; }
 .vz-field-help { margin: 0; color: var(--foreground-mid); font: 12px/16px system-ui; overflow-wrap: anywhere; }
-.vz-burn-summary { grid-column: 1 / -1; grid-row: 2; margin: 4px 0 0; color: var(--warning); overflow-wrap: anywhere; }
+.vz-job-warnings { grid-column: 1 / -1; grid-row: 2; max-block-size: 6lh; overflow-y: auto; }
+.vz-burn-summary { margin: 4px 0 0; color: var(--warning); overflow-wrap: anywhere; }
 .vz-burn-summary.is-red { color: var(--negative); }
 .vz-parameter .vz-imgrow-body { padding-left: 0; }
 .vz-parameter .vz-rangewrap { margin-top: 0; }

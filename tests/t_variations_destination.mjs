@@ -27,10 +27,38 @@ Deno.test("destination: conflicts are only missing classes and values outside a 
   const conflicts = destinationConflicts(parameters, graph, ["Fancy"]);
   assertEquals(Object.keys(conflicts).sort(), ["a.ckpt", "b.value"]);
   assertEquals(conflicts["a.ckpt"].kind, "value");
+  assertEquals(conflicts["a.ckpt"].model, true);
   assertEquals(conflicts["a.ckpt"].suggestions, [], "no similar name, no suggestion");
   assertEquals(conflicts["a.ckpt"].choices, ["y.safetensors"]);
   assertEquals(conflicts["b.value"], { kind: "node", type: "Fancy" });
   assertEquals(destinationUnchecked(parameters, conflicts), ["c.text"], "unknown declarations are separate from known conflicts");
+});
+
+Deno.test("destination: model counterpart evidence outranks similarity without changing non-model choices", () => {
+  const current = "qwen_image_2.1_int8_convrot.safetensors";
+  const counterpart = "qwen_image_2.1_bf16.safetensors";
+  const turbo = "qwen_image_2.1_turbo_int8_convrot.safetensors";
+  const otherwise = "qwen_image_2.1_4step_bf16.sft";
+  const choices = [turbo, otherwise, counterpart, "unrelated.ckpt"];
+  const parameters = [
+    ["model", current, choices],
+    ["no-equivalent", current, [turbo, otherwise]],
+    ["mixed", current, [turbo, counterpart, "automatic"]],
+    ["mode", "automatic-old", ["automatic", "manual"]],
+    ["weak", "x-e4m3fn-fp8-convrot-int8.safetensors", ["x.pt", "unrelated.ckpt"]],
+  ].map(([id, currentValue, options]) => ({ id, nodeIds: ["a"], valueKind: "string", currentValue, schema: { status: "known", type: "COMBO", options } }));
+  assertEquals(closestChoices(current, choices)[0], turbo, "would have picked Turbo by similarity alone");
+  const conflicts = destinationConflicts(parameters, { a: { class_type: "SyntheticLoader" } }, []);
+  assertEquals(conflicts.model.suggestions, [
+    { value: counterpart, counterpart: true }, { value: turbo, counterpart: false }, { value: otherwise, counterpart: false },
+  ]);
+  assertEquals(conflicts["no-equivalent"].suggestions, [
+    { value: turbo, counterpart: false }, { value: otherwise, counterpart: false },
+  ]);
+  assertEquals(conflicts.mixed.model, undefined);
+  assertEquals(conflicts.mixed.suggestions, [turbo, counterpart]);
+  assertEquals(conflicts.mode.suggestions, ["automatic"]);
+  assertEquals(conflicts.weak.suggestions[0], { value: "x.pt", counterpart: true }, "counterparts bypass the similarity cutoff");
 });
 
 function recipeFor(catalogue) {
@@ -101,7 +129,7 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     assertEquals(onB.data.destination.origin, b);
     assertEquals(Object.keys(onB.data.destination.conflicts), ["ckpt.ckpt_name"]);
     assertEquals(onB.data.destination.unchecked, ["n.custom"]);
-    assertEquals(onB.data.destination.conflicts["ckpt.ckpt_name"].suggestions, ["flux1-dev-fp8.safetensors"]);
+    assertEquals(onB.data.destination.conflicts["ckpt.ckpt_name"].suggestions, [{ value: "flux1-dev-fp8.safetensors", counterpart: true }]);
     const onA = (await call("GET", `/probe/a%3Asource_00001_.png?destination=${encodeURIComponent(JSON.stringify(probe.context.origin))}`)).data;
     assertEquals([onA.destination.conflicts, onA.destination.missing], [{}, []], "own source keeps today's behaviour");
     assertEquals(onA.destination.unchecked, []);

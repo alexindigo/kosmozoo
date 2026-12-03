@@ -7,6 +7,8 @@ import { admitResourceTransfer } from "./compile.mjs";
 import { isVariationProblem, variationProblem, problemFrom, problemError } from "./problems.mjs";
 import { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
 import { burnGraphReader } from "./burn-graph.mjs";
+import { graphEditImpact, mutateGraph } from "./graph-edits.mjs";
+import { findProducingOutputNode } from "./inspection.mjs";
 import { intersectSeedBounds, seedResolver } from "./seed-mode.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
   generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, validateNamingBase, parameterAliases } from "./shared.mjs";
@@ -58,7 +60,36 @@ export function countingTarget(target, recipe, resources, destination, index) {
   return { ...target, resourceIdentities, currentIdentities };
 }
 
-function burnEvidence(target, recipe, permutations, groupLimit, randomSeeds) {
+function stepEvidence(target, parameters, axes, rangeIds, permutations) {
+  const { graph, schema = {}, filename, catalogue } = target;
+  if (!graph) return null;
+  const producer = findProducingOutputNode(graph, filename, schema.outputClasses ?? new Set());
+  const allOutputs = catalogue.outputNamingTargets?.map(({ nodeId }) => nodeId);
+  const outputs = producer ? [producer.id] : allOutputs?.length ? allOutputs : null;
+  const discover = final => {
+    // Output naming writes filename_prefix as text, never as a dependency.
+    const named = new Set(outputs?.map(id => final[id]));
+    return burnGraphReader(final, outputs, (node, key) => key !== "filename_prefix" || !named.has(node)).stepSettings();
+  };
+  const source = discover(graph), jobs = new Map();
+  const impact = graphEditImpact(graph, parameters, schema, new Set(axes.map(axis => axis.id)));
+  const varies = impact.canChangeEdges || impact.dynamic.size > 0 || [...impact.changed.values()].some(keys =>
+    ["steps", "seed", "unet_name", "ckpt_name"].some(key => keys.has(key)));
+  for (const permutation of permutations) {
+    let settings = source;
+    if (varies) {
+      try { settings = discover(mutateGraph(graph, permutation, parameters, schema.dynamicCombos, { rangeIds }).graph); }
+      catch { continue; } // The advisory neither predicts failed writes nor changes admission.
+    }
+    if (!settings.model || settings.steps === null) continue;
+    const key = JSON.stringify([settings.model, settings.steps]), known = jobs.get(key);
+    if (known) known.count++;
+    else jobs.set(key, { ...settings, count: 1 });
+  }
+  return jobs.size ? { source, jobs: [...jobs.values()] } : null;
+}
+
+function burnEvidence(target, recipe, permutations, groupLimit, randomSeeds, parameters, ranges, permutationAxes) {
   const readGraph = burnGraphReader(target.graph), axes = new Map();
   for (const [id, entry] of Object.entries(recipe.images)) if (entry.values.enabled) {
     const bindings = new Map();
@@ -89,7 +120,8 @@ function burnEvidence(target, recipe, permutations, groupLimit, randomSeeds) {
     if (groups.has(key) || groups.size < groupLimit) add(groups, key, bindings, model, seed);
     else add(remainder, JSON.stringify([bindings, model]), bindings, model, null);
   }
-  return { target: readGraph(), groups: [...groups.values(), ...remainder.values()], truncated: remainder.size > 0 };
+  const steps = stepEvidence(target, parameters, permutationAxes, new Set(Object.keys(ranges)), permutations);
+  return { target: readGraph(), groups: [...groups.values(), ...remainder.values()], truncated: remainder.size > 0, ...(steps ? { steps } : {}) };
 }
 
 // Shared by admission and receipt-backed preparation. Traversal is checked with
@@ -155,7 +187,8 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   const seedBounds = !sealSeed ? null : randomSeeds.varying
     ? permutations.reduce((bounds, job) => intersectSeedBounds(bounds, randomSeeds.afterEdits(job)?.bounds), null)
     : randomSeeds.afterEdits()?.bounds;
-  return { count, plan, compiled, notices, counts, randomSeeds, seedBounds, ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit, randomSeeds) } : {}) };
+  return { count, plan, compiled, notices, counts, randomSeeds, seedBounds,
+    ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit, randomSeeds, parameters, ranges, kernel.axes) } : {}) };
 }
 
 // Fold one target to reply/admission facts only. Neither the catalogue nor a

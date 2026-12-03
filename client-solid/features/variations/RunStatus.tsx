@@ -15,9 +15,13 @@ export function RunStatus(props) {
       <Show when={status().retry}>
         <button type="button" class="vz-thumbnail-retry vz-catalogue-retry" onClick={props.onRetry}>Retry</button>
       </Show>
-      <Show when={status().burn}>{burn =>
-        <p class="vz-burn-summary" classList={{ "is-red": burn().red }}>{burn().text}</p>
-      }</Show>
+      <Show when={status().warnings.length}>
+        <div class="vz-job-warnings">
+          <For each={status().warnings}>{warning =>
+            <p class="vz-burn-summary" classList={{ "is-red": warning.red }}>{warning.text}</p>
+          }</For>
+        </div>
+      </Show>
     </div>
   </div>;
 }
