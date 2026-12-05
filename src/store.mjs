@@ -446,7 +446,8 @@ const STATEMENTS = {
   variationBegin: `INSERT INTO variation_run(id,created_at,format,recipe_json,targets_json,summary_json,capture_state,updated_at)
     VALUES(?,?,?,?,?,?,'preparing',?)`,
   variationReserve: "INSERT INTO variation_asset_ref(run_id,resource_id,descriptor_json) VALUES(?,?,?)",
-  variationResource: "SELECT run_id,resource_id,hash,descriptor_json,sealed_descriptor_json FROM variation_asset_ref WHERE run_id = ? AND resource_id = ?",
+  variationResource: `SELECT r.run_id,r.resource_id,r.hash,r.descriptor_json,r.sealed_descriptor_json,a.bytes
+    FROM variation_asset_ref r LEFT JOIN variation_asset a ON a.hash = r.hash WHERE r.run_id = ? AND r.resource_id = ?`,
   variationResources: "SELECT run_id,resource_id,hash,descriptor_json,sealed_descriptor_json FROM variation_asset_ref WHERE run_id = ? ORDER BY rowid",
   variationAsset: "INSERT OR IGNORE INTO variation_asset(hash,bytes,mime,complete) VALUES(?,?,?,1)",
   variationAttach: "UPDATE variation_asset_ref SET hash = ? WHERE run_id = ? AND resource_id = ? AND hash IS NULL",

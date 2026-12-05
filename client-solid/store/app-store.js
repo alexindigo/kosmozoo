@@ -1938,6 +1938,18 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     createEffect(() => { priority(); input.order?.(); untrack(() => acquisition.reconcile()); });
     return display;
   }
+  // Modal control reads are independent of the feed's current source. Their
+  // owner aborts the transport and also retires any queued admission.
+  async function surfaceControl(run, { signal }) {
+    if (signal.aborted) return;
+    const key = Symbol("surface-control");
+    function cancel() { acquisition.cancel(key); }
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await acquisition.submit({ key, scoped: false, resourceClass: "control", priority: "foreground",
+        valid: () => !signal.aborted, run });
+    } finally { signal.removeEventListener("abort", cancel); }
+  }
   function updateFeedFilter(value) {
     const v = normalizeFilter(value);
     if (JSON.stringify(v) === JSON.stringify(filter())) return;
@@ -1961,7 +1973,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // commands before data bindings/affordances join the registry.
       register(f) {
         if (registeredFeatures.some((x) => x.name === f.name)) return;
-        const installed = f.install?.({ state: stateObj, handles, setSt, reconcile, surfaceDisplay,
+        const installed = f.install?.({ state: stateObj, handles, setSt, reconcile, surfaceDisplay, surfaceControl,
           reportError: message => { if (!disposed) return actions.status.error(message); },
           reportWarning: message => { if (!disposed) return actions.status.warning(message); },
           comparison: { context: comparisonContext, accepted: () => displayReader()?.() ?? {} } });

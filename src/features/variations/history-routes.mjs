@@ -13,6 +13,7 @@ export function registerHistory(app, options) {
   const route = (method, path, handler) => app.route(method, path, (req, params) => app.lifetime.run(`history ${method} ${path}`, async () => {
     try { return await handler(req, params); }
     catch (error) { const problem = problemFrom(error, { code: "history-io", phase: "history", operation: `${method} ${path}`, runId: params?.id });
+      if (method === "HEAD") return new Response(null, { status: error.status ?? 500 });
       return historyResponse({ error: problem.message, problem, ...(error.uploaded ? { uploaded: error.uploaded } : {}) }, error.status ?? 500); }
   }));
   const invalid = (field, detail, status = 400) => { throw Object.assign(problemError(variationProblem("history-request", { phase: "history", operation: "process request for", field, detail })), { status }); };
@@ -64,11 +65,19 @@ export function registerHistory(app, options) {
     if (!Number.isSafeInteger(index) || index < 0 || !validOrigin(destination)) invalid("target/destination", "Valid target index and Run destination required");
     return historyResponse(await owner.catalogue(id, query.get("lease"), index, destination));
   });
-  route("GET", "/history/<id>/resources/<resourceId>/bytes", async (req, { id, resourceId }) => {
+  const resourceBytesPath = "/history/<id>/resources/<resourceId>/bytes";
+  route("GET", resourceBytesPath, async (req, { id, resourceId }) => {
     const bytes = await owner.bytes(id, resourceId, new URL(req.url).searchParams.get("lease"));
     const ref = app.store.variationResource(id, resourceId);
     return bytesResponse(req, bytes, ref.hash, sniffMime(bytes));
   });
+  function historyResourceHead(req, { id, resourceId }) {
+    const count = owner.byteCount(id, resourceId, new URL(req.url).searchParams.get("lease"));
+    const headers = { "Cache-Control": "no-store" };
+    if (count != null) headers["content-length"] = String(count);
+    return new Response(null, { headers });
+  }
+  route("HEAD", resourceBytesPath, historyResourceHead);
   route("POST", "/history/<id>/targets/<index>/run", async (req, { id, index }) => {
     const body = await json(req);
     if (!isContentHash(body?.manifestDigest) || !validOrigin(body?.destination)) invalid("manifestDigest/destination", "Valid manifest digest and Run destination required");

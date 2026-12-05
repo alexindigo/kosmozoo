@@ -105,6 +105,18 @@ export const readArchive = item => readImageBytes(historyThumbnail(item), item.n
 
 export const inputThumbnail = (collection, name, origin, kind = "input") =>
   entryBytesUrl(collection, name, { kind, origin });
+// Ask the engine for its current count without transferring the image or
+// reusing the browser's cached native GET/previous HEAD after Retry.
+export async function headBytes(url, { signal }, fetchHead = fetch) {
+  try {
+    const response = await fetchHead(url, { method: "HEAD", signal, cache: "no-store" });
+    const length = response.headers.get("content-length");
+    // Finish the empty HEAD stream rather than dropping it after headers.
+    await response.arrayBuffer();
+    const count = Number(length);
+    return response.ok && /^\d+$/.test(length) && Number.isSafeInteger(count) && count > 0 ? count : null;
+  } catch { return null; }
+}
 
 export const readInput = async (origin, name, root = "input") => {
   const response = await fetch(entryBytesUrl(origin.source, name, { kind: root, origin }));

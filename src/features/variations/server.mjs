@@ -19,7 +19,7 @@ import { sourceOrigin, sameOrigin, validOrigin, validContext, expectedOrigin } f
 import { dependencyClosure } from "../../graph.mjs";
 import { sha256 } from "../../cache.mjs";
 import { IMAGE_EXTENSIONS, mediaExtension } from "../../backings/mime.mjs";
-import { listImages, readImage, folderError } from "./folder-images.mjs";
+import { listImages, readImage, imageByteCount, folderError } from "./folder-images.mjs";
 import { inspectImage } from "./image-inspection.mjs";
 import { writeRandomSeed } from "./seed-mode.mjs";
 import { graphEditImpact, mutateGraph } from "./graph-edits.mjs";
@@ -136,6 +136,13 @@ export function lineageTag(source, params) {
 
 // --- registration ----------------------------------------------------------------
 
+async function folderImageHead(req) {
+  try {
+    const count = await imageByteCount(new URL(req.url).searchParams.get("path"));
+    return new Response(null, { headers: { "content-length": String(count), "Cache-Control": "no-store" } });
+  } catch (error) { return new Response(null, { status: folderError(error).status }); }
+}
+
 // app: { store, cache, hosts, ingest, comfy, backings, paths } — the engine surface
 // for features.
 export function register(app, historyOptions) {
@@ -170,6 +177,7 @@ export function register(app, historyOptions) {
       return new Response(bytes, { headers: mediaHeaders({ "Content-Type": mime, "Cache-Control": "no-store" }) });
     } catch (error) { return folderError(error); }
   });
+  app.route("HEAD", "/folder-image", folderImageHead);
   app.route("POST", "/inspect-path/<host>", async (req, { host }) => {
     try {
       const { origin, token } = source(req, host), body = await readJson(req), file = await readImage(body.path);

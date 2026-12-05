@@ -16,6 +16,7 @@ import { makePexelsServices } from "./pexels-services.js";
 import { rotateImageFile } from "./image-rotate.js";
 import { PexelsSettings } from "./PexelsSettings.js";
 import { problemText } from "/shared/features/variations/problems.mjs";
+import { makeByteCounts } from "./byte-counts.js";
 
 // Assembly injects modal services and registers owner-safe command definitions.
 export function install(store) {
@@ -37,6 +38,14 @@ export function install(store) {
   const pexelsState = () => { pexelsRevision(); return pexels.state(); };
    const broker = makeVariationSession({ read: () => store.state.variations, report,
     write: (opening) => store.setSt("variations", store.reconcile(opening)) });
+  function readByteCount(address, options) {
+    return store.surfaceControl(() => api.headBytes(address, options), options);
+  }
+  function createSessionByteCounts() {
+    const owner = makeByteCounts({ head: readByteCount });
+    onCleanup(owner.dispose);
+    return owner;
+  }
   const services = {
     // modal I/O — the feature's api.js owns the transport; the modal keeps
     // session-scoped results (probe params, file lists) in local signals
@@ -61,6 +70,7 @@ export function install(store) {
     uploadInput(hostName, form, origin) { return api.uploadInput(hostName, form, origin); },
     inspectImage: api.inspectImage,
     inputThumbnail: api.inputThumbnail,
+    createSessionByteCounts,
     readInput: api.readInput,
     readPath: api.readPath,
     readArchive: api.readArchive,

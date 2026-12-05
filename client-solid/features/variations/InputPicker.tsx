@@ -16,11 +16,14 @@ import { ProblemFeedback } from "./ProblemFeedback.js";
 import { variationProblem, problemText } from "/shared/features/variations/problems.mjs";
 import { scrollSample, lookaheadBand, lookaheadRange, demandOrder, demandRank, VELOCITY_IDLE_MS } from "./lookahead.js";
 import { pickerJudgments } from "./picker-judgments.js";
+import { useSizeBadge } from "./size-badge.js";
+import { SizeBadge } from "./SizeBadge.js";
 
 const TILE_SIZE = 96, GAP = 6;
 
 // Presentation only: catalogue, selection, thumbnail addresses, thumbnail
 // display registration and popup scope registration are injected. The child owns focus, search and virtual geometry.
+// Only a caller displaying original image bytes injects the session byte owner.
 // One picker serves every remote image catalogue. Callers supply its label,
 // optional feed tabs (`roots`), wording (`noun`) and whether search is
 // answered by the catalogue (`remoteSearch`, with paged `onMore`) or filtered here.
@@ -99,6 +102,7 @@ export function InputPicker(props) {
          selection={props.inputSelection?.(source(), resourceRoot())}
         current={props.current != null && sameOrigin(source(), props.sources[0]) && resourceRoot() === props.currentRoot ? props.current : null}
         thumbnail={name => props.thumbnail(source(), name, resourceRoot())} registerThumbnail={props.registerThumbnail}
+        byteCounts={props.byteCounts}
         full={name => (props.fullImage ?? props.thumbnail)(source(), name, resourceRoot())} peekTarget={props.peekTarget}
          onToggle={name => props.onToggle(source(), name, resourceRoot())} rememberFocus={props.rememberFocus} registerSurface={registerSurface} />
     </Show>
@@ -288,23 +292,27 @@ function InputOptions(props) {
               const index = () => virtual.index * columns() + offset();
               const memory = focusMemory(rememberFocus);
               const markers = () => props.catalogue.markers?.get(name) ?? [];
-              const peek = props.peekTarget?.(() => ({ src: props.thumbnail(name), full: props.full(name), name: props.itemLabel(name) })) ?? {};
+              const byteAddress = () => props.thumbnail(name);
+              const badge = useSizeBadge({ address: byteAddress, byteCounts: props.byteCounts });
+              const peek = props.peekTarget?.(() => ({ src: byteAddress(), full: props.full(name), name: props.itemLabel(name) })) ?? {};
                // Queued demand follows visibility without replacing its keyed
                // native lifetime or aborting an already-started preload.
                 const priority = () => {
                   const range = virtualizer.range;
                   return range && virtual.index >= range.startIndex && virtual.index <= range.endIndex ? "foreground" : "background";
                 };
-               return <Thumbnail class="vz-input-tile" name={name} src={props.thumbnail(name)} register={props.registerThumbnail}
+               return <Thumbnail class="vz-input-tile" name={name} src={byteAddress()} register={props.registerThumbnail}
                  order={() => demandRank(virtual.index, virtualizer.range, band().direction)}
                  pending={props.selection ? false : props.state(name).pending} error={props.selection ? "" : props.state(name).error} onRetry={() => props.onToggle(name)}
-                 priority={priority} rememberFocus={rememberFocus} surface={picture => <button type="button" role="option" tabindex={active() === index() ? "0" : "-1"} id={`${props.id}-option-${index()}`}
-                aria-label={[props.itemLabel(name), ...markers().map(marker => marker.label)].join(", ")} title={props.itemLabel(name)} aria-selected={selected(name)} data-input-name={name}
+                 priority={priority} rememberFocus={rememberFocus} onNatural={props.byteCounts ? badge.setNatural : undefined}
+                 onInvalidate={props.byteCounts?.invalidate} surface={picture => <button type="button" role="option" tabindex={active() === index() ? "0" : "-1"} id={`${props.id}-option-${index()}`}
+                aria-label={[props.itemLabel(name), ...markers().map(marker => marker.label), props.byteCounts ? badge.size()?.text : null].filter(Boolean).join(", ")} title={props.itemLabel(name)} aria-selected={selected(name)} data-input-name={name}
                 class={"vz-input-option" + (active() === index() ? " vz-input-active" : "")}
-                {...memory} {...peek} onFocus={event => { setActive(index()); memory.onFocus(event); }}
+                {...memory} {...peek} onFocus={event => { setActive(index()); memory.onFocus(event); if (props.byteCounts) badge.probe(); }}
                  onClick={() => { setActive(index()); props.onToggle(name); }}>
                 {picture}
                 <ThumbnailJudgments markers={markers()} />
+                <Show when={props.byteCounts}><SizeBadge badge={badge} /></Show>
                 <Show when={name === props.current}><span class="vz-image-same" aria-hidden="true" /></Show>
                  <Show when={selected(name)}><span class="vz-input-selected" aria-hidden="true" innerHTML={iconSvg("check")} /></Show>
               </button>} />;

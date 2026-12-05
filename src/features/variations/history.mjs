@@ -619,6 +619,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
       return catalogue;
     }, app.lifetime.signal); },
     async bytes(id, resourceId, leaseId) { return app.archive.read(member(id, resourceId, leaseId).hash); },
+    byteCount(id, resourceId, leaseId) { return member(id, resourceId, leaseId).bytes; },
     async release(id, leaseId) { store.variationLeaseRelease(id, leaseId); await collect(id); },
     async remove(id) {
       if (!historyId(id)) throw reject("history-id", { runId: id, operation: "delete" });

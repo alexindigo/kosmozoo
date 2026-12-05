@@ -39,7 +39,7 @@ export async function listImages(path, limit = MAX_FOLDER_IMAGES) {
   return { path: root, items, limit, skipped };
 }
 
-export async function readImage(path) {
+async function openImage(path) {
   const canonical = absolute(path), name = basename(canonical);
   if (!IMAGE_EXTENSIONS.has(mediaExtension(name))) throw problem("folder-image", { resource: canonical, detail: "The path must name an image; its extension is not a supported image type" });
   // Opening and inspecting the descriptor avoids a stat/read replacement race.
@@ -47,9 +47,29 @@ export async function readImage(path) {
   try { file = await Deno.open(canonical, { read: true }); }
   catch (error) { throw problem("folder-image", { resource: canonical, detail: `it cannot be opened (${reason(error)})` }, statusOf(error)); }
   try {
-    if (!(await Deno.lstat(canonical)).isFile || !(await file.stat()).isFile) throw problem("folder-image", { resource: canonical, detail: "The image must be a regular file, not a link, folder or device" });
+    if ((await Deno.lstat(canonical)).isFile) {
+      const stat = await file.stat();
+      if (stat.isFile) return { file, name, size: stat.size };
+    }
+    throw problem("folder-image", { resource: canonical, detail: "The image must be a regular file, not a link, folder or device" });
+  } catch (error) { closeImage(file); throw error; }
+}
+
+function closeImage(file) {
+  try { file.close(); } catch (error) { if (!(error instanceof Deno.errors.BadResource)) throw error; }
+}
+
+export async function readImage(path) {
+  const { file, name } = await openImage(path);
+  try {
     return { name, bytes: new Uint8Array(await new Response(file.readable).arrayBuffer()), mime: EXT_MIME[mediaExtension(name)] };
-  } finally { try { file.close(); } catch (error) { if (!(error instanceof Deno.errors.BadResource)) throw error; } }
+  } finally { closeImage(file); }
+}
+
+export async function imageByteCount(path) {
+  const { file, size } = await openImage(path);
+  closeImage(file);
+  return size;
 }
 
 export const folderError = error => Response.json({ error: error.message, ...(error.problem ? { problem: error.problem } : {}) }, { status: error.status ?? (error instanceof Deno.errors.NotFound ? 404 : error instanceof Deno.errors.PermissionDenied ? 403 : 400) });

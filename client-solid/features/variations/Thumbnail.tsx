@@ -1,9 +1,10 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
 import { useImageDisplay, imageRequestUrl } from "../../lib/img-measure.js";
 import { focusMemory } from "./draft.js";
 import { SingleLineText } from "../../components/SingleLineText.js";
 import { variationProblem, problemText } from "/shared/features/variations/problems.mjs";
 import { ProblemFeedback } from "./ProblemFeedback.js";
+import { startsNewThumbnailAttempt } from "./size-badge.js";
 
 // One thumbnail presentation/native lifetime for both contact sheets. The
 // optional surface slot lets a consumer wrap the picture in its own action;
@@ -12,12 +13,20 @@ export function Thumbnail(props) {
   const [attempt, setAttempt] = createSignal(0);
   const [phase, setPhase] = createSignal("pending");
   const resource = createMemo(() => props.src ? { src: props.src, local: !!props.local, attempt: attempt() } : null);
-  createEffect(() => { resource(); setPhase("pending"); });
+  createEffect(function resetAttempt(previous) {
+    const next = resource();
+    setPhase("pending");
+    untrack(() => {
+      props.onNatural?.(null);
+      if (startsNewThumbnailAttempt(previous, next)) props.onInvalidate?.(next.src);
+    });
+    return next ?? previous;
+  });
   return <div class={`vz-thumbnail ${props.class ?? ""}`}>
     <Show when={resource()} keyed fallback={<Show when={!props.pending && !props.decorative}><ProblemFeedback problems={[variationProblem("preview-unavailable", { severity: "warning", phase: "preview", resource: props.name ?? "image" })]} /></Show>}>
       {resource => <ThumbnailAttempt src={resource.local ? resource.src : imageRequestUrl(resource.src, "foreground", resource.attempt || null)}
         local={resource.local} priority={props.priority} order={props.order} lazy={props.lazy} register={props.register}
-        surface={props.surface} phase={phase} onPhase={setPhase} />}
+        surface={props.surface} phase={phase} onPhase={setPhase} onNatural={props.onNatural} />}
     </Show>
     {/* Keep the clicked action connected through document outside-click
         routing; only the native attempt is replaced on Retry. */}
@@ -47,7 +56,11 @@ function ThumbnailAttempt(props) {
   let image;
   const display = useImageDisplay(props.register, () => ({ id: props.local ? null : props.src, src: props.src, priority: props.priority, order: props.order }),
     () => image, { lazy: !!props.lazy });
-  const settle = state => { if (display.read().src != null) { display.loaded(); props.onPhase(state); } };
+  const settle = state => {
+    if (display.read().src == null) return;
+    display.loaded(); props.onPhase(state);
+    props.onNatural?.(state === "loaded" ? { width: image.naturalWidth, height: image.naturalHeight } : null);
+  };
   const picture = <>
     <img ref={image} src={display.read().src ?? undefined} alt="" decoding="async"
       classList={{ "vz-thumbnail-loaded": props.phase() === "loaded" }}

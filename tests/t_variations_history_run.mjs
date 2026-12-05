@@ -679,8 +679,13 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
     // Deleting the original row cannot revoke the already opened draft's bytes.
     assertEquals((await call("DELETE", `/history/${id}`)).status, 200);
     assertEquals((await call("DELETE", `/history/${id}`)).status, 200);
-    const retained = await engine.router.handle(new Request(`http://localhost/api/features/variations/history/${id}/resources/target-0/bytes?lease=${opened.data.leaseId}`));
+    const resourceUrl = `http://localhost/api/features/variations/history/${id}/resources/target-0/bytes?lease=${opened.data.leaseId}`;
+    const retained = await engine.router.handle(new Request(resourceUrl));
     assertEquals(retained.status, 200);
+    const head = await engine.router.handle(new Request(resourceUrl, { method: "HEAD" }));
+    assertEquals(head.status, 200);
+    assertEquals(head.headers.get("content-length"), String((await retained.arrayBuffer()).byteLength));
+    assertEquals(head.body, null);
     assertEquals((await call("GET", `/history/${id}`)).status, 410);
     for (const mode of ["partial", "uncertain", "storage-failure"]) {
       acceptance = mode === "storage-failure" ? "confirmed" : mode;

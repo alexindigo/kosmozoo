@@ -66,8 +66,9 @@ export function VariationsModal() {
     >
       {(session) => {
         const images = [...store.state.variations.images].map(snapshotDraft);
+        const byteCounts = store.actions.variations.services.createSessionByteCounts();
         return <Modal class="vz-root" closeCommand="variations.close" closeArgs={{ session }}>
-          <ModalBody session={session} images={images} cohortMode={store.state.variations.cohortMode} historyRef={snapshotDraft(store.state.variations.historyRef)} />
+          <ModalBody session={session} images={images} cohortMode={store.state.variations.cohortMode} historyRef={snapshotDraft(store.state.variations.historyRef)} byteCounts={byteCounts} />
         </Modal>;
       }}
     </Show>
@@ -489,6 +490,7 @@ function ModalBody(props) {
                          inputState={(origin, name, root) => { selectionVersion(); return editor.sourceInputState(id, origin, name, root); }}
                         onToggleInput={(origin, name, root) => editor.toggleSourceInput(id, origin, name, root)}
                         inputThumbnail={(origin, name, root) => services.inputThumbnail(origin.source, name, origin, root)} registerTabKeys={registerTabKeys}
+                        byteCounts={props.byteCounts}
                         registerThumbnail={services.registerThumbnail}
                         pathThumbnail={services.pathThumbnail} onAddFolder={path => editor.addFolder(id, path)}
                          folderCapability={() => folderCapability.error ? null : folderCapability()} folderError={() => folderCapability.error} onRetryFolder={retryFolderCapability} onChooseFolder={services.chooseFolder}

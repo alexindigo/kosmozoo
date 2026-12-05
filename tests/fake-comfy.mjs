@@ -246,7 +246,7 @@ function publication(description) {
   if (description.width || description.height || description.color || description.graphPrefix || description.graph || description.lineage) {
     const width = description.width ?? new DataView(fixture.bytes.buffer, fixture.bytes.byteOffset).getUint32(16);
     const height = description.height ?? new DataView(fixture.bytes.buffer, fixture.bytes.byteOffset).getUint32(20);
-    if (![width, height].every((n) => Number.isInteger(n) && n > 0 && n <= 2048)) return null;
+    if (![width, height].every((n) => Number.isInteger(n) && n > 0 && n <= 3072)) return null;
     const graph = description.graph ? structuredClone(description.graph) : fixture.promptGraph ? structuredClone(fixture.promptGraph) : null;
     if (description.graphPrefix && graph) {
       for (const node of Object.values(graph)) if (node.class_type === "SaveImage") node.inputs.filename_prefix = description.graphPrefix;
