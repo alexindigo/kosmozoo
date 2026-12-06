@@ -65,7 +65,8 @@ export function FeedGrid() {
   };
 
   return (
-    <section id="candidatesCol" aria-label="Bird's-eye grid" ref={scrollEl} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}>
+    <section id="candidatesCol" aria-label="Bird's-eye grid" ref={scrollEl} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}
+      onWheel={e => { if (e.isTrusted && !e.ctrlKey) actions.feed.gridWheel(e.deltaY); }}>
       <Show when={state.noSources()}>
         <div class="feed-empty">
           <p>No sources yet - <button type="button" onClick={e => {

@@ -1,6 +1,8 @@
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
+import { createSignal } from "solid-js";
 import { makeSourceBrowse, SOURCE_BROWSE_KEY } from "../client-solid/store/source-browse.js";
 import { makeAppStore } from "../client-solid/store/app-store.js";
+import { makeProgrammaticMotion } from "../client-solid/store/programmatic-motion.js";
 import { api } from "../client/js/api.mjs";
 import { parseUrl, feedUrl, diffUrl } from "../client/js/route-parse.mjs";
 import { clientInventory } from "./helpers/client-inventory.mjs";
@@ -81,7 +83,7 @@ function browser(url) {
   return { location, history, entries };
 }
 
-async function withBrowse(run, { url = "/", saved = storage() } = {}) {
+async function withBrowse(run, { url = "/", saved = storage(), pending } = {}) {
   const oldApi = { ...api }, oldLocation = globalThis.location, oldHistory = globalThis.history;
   const navigation = browser(url);
   globalThis.location = navigation.location; globalThis.history = navigation.history;
@@ -89,6 +91,7 @@ async function withBrowse(run, { url = "/", saved = storage() } = {}) {
   const row = (name) => ({ name, width: 100, height: 50, meta: null, judgment: null, hash: null, size: 100 });
   const lists = { h: ["root.png", "a/visible.png", "a/deep/image.png", "ab/sibling.png", "b/target.png", "h#real.png"].map(row),
     other: ["other/last.png", "other/first.png"].map(row), flat: [row("flat.png")] };
+  if (pending) Object.assign(lists.h.find(row => row.name === pending), { width: null, height: null });
   api.collections = async () => sourceCollections(hosts);
   api.inventory = async (id) => clientInventory(lists[id], { coverage: id === "flat" ? "root-only" : "recursive" });
   api.meta = async () => ({ changed: false, pending: 0 }); api.want = async () => ({ pending: 0 });
@@ -338,6 +341,223 @@ Deno.test("next image: filter skips hidden neighbors, falls back at both edges, 
     assertEquals(store.state.current()?.image, "a/visible.png");
     store.actions.ui.setFilter("not-present");
     assertEquals(store.state.current(), null);
+  });
+});
+
+Deno.test("current transition neighbour: visibility, not size readiness, selects the replacement", async () => {
+  const { nextVisibleNeighbour } = await import("../client-solid/store/next-visible-neighbour.js");
+  // Inventory positions, newest first. Position 4 is visible but awaiting size.
+  const visible = [0, 2, 4, 7], sizeReady = [0, 2, 7];
+  assertEquals(nextVisibleNeighbour(visible, 3, 1), 4);
+  assert(!sizeReady.includes(4));
+  assertEquals(nextVisibleNeighbour(visible, 3, -1), 2);
+  assertEquals(nextVisibleNeighbour(visible, 8, 1), 7);
+  assertEquals(nextVisibleNeighbour(visible, -1, -1), 0);
+  assertEquals(nextVisibleNeighbour([], 3, 1), null);
+  assertEquals(nextVisibleNeighbour(visible, 2, 1), 2, "no eviction");
+});
+
+function transitionFeed(store, land) {
+  const [ready, setReady] = createSignal(false);
+  const col = { scrollTop: 150, scrollHeight: 1000, clientHeight: 100 };
+  const items = () => store.state.entriesWithKnownSize().map((_, index) =>
+    ({ index, key: store.state.feedEntryAt(index).id, start: index * 100, end: (index + 1) * 100 }));
+  const unregister = store.actions.feed.register({ scrollEl: col,
+    viewport: () => ({ width: 300, height: 100, ready: ready(), items: items() }),
+    virtualizer: { getVirtualItems: items, scrollToIndex: (pos, options) => land(pos, options, col) } });
+  return { setReady, col, unregister };
+}
+
+Deno.test("programmatic motion: match and consume individual offsets in either event order", () => {
+  for (const reverse of [false, true]) {
+    const motion = makeProgrammaticMotion();
+    const writes = [[25, "landing"], [75, "compensation"]];
+    for (const [top, kind] of writes) motion.expect(top, kind);
+    for (const [top, kind] of reverse ? writes.toReversed() : writes) {
+      assertEquals(motion.classify(top + 1), kind, "native rounding does not change ownership");
+      assertEquals(motion.classify(top), "user", "a matched offset cannot consume a later event");
+    }
+    motion.expect(100, "restore");
+    assertEquals(motion.classify(101.5), "user");
+    assertEquals(motion.retire(), true, "a landing owns protection through its settle");
+    assertEquals(motion.classify(100), "user", "retirement discards all unobserved writes");
+    assertEquals(motion.retire(), false);
+  }
+});
+
+Deno.test("current transition: native clamp while awaiting size does not retire the end landing", async () => {
+  const pending = "a/visible.png", OriginalImage = globalThis.Image;
+  const probes = [];
+  globalThis.Image = class {
+    constructor() { probes.push(this); }
+    naturalWidth = 200;
+    naturalHeight = 400;
+    removeAttribute(name) { delete this[name]; }
+  };
+  try {
+    await withBrowse(async ({ store }) => {
+      const { state, actions } = store, lands = [], settles = [];
+      actions.current.set("h", "root.png");
+      const { col, setReady } = transitionFeed(store, (pos, _options, el) => {
+        lands.push(state.feedEntryAt(pos).id);
+        el.scrollTop = el.scrollHeight - el.clientHeight;
+      });
+      setReady(true);
+      const realTimeout = globalThis.setTimeout;
+      try {
+        globalThis.setTimeout = (fn, delay, ...args) => {
+          if (delay === 150) { settles.push(fn); return 0; }
+          return realTimeout(fn, delay, ...args);
+        };
+        actions.ui.setFilter("a/");
+        assertEquals(state.current().image, pending);
+        assertEquals(state.feedPositionOf(`h:${pending}`), undefined);
+        col.scrollHeight = 120;
+        col.scrollTop = 20; // browser clamps the old offset to the shrunken list end
+        actions.feed.scrolled(col.scrollTop);
+        settles.shift()();
+        assertEquals(lands, []);
+        assertEquals(state.current().image, pending);
+        await tick();
+        const probe = probes.find(img => img.src?.includes(encodeURIComponent(pending)));
+        assert(probe?.onload, "the pending neighbour has an admitted native size probe");
+        col.scrollHeight = 200;
+        probe.onload();
+        assertEquals(lands, [`h:${pending}`]);
+        assertEquals(col.scrollTop, 100, "one landing at the new list end");
+        col.clientHeight = 200; // without protection, midpoint picks the other row
+        actions.feed.scrolled(col.scrollTop);
+        settles.shift()();
+        assertEquals(state.current().image, pending);
+        assertEquals(parseUrl().file, pending);
+      } finally { globalThis.setTimeout = realTimeout; }
+    }, { pending });
+  } finally { if (OriginalImage === undefined) delete globalThis.Image; else globalThis.Image = OriginalImage; }
+});
+
+Deno.test("current transition: visibility and URL commit before ready landing; compensation and settle cannot override it", async () => {
+  await withBrowse(async ({ store }) => {
+    const { state, actions } = store, writes = [], settles = [];
+    actions.current.set("h", "b/target.png");
+    actions.current.set("h", "root.png");
+    const trail = [...state.currentStack()];
+    const { col, setReady } = transitionFeed(store, (pos, options, col) => {
+      writes.push({ id: state.feedEntryAt(pos).id, options, current: state.current().image, url: parseUrl().file });
+      col.scrollTop = 0; // clamped edge: the midpoint would pick the first row instead
+      actions.feed.compensate(20); // even compensation delivered after the landing write loses
+    });
+    actions.ui.setFilter("a/");
+    assertEquals(state.view().map(i => state.images[i].filename), ["a/visible.png", "a/deep/image.png"]);
+    assertEquals(state.current().image, "a/visible.png");
+    assertEquals(state.cardState("h:a/visible.png").current, true);
+    assertEquals(parseUrl().file, "a/visible.png");
+    assertEquals(writes, [], "not ready");
+    actions.feed.compensate(40);
+    assertEquals(col.scrollTop, 150, "pending transition owns the offset");
+    setReady(true);
+    assertEquals(writes, [{ id: "h:a/visible.png", options: { align: "center" }, current: "a/visible.png", url: "a/visible.png" }]);
+    assertEquals(col.scrollTop, 0);
+    const realTimeout = globalThis.setTimeout;
+    try {
+      globalThis.setTimeout = (fn, delay, ...args) => {
+        if (delay === 150) { settles.push(fn); return 0; }
+        return realTimeout(fn, delay, ...args);
+      };
+      col.clientHeight = 400; // midpoint would select the second row at this clamped top
+      actions.feed.scrolled(col.scrollTop);
+      assertEquals(settles.length, 1);
+      settles[0]();
+    } finally { globalThis.setTimeout = realTimeout; }
+    assertEquals(state.current().image, "a/visible.png");
+    assertEquals(state.currentStack(), trail);
+    assertEquals(parseUrl().file, "a/visible.png");
+    setReady(false); setReady(true);
+    assertEquals(writes.length, 1, "ready changes do not replay");
+    await Promise.resolve(); // a later render turn, independent of the transition
+    actions.feed.compensate(15);
+    assertEquals(col.scrollTop, 15, "later independent compensations still apply");
+  });
+});
+
+Deno.test("current transition: a later compensation and the landing's native events both preserve current", async () => {
+  await withBrowse(async ({ store }) => {
+    const { state, actions } = store;
+    actions.current.set("h", "root.png");
+    const { col, setReady } = transitionFeed(store, (_pos, _options, col) => { col.scrollTop = 25; });
+    actions.ui.setFilter("a/");
+    setReady(true);
+    const landing = col.scrollTop;
+    await Promise.resolve();
+    actions.feed.compensate(50);
+    const compensation = col.scrollTop;
+    assertEquals([landing, compensation], [25, 75]);
+    const revision = state.feedMotionRevision(), trail = [...state.currentStack()];
+    const realTimeout = globalThis.setTimeout;
+    let settle;
+    try {
+      globalThis.setTimeout = (fn, delay, ...args) => {
+        if (delay === 150) { settle = fn; return 0; }
+        return realTimeout(fn, delay, ...args);
+      };
+      col.clientHeight = 400; // either offset's midpoint would pick the other row
+      actions.feed.scrolled(compensation);
+      assertEquals(state.feedMotionRevision(), revision, "the later compensation is a programmatic offset");
+      actions.feed.scrolled(landing);
+      assertEquals(state.feedMotionRevision(), revision, "the earlier landing is still a programmatic offset");
+      settle();
+    } finally { globalThis.setTimeout = realTimeout; }
+    assertEquals(state.current().image, "a/visible.png");
+    assertEquals(state.currentStack(), trail);
+    assertEquals(parseUrl().file, "a/visible.png");
+  });
+});
+
+for (const retirement of ["wheel", "native scroll", "navigation", "source", "view", "unavailable"]) {
+  Deno.test(`current transition: ${retirement} retires the pending landing`, async () => {
+    await withBrowse(async ({ store }) => {
+      const { state, actions } = store, writes = [];
+      actions.current.set("h", "root.png");
+      const { col, setReady } = transitionFeed(store, (pos) => writes.push(state.feedEntryAt(pos).id));
+      actions.ui.setFilter("a/");
+      assertEquals(state.current().image, "a/visible.png");
+      const retire = () => {
+        switch (retirement) {
+          case "wheel": return actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: 60 });
+          case "native scroll": col.scrollTop += 60; return actions.feed.scrolled(col.scrollTop);
+          case "navigation": return actions.current.set("h", "a/deep/image.png");
+          case "source": return actions.hosts.select("other");
+          case "view": return actions.feed.swapView("grid");
+          case "unavailable": return actions.ui.setFilter("not-present");
+        }
+      };
+      await retire();
+      writes.length = 0; // an independent navigation may already have its own restore
+      setReady(true);
+      assertEquals(writes, [], "the retired feed landing must not run");
+      if (retirement === "view") {
+        actions.feed.registerGrid({ visibleRange: () => [0, 1], ready: () => true,
+          reveal: pos => writes.push(state.feedEntryAt(pos).id) });
+        assertEquals(writes, ["h:a/visible.png"], "only the new view's own landing runs");
+      }
+    });
+  });
+}
+
+Deno.test("current transition: deletion lands once on live post-delete layout and scrubs the trail", async () => {
+  await withBrowse(async ({ store }) => {
+    const { state, actions } = store, writes = [];
+    actions.current.set("h", "a/visible.png");
+    actions.current.set("h", "root.png");
+    actions.current.set("h", "a/visible.png");
+    const { setReady } = transitionFeed(store, (pos) => writes.push(state.feedEntryAt(pos).id));
+    api.deleteEntry = async () => ({});
+    store.handles.invoke("image.delete.request", { id: state.currentEntry().entry.id });
+    assert(await store.handles.invoke("image.delete.confirm", {}));
+    assertEquals(state.current().image, "a/deep/image.png");
+    assertEquals(state.currentStack().map(p => p.image), ["root.png", "root.png"]);
+    assertEquals(writes, [], "deletion waits for the registered layout, too");
+    setReady(true);
+    assertEquals(writes, ["h:a/deep/image.png"]);
   });
 });
 

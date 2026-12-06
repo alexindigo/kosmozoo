@@ -26,7 +26,7 @@ export const SNAP_QUIET_MS = 500;
 // nearest top behind), within SNAP_TIDY_PX — a small smooth ease, never a
 // backward pull. Returns true when a tidy scroll started (the caller opens
 // the quiet window).
-export function snapTidy(col, items, { direction, net }) {
+export function snapTidy(col, items, { direction, net }, scroll = top => col.scrollTo({ top, behavior: "smooth" })) {
   if (!col || !items?.length) return false;
   if (!direction || Math.abs(net) < TRAVEL_FLOOR_PX) return false;
   const top = col.scrollTop;
@@ -43,6 +43,6 @@ export function snapTidy(col, items, { direction, net }) {
   if (target === null) return false;
   const delta = target - top;
   if (Math.abs(delta) < 1 || Math.abs(delta) > SNAP_TIDY_PX) return false;
-  col.scrollTo({ top: target, behavior: "smooth" });
+  scroll(target);
   return true;
 }

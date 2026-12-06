@@ -26,6 +26,8 @@ import { isEntryName, isFolderPath } from "/shared/entry-path.mjs";
 import { compileVisibility, inFolder } from "/js/image-visibility-model.mjs";
 import { formatVersion } from "/shared/version.mjs";
 import { makeSourceBrowse } from "./source-browse.js";
+import { nextVisibleNeighbour } from "./next-visible-neighbour.js";
+import { makeProgrammaticMotion, matchesScrollOffset } from "./programmatic-motion.js";
 import { candidatesViewPreference, normalizeTileSize } from "./candidates-view.js";
 import { makeSourceSelection } from "./source-selection.js";
 import { makeSourceFreshness } from "./source-freshness.js";
@@ -359,16 +361,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     if (st.inventory.loading || sourceSession?.pendingBrowse) return;
     if (!st.images.length) return;
     const idx = findByFile(c.image);
-    if (idx >= 0 && v.includes(idx)) return;
-    untrack(() => {
-      const direction = st.ui.nextImage === "older" ? 1 : st.ui.nextImage === "newer" ? -1 : lastFeedDirection;
-      const older = v.find(i => i > idx), newer = v.findLast(i => i < idx);
-      const next = direction > 0 ? older ?? newer : newer ?? older;
+    // Track view/current, not preference or the scrolling direction.
+    const direction = untrack(() => st.ui.nextImage === "older" ? 1 : st.ui.nextImage === "newer" ? -1 : lastFeedDirection);
+    const next = nextVisibleNeighbour(v, idx, direction);
+    if (next === idx) return;
+    untrack(() => batch(() => {
       if (next == null && diffPresentation().feedContinuation) setSt("diff", "open", false);
-      assignCurrent(next != null ? { remote: host(), image: st.images[next].filename } : null, { push: false });
-      mirrorCurrentHash();
-    });
-    return true;
+      transitionCurrent(next == null ? null : st.images[next].id, { land: true, push: false });
+    }));
   }
   createEffect(() => { guardCurrentVisibility(); });
 
@@ -409,6 +409,16 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
     });
     if (persist) persistBrowse();
+  }
+
+  function transitionCurrent(id, { land, push = true }) {
+    const entry = st.images[imageIdxById().get(id)];
+    batch(() => {
+      retireFeedScroll();
+      assignCurrent(entry ? { remote: entry.host, image: entry.filename } : null, { push });
+      mirrorCurrentHash();
+      if (land && entry && !st.diff.open) restoreBrowse(currentEntry()?.index ?? -1, { transition: true });
+    });
   }
 
   // Walk the trail back: the popped entry leaves the stack (a back-navigation,
@@ -535,7 +545,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // position, and with sub-card estimate error the viewport-middle pick
   // would hop. Restores keep their snap-quiet but DO track current.
   const [suppressSettleCurrent, setSuppressSettleCurrent] = createSignal(false);
-  let pendingCompensatedTop = null; // the one DOM write, not its settle window
+  const programmaticMotion = makeProgrammaticMotion();
+  let landingPriority = null; // the transition's DOM write, through the current render turn
   let feedSettleTimer = 0;
   let pendingFeedSettle = null; // ownership of this debounce, never a preview ID
   let gestureStart = null; // scrollTop at the gesture's origin
@@ -548,6 +559,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const col = feedScrollEl();
     if (col && (dy < 0 ? col.scrollTop > 0 : dy > 0 && col.scrollTop < col.scrollHeight - col.clientHeight)) {
       pendingWheelDirection = Math.sign(dy);
+      cancelTransitionLanding();
     }
   }
 
@@ -575,7 +587,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       setBrowseRestore(null);
       batch(retireFeedScroll);
       quietScrolls();
-      if (col) feedVirtualizer()?.scrollToOffset(col.scrollTop, { behavior: "instant" });
+      writeFeedOffset("restore", col => feedVirtualizer()?.scrollToOffset(col.scrollTop, { behavior: "instant" }));
     } else if (result.release) releaseFeedWheel(result.release);
     else if (result.deadline != null) {
       wheelHoldTimer = setTimeout(() => {
@@ -595,7 +607,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     feedSettleTimer = 0;
     pendingFeedSettle = null;
     gestureStart = null;
-    pendingCompensatedTop = null;
+    programmaticMotion.retire();
     setSuppressSettleCurrent(false);
     setFeedActivity("settled");
   }
@@ -632,12 +644,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return col && vz ? feedTargetEntryId(vz.getVirtualItems(), feedScrollTop(), col.clientHeight) ?? committed : committed;
   }
 
-  function publishFeedScroll(top) {
-    const compensated = top === pendingCompensatedTop;
-    // Native events may coalesce compensation and user travel. Only the exact
-    // applied position is non-motion, and a later return to it is new travel.
-    pendingCompensatedTop = null;
-    if (top !== feedScrollTop() && !compensated) setFeedMotionRevision(v => v + 1);
+  function publishFeedScroll(top, kind) {
+    if (top !== feedScrollTop() && kind !== "compensation" && kind !== "landing") setFeedMotionRevision(v => v + 1);
     setFeedScrollTop(top);
   }
 
@@ -648,12 +656,26 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const scheduled = { session: sourceSession, revision: browseRevision,
       virtualizer: feedVirtualizer(), col: feedScrollEl(), commitEligible: !sourceSession?.loading };
     if (!validAcquisitionContext(scheduled)) {
-      batch(() => { retireFeedScroll(); publishFeedScroll(top); });
+      batch(() => { const kind = programmaticMotion.classify(top); retireFeedScroll(); publishFeedScroll(top, kind); });
       return;
     }
-    if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
     const direction = Math.sign(top - feedScrollTop());
-    if (direction && top !== pendingCompensatedTop) {
+    const request = browseRestore();
+    const col = scheduled.col;
+    if (request?.transitionMode === "feed" && col) {
+      const max = Math.max(0, col.scrollHeight - col.clientHeight);
+      // The shrinking layout can clamp the viewport before the target has a
+      // size. Classify the clamp as part of the pending landing, not travel.
+      if (request.top > max && matchesScrollOffset(top, max)) {
+        request.top = max;
+        programmaticMotion.expect(max, "landing");
+        setSuppressSettleCurrent(true);
+      }
+    }
+    const kind = programmaticMotion.classify(top);
+    if (kind === "user" && direction) {
+      cancelTransitionLanding();
+      if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
       // Native and deferred wheels both count after observed travel, even
       // while the snap quiet period still protects an earlier restore.
       if (validScrollContext(scheduled) && !st.diff.open && !suppressSettleCurrent() &&
@@ -670,7 +692,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         // the src window freezes mid-gesture: a 200-card sweep fires nothing
         window_.freeze();
       }
-      publishFeedScroll(top);
+      publishFeedScroll(top, kind);
     });
     feedSettleTimer = setTimeout(() => feedSettle(scheduled), FEED_SETTLE_MS);
   }
@@ -697,7 +719,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       feedSettleTimer = 0;
       pendingFeedSettle = null;
-      pendingCompensatedTop = null;
+      programmaticMotion.retire();
       pendingWheelDirection = 0;
       setSuppressSettleCurrent(false);
       setFeedActivity("settled");
@@ -707,7 +729,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const net = gestureStart == null ? 0 : col.scrollTop - gestureStart;
     gestureStart = null;
     if (scheduled.commitEligible && !scrollQuiet() && !st.diff.open) {
-      if (snapTidy(col, vz.getVirtualItems(), { direction: Math.sign(net), net })) quietScrolls();
+      if (snapTidy(col, vz.getVirtualItems(), { direction: Math.sign(net), net }, smoothFeedOffset)) quietScrolls();
     }
     // The owned readiness reconciliation observes the final stopped geometry.
     setAcquisitionRevision((v) => v + 1);
@@ -719,16 +741,32 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // displacement, so the settle's net travel stays the user's own however late
   // its timer runs — a landing can never invite the snap tidy. No wall-clock
   // window takes part; the settle it triggers keeps current.
+  function writeFeedOffset(kind, write, target) {
+    const col = feedScrollEl();
+    if (!col) return 0;
+    const before = col.scrollTop;
+    write(col);
+    const applied = col.scrollTop - before;
+    // Instant writes read the applied offset, including any native clamp.
+    // Smooth writes register their endpoint; progress uses the existing quiet policy.
+    if (target !== undefined ? target !== before : applied) programmaticMotion.expect(target ?? col.scrollTop, kind);
+    return applied;
+  }
+
+  function smoothFeedOffset(top) {
+    const col = feedScrollEl();
+    if (!col) return;
+    const max = Math.max(0, col.scrollHeight - col.clientHeight);
+    writeFeedOffset("restore", el => el.scrollTo({ top, behavior: "smooth" }), Math.min(top, max));
+  }
+
   function compensateFeed(delta) {
     const col = feedScrollEl();
-    if (!col || !delta) return;
-    const before = col.scrollTop;
-    col.scrollTop = before + delta;
-    const applied = col.scrollTop - before;
+    if (!col || !delta || browseRestore()?.transitionMode || landingPriority) return;
+    const applied = writeFeedOffset("compensation", el => { el.scrollTop += delta; });
     // No movement means no scroll event/settle to consume suppression.
     if (!applied) return;
     setSuppressSettleCurrent(true);
-    pendingCompensatedTop = col.scrollTop;
     if (gestureStart != null) gestureStart += applied;
   }
 
@@ -753,12 +791,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // immediately pulling the centered card back to the top edge
     quietScrolls();
     // A view swap is not browsing, including when centering clamps at an edge.
-    const col = feedScrollEl(), before = col?.scrollTop;
-    seams.virtualizer?.scrollToIndex(knownPos, { align: "center" });
-    if (preserveCurrent && col?.scrollTop !== before) {
-      setSuppressSettleCurrent(true);
-      pendingCompensatedTop = col.scrollTop;
-    }
+    const applied = writeFeedOffset(preserveCurrent ? "landing" : "restore",
+      () => seams.virtualizer?.scrollToIndex(knownPos, { align: "center" }));
+    if (preserveCurrent && applied) setSuppressSettleCurrent(true);
     wantRangeNow();
   }
 
@@ -1036,24 +1071,52 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
 
   // A navigation restores once, when its selected entry has dimensions. This
   // is data-driven (no timer or repeated scroll), fenced by source and intent.
-  function restoreBrowse(idx) {
+  function cancelTransitionLanding() {
+    if (browseRestore()?.transitionMode) setBrowseRestore(null);
+    landingPriority = null;
+    if (!programmaticMotion.retire()) return;
+    setSuppressSettleCurrent(false);
+    setProgrammaticScrollUntil(0);
+  }
+
+  function restoreBrowse(idx, { transition = false } = {}) {
     if (idx < 0) return;
     const image = st.images[idx], position = view().indexOf(idx);
     if (position < 0) return;
-    if (sizeKnown(image)) { restoreToIndex(idx); return; }
-    setBrowseRestore({ id: image.id, session: sourceSession, revision: browseRevision });
-    wantRangeNow();
-    sizes_.resolveAhead(view(), position, position);
+    const known = sizeKnown(image);
+    if (!transition && known) { cancelTransitionLanding(); restoreToIndex(idx); return; }
+    setBrowseRestore({ id: image.id, session: sourceSession, revision: browseRevision,
+      ...(transition && { transitionMode: candidatesView(), top: feedScrollEl()?.scrollTop }) });
+    if (!known) {
+      wantRangeNow();
+      sizes_.resolveAhead(view(), position, position);
+    }
   }
+
+  function landCurrentTransition(request, index) {
+    // Store and view effects can publish in either order after layout. The
+    // explicit current landing wins over this render turn's compensation.
+    landingPriority = request;
+    queueMicrotask(() => { if (landingPriority === request) landingPriority = null; });
+    restoreToIndex(index, { preserveCurrent: true });
+  }
+
   createEffect(() => {
     const request = browseRestore();
     if (!request) return;
-    const idx = imageIdxById().get(request.id);
-    if (!ownsSession(request.session) || request.revision !== browseRevision || currentEntry()?.entry.id !== request.id) {
+    const currentTarget = currentEntry();
+    const mode = request.transitionMode;
+    if (!ownsSession(request.session) || request.revision !== browseRevision || currentTarget?.entry.id !== request.id ||
+        mode && (mode !== candidatesView() || st.diff.open || !view().includes(currentTarget.index))) {
       untrack(() => setBrowseRestore(null)); return;
     }
-    if (idx === undefined || !sizeKnown(st.images[idx]) || feedActivity() !== "settled") return;
-    untrack(() => { setBrowseRestore(null); restoreToIndex(idx); });
+    if (mode) {
+      if (feedPositionOf(request.id) == null || !(mode === "grid" ? gridRegistration()?.ready() : feedFrame(feedRegistration()))) return;
+      untrack(() => { setBrowseRestore(null); landCurrentTransition(request, currentTarget.index); });
+    } else {
+      if (!sizeKnown(currentTarget.entry) || feedActivity() !== "settled") return;
+      untrack(() => { setBrowseRestore(null); restoreToIndex(currentTarget.index); });
+    }
   });
 
   async function loadImages(name, arrivalFloor) {
@@ -1259,20 +1322,13 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       if (!deletedFiles.has(host)) deletedFiles.set(host, new Set());
       deletedFiles.get(host).add(filename);
     }
-    const moved = batch(() => {
+    batch(() => {
       // Deleted images are dead ends: scrub them from the back-trail.
       setCurrentStack(currentStack().filter((p) =>
         !deletedFiles.get(p.remote)?.has(p.image)));
-      const moved = guardCurrentVisibility(view().filter(i => !okIds.has(st.images[i].id)));
+      guardCurrentVisibility(view().filter(i => !okIds.has(st.images[i].id)));
       setSt("images", (imgs) => imgs.filter((i) => !okIds.has(i.id)));
-      return moved;
     });
-    if (moved && !st.diff.open) {
-      // the pointer moved — the feed follows it (scrolling IS browsing: an
-      // off-viewport pointer is overridden by the next scroll settle)
-      const idx = findByFile(current()?.image);
-      if (idx >= 0) restoreToIndex(idx);
-    }
     return true;
   }
 
@@ -2649,10 +2705,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         untrack(tryCandidateLanding);
         return () => { if (gridRegistration() === seamsIn) setGridRegistration(null); };
       },
+      gridWheel(dy) {
+        if (disposed || candidatesView() !== "grid" || !dy) return;
+        cancelTransitionLanding();
+        setBrowseRestore(null);
+        setCandidateLanding(null);
+      },
       swapView(mode) {
         if (mode === candidatesView()) return;
         const next = { ...candidatesPrefs(), mode };
         batch(() => {
+          cancelTransitionLanding();
           retireFeedScroll();
           window_.freeze();
           lastAcquisition = null;
@@ -2690,11 +2753,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       retryImage(id) { window_.retry(id); },
       // floating button: back to the top of the feed
       scrollTop() {
+        cancelTransitionLanding();
         if (candidatesView() === "grid") { gridRegistration()?.reveal(0); return; }
         const col = feedScrollEl();
         if (!col) return;
         quietScrolls();
-        col.scrollTo({ top: 0, behavior: "smooth" });
+        smoothFeedOffset(0);
       },
     },
 
