@@ -89,16 +89,16 @@ export async function inspectDestination(app, { graph, hash, name, original, ori
 }
 
 // Only the engine planner receives the non-transport schema used for graph edits.
-export async function inspectDestinationGraph(app, { graph, hash, name, original, originContext, destination }) {
+export async function inspectDestinationGraph(app, { graph, hash, name, original, originContext, destination, checkInstalled }) {
   const failure = (code, error, status, context = {}) => ({ error, status, problem: variationProblem(code, { phase: "destination", target: { name, source: originContext?.origin?.source }, source: originContext?.origin?.source, destination: destination?.source, ...context }) });
   const local = !destination || originContext && sameOrigin(destination, originContext.origin);
   let inspected;
   if (local) {
     if (!originContext) return failure("origin-unavailable", "The original source is unavailable; choose where to run", 409);
-    inspected = await inspectSource(app, originContext.origin.source, name, originContext, { graph, hash });
+    inspected = await inspectSource(app, originContext.origin.source, name, originContext, { graph, hash }, checkInstalled);
   } else {
     if (!validOrigin(destination) || destination.kind !== "comfy") return failure("destination-invalid", "Run on requires a ComfyUI source", 400);
-    inspected = await inspectSource(app, destination.source, name, { origin: destination }, { graph, hash });
+    inspected = await inspectSource(app, destination.source, name, { origin: destination }, { graph, hash }, checkInstalled);
   }
   if (inspected.error) return inspected;
   if (!inspected.outputClasses) return failure(inspected.schemaIssue?.code ?? "declarations-unavailable", `${inspected.context.origin.source}: node information unavailable: ${inspected.schemaError ?? "unknown error"}`, 502, { destination: inspected.context.origin.source, detail: inspected.schemaError, ...inspected.schemaIssue });
@@ -118,7 +118,7 @@ export async function inspectDestinationGraph(app, { graph, hash, name, original
     if (!catalogue.outputNamingTargets?.length) catalogue.outputNamingTargets = original.outputNamingTargets ?? [];
   }
   const conflicts = local ? {} : destinationConflicts(catalogue.parameters, graph, missing);
-  const { outputClasses, declarations, dynamicCombos } = inspected;
-  return { schema: { outputClasses, declarations, dynamicCombos }, catalogue: { ...catalogue, context: originContext ?? null,
+  const { outputClasses, declarations, dynamicCombos, installed } = inspected;
+  return { schema: { outputClasses, declarations, dynamicCombos, installed }, catalogue: { ...catalogue, context: originContext ?? null,
     destination: { origin: inspected.context.origin, missing, conflicts, unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } } };
 }

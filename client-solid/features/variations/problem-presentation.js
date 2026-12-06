@@ -2,6 +2,7 @@
 // Producers retain scoped problems; views render these records, not catch strings.
 import { isVariationProblem, problemFrom, problemText, variationProblem, backendProblem } from "/shared/features/variations/problems.mjs";
 import { historyOption, historyFull } from "./history-presentation.js";
+import { INPUT_SCALING_LABELS, inputScalingSkipLabel } from "./input-scaling.js";
 // The one summary precedence: blocking problems and conflicts, then zero-work and
 // over-limit explanations, then progress, then warnings, then ready guidance.
 // A lower tier never displaces a higher one; order within a tier is retained.
@@ -40,6 +41,17 @@ export function makeProblemOwner(changed = () => {}) {
     project: (extra = []) => problemPresentation([...problems.values(), ...extra]),
   };
 }
+function savedInputScaling(scaling) {
+  return Object.entries(INPUT_SCALING_LABELS).map(([direction, label]) => `${label}: ${scaling[direction] ? "On" : "Off"}`).join("; ");
+}
+function savedInputScalingEffects(scaling) {
+  const input = ({ image, nodeId }) => image ? `${image} (node ${nodeId})` : `Node ${nodeId}`;
+  const size = ({ width, height }) => `${width} × ${height}`;
+  return [
+    ...(scaling.scaled ?? []).map(fact => `${input(fact)}: ${size(fact.original)} → ${size(fact.target)}`),
+    ...(scaling.skips ?? []).map(fact => `${input(fact)} not scaled: ${inputScalingSkipLabel(fact.reason)}`),
+  ];
+}
 export function historyPresentation(entry, context) {
   const summary = entry.summary ?? {}, effects = summary.effects;
   // The engine's problems projection already contains the structured leftovers.
@@ -54,7 +66,9 @@ export function historyPresentation(entry, context) {
       .filter(([, count]) => count > 0).map(([label, count]) => `${count} ${label}`).join(", ") || "No jobs queued." : "Confirmed effect counts unavailable for this saved Run.",
     state: `Archive: ${entry.captureState ?? "unknown"}; Run: ${entry.outcome ?? "unknown"}; ${(summary.leftovers ?? []).length} ${(summary.leftovers ?? []).length === 1 ? "image" : "images"} left.`,
     ...(entry.randomSeed === undefined ? {} : { randomSeed: entry.randomSeed }),
+    ...(entry.inputScaling ? { inputScaling: savedInputScaling(entry.inputScaling) } : {}),
     details: (entry.effects ?? []).map(effect => ({ id: effect.id, caption: `${effect.kind} ${effect.id}: ${effect.state}${effect.result?.name ? ` (${effect.result.name})` : ""}${effect.randomSeed === undefined ? "" : ` (seed ${effect.randomSeed})`}`,
+      ...(effect.inputScaling ? { inputScaling: savedInputScalingEffects(effect.inputScaling) } : {}),
       problems: effect.result?.error || Object.keys(effect.result?.nodeErrors ?? {}).length ? [effect.result.problem ?? (effect.result.failure || effect.result.acceptance ? backendProblem(effect.result, { phase: effect.kind === "upload" ? "upload" : "submission", runId: entry.id, target: { name: summary.targets?.[Number(/^job-(\d+)-/.exec(effect.id)?.[1])] ?? effect.id }, destination: entry.destination?.source ?? "the saved destination", numbers: { index: Number(/^job-\d+-(\d+)/.exec(effect.id)?.[1] ?? 0) + 1, total: summary.total ?? "unknown" } }) : problemFrom(new Error(effect.result.error ?? JSON.stringify(effect.result.nodeErrors)), { phase: effect.kind,
         target: { name: summary.targets?.[Number(/^job-(\d+)-/.exec(effect.id)?.[1])] ?? effect.id } }))] : [] })),
     ...problemPresentation(issues) };

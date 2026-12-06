@@ -4,7 +4,7 @@ import { preparedRun, targetEffectCounts } from "./helpers/variation-history-str
 import { variationProblem } from "../src/features/variations/problems.mjs";
 import { problemPresentation, historyPresentation } from "../client-solid/features/variations/problem-presentation.js";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
-import { decodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
+import { decodeHistoryRecipe, encodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
 import { makeLeaveGuard } from "../client-solid/features/variations/draft.js";
 import { makeVariationRecipe } from "../client-solid/features/variations/recipe.js";
 import { makeVariationHistory } from "../src/features/variations/history.mjs";
@@ -84,7 +84,13 @@ Deno.test("saved outcome retains one structured cause instead of the editor aggr
   const id = "12345678-1234-4123-8123-123456789abc";
   const problem = variationProblem("history-resource", { phase: "preparation", resource: "picked.png", detail: "missing archive", target: { index: 0, name: "source.png" } });
   const row = { run_id: id, admitted_total: 0, summary_json: "{}", format: 1, deleted_at: null };
+  const recipe = makeVariationRecipe();
+  recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+  const capturedRecipe = JSON.stringify({ format: 1, cohortMode: "single",
+    recipe: encodeHistoryRecipe(recipe.capture(), id).recipe, resources: [{ id: "image-0", kind: "upload", name: "picked.png" }],
+    inputScaling: { down: false, up: false } });
   const store = { variationLogGet: () => row, variationLogProblems: () => [{ target_index: 0, filename: "source.png", source: "fake", problem_json: JSON.stringify(problem) }],
+    variationLogRecipe: key => key === id ? capturedRecipe : null,
     variationEffectCounts: () => ({ sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: 0 }),
     variationLogDispositions: () => ({ admitted: 0, confirmed: 0, active: 0, uncertain: 0 }),
     variationOutcome: (_id, outcome, summary) => { row.summary_json = summary; row.outcome = outcome; } };

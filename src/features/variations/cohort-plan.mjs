@@ -7,8 +7,8 @@ import { admitResourceTransfer } from "./compile.mjs";
 import { isVariationProblem, variationProblem, problemFrom, problemError } from "./problems.mjs";
 import { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
 import { burnGraphReader } from "./burn-graph.mjs";
-import { graphEditImpact, mutateGraph } from "./graph-edits.mjs";
-import { findProducingOutputNode } from "./inspection.mjs";
+import { graphEditImpact, inputScalingEnabled, mutateGraph } from "./graph-edits.mjs";
+import { findProducingOutputNode, outputNodeIndex } from "./inspection.mjs";
 import { intersectSeedBounds, seedResolver } from "./seed-mode.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
   generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, validateNamingBase, parameterAliases } from "./shared.mjs";
@@ -34,7 +34,7 @@ export function bindCohortRecipe(recipe, catalogue) {
 // same-byte identity. Never substitute a guessed collision filename.
 export function countingTarget(target, recipe, resources, destination, index) {
   const byId = new Map(resources.map(resource => [resource.id, resource]));
-  const resolved = new Map(), byHash = new Map();
+  const resolved = new Map(), byHash = new Map(), inputDims = new Map();
   const identity = (resource, parameter, resourceId) => {
     if (!resource) throw problemError(variationProblem("history-resource", { phase: "counting", target: { index, name: target.filename, source: target.host }, parameter, resource: resourceId, detail: "Image resource identity unavailable; re-add/check this image and Retry; counting cannot guess whether it is new or unchanged" }));
     if (resolved.has(resource.id)) return resolved.get(resource.id);
@@ -42,10 +42,15 @@ export function countingTarget(target, recipe, resources, destination, index) {
     const value = local ? resource.value ?? `${resource.name} [${resource.root}]`
       : resource.hash && byHash.has(resource.hash) ? byHash.get(resource.hash) : { resource: resource.hash ?? resource.id };
     resolved.set(resource.id, value);
+    if (resource.dims) inputDims.set(value, resource.dims);
     if (resource.hash && !byHash.has(resource.hash)) byHash.set(resource.hash, value);
     return value;
   };
   const currentIdentities = Object.fromEntries(Object.entries(target.graphResources ?? {}).map(([id, rid]) => [id, identity(byId.get(rid), { id }, rid)]));
+  for (const rid of Object.values(target.graphResources ?? {})) {
+    const { value, dims } = byId.get(rid);
+    if (dims) inputDims.set(value, dims);
+  }
   const resourceIdentities = new Map();
   for (const [id, entry] of Object.entries(recipe.images)) if (entry.values.enabled) for (const item of entry.values.items) {
     const rid = item.kind === "target" ? `target-${index}` : item.resourceId;
@@ -57,7 +62,27 @@ export function countingTarget(target, recipe, resources, destination, index) {
     if (!parameter) throw new Error(`${id}: image carrier is missing from this target`);
     admitResourceTransfer(parameter);
   }
-  return { ...target, resourceIdentities, currentIdentities };
+  return { ...target, resourceIdentities, currentIdentities, inputDims };
+}
+
+function previewInputScaling(graph, parameters, permutations, ranges, inputScaling) {
+  const skipped = {}, index = parameterIndex(parameters), rangeIds = new Set(Object.keys(ranges));
+  for (const permutation of permutations) {
+    const writes = [], previewImages = new Map();
+    for (const [id, value] of Object.entries(permutation)) {
+      const parameter = index.get(id);
+      if (parameter?.kind === "image" && typeof value !== "string") {
+        for (const nodeId of parameter.nodeIds) previewImages.set(nodeId, value);
+      } else writes.push([id, value]);
+    }
+    let evidence;
+    try {
+      evidence = mutateGraph(graph, Object.fromEntries(writes), parameters, inputScaling.schema.dynamicCombos,
+        { rangeIds, inputScaling: { ...inputScaling, previewImages } }).inputScaling;
+    } catch { continue; } // Dispatch owns invalid writes; an advisory cannot affect admission.
+    for (const { reason } of evidence.skips) skipped[reason] = (skipped[reason] ?? 0) + 1;
+  }
+  return { skipped };
 }
 
 function stepEvidence(target, parameters, axes, rangeIds, permutations) {
@@ -126,7 +151,7 @@ function burnEvidence(target, recipe, permutations, groupLimit, randomSeeds, par
 
 // Shared by admission and receipt-backed preparation. Traversal is checked with
 // the actual kernel, after the cap, so count and generation cannot diverge.
-export function planTarget({ target, cohortMode, recipe, destination, resourceValues, resourceIdentities, includeBurn, burnGroupLimit, previewNames = includeBurn, captureSeedBounds = false }) {
+export function planTarget({ target, cohortMode, recipe, destination, resourceValues, resourceIdentities, includeBurn, burnGroupLimit, previewNames = includeBurn, captureSeedBounds = false, inputScaling }) {
   const catalogue = target.catalogue, bound = bindCohortRecipe(recipe, catalogue);
   for (const entry of Object.values(bound.numeric)) if (entry.values.enabled && entry.values.mode === "range") {
     const step = numericText(entry.values.rawIncrement);
@@ -176,7 +201,13 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
     throw Object.assign(error, { counts: { ...counts, admitted: 0 }, notices });
   }
   const sealSeed = captureSeedBounds && randomSeeds?.mode === "per-run";
-  const permutations = includeBurn || previewNames && naming && !pendingNames || sealSeed && randomSeeds.varying
+  const scaling = inputScalingEnabled(inputScaling) && target.graph && target.schema ? {
+    toggles: inputScaling, dims: target.inputDims ?? new Map(), schema: target.schema,
+    roots: [findProducingOutputNode(target.graph, target.filename, target.schema.outputClasses)?.id].filter(Boolean),
+  } : null;
+  if (scaling && !scaling.roots.length) scaling.roots = outputNodeIndex(target.graph, target.schema.outputClasses);
+  const scalingPreview = scaling && resourceIdentities;
+  const permutations = scalingPreview || includeBurn || previewNames && naming && !pendingNames || sealSeed && randomSeeds.varying
     ? generatePermutations(ranges, values, plan.payload.imageParams, options) : null;
   if (previewNames && naming && !pendingNames) for (const permutation of permutations) {
     try { notices.push(...variationOutputName(naming, { ...plan.payload, ranges }, permutation, values, aliases, parameters, options).notices); }
@@ -188,12 +219,14 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
     ? permutations.reduce((bounds, job) => intersectSeedBounds(bounds, randomSeeds.afterEdits(job)?.bounds), null)
     : randomSeeds.afterEdits()?.bounds;
   return { count, plan, compiled, notices, counts, randomSeeds, seedBounds,
+    ...(scaling ? { inputScaling: scaling } : {}),
+    ...(scalingPreview ? { scalingPreview: previewInputScaling(target.graph, parameters, permutations, ranges, scaling) } : {}),
     ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit, randomSeeds, parameters, ranges, kernel.axes) } : {}) };
 }
 
 // Fold one target to reply/admission facts only. Neither the catalogue nor a
 // compiled plan crosses this boundary.
-export function foldCohortTarget(target, index, { cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE, previewNames = includeBurn, captureSeedBounds }) {
+export function foldCohortTarget(target, index, { cohortMode, recipe, destination, includeBurn = false, burnGroupLimit = MAX_JOBS_PER_IMAGE, previewNames = includeBurn, captureSeedBounds, inputScaling }) {
   const identity = { index, source: target.host, name: target.filename };
   const withTarget = problem => problemFrom({ problem }, { target: identity });
   const seedEvidence = includeBurn && target.catalogue ? { seedOverridden: hasSeedOverride(recipe, target.catalogue) } : {};
@@ -209,9 +242,10 @@ export function foldCohortTarget(target, index, { cohortMode, recipe, destinatio
       const entry = Object.values(bound).map(rows => rows[id]).find(Boolean);
       if (!entry?.values.enabled) throw problemError(variationProblem("destination-value", { phase: "destination", destination: destination?.source ?? "destination", parameter: { id, label: entry?.metadata.label ?? id }, value: conflict.current, numbers: { options: conflict.choices?.length ?? 0 } }));
     }
-    const { count, counts, notices, burn, seedBounds } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit, previewNames, captureSeedBounds: !!captureSeedBounds });
+    const { count, counts, notices, burn, seedBounds, scalingPreview } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit, previewNames, captureSeedBounds: !!captureSeedBounds, inputScaling });
     if (seedBounds) captureSeedBounds(seedBounds);
-    return { index, count, problem: null, counts, notices: notices.map(withTarget), ...seedEvidence, ...(burn ? { burn } : {}) };
+    return { index, count, problem: null, counts, notices: notices.map(withTarget), ...seedEvidence, ...(burn ? { burn } : {}),
+      ...(scalingPreview ? { inputScaling: scalingPreview } : {}) };
   } catch (error) {
     const problem = problemFrom(Object.assign(error, { code: error.problem?.code ?? error.code ?? (/work budget/.test(error.message) ? "work-budget" : "invalid-plan") }), {
       phase: "plan", destination: destination?.source ?? target.host, target: identity, ...(error.count !== undefined ? { numbers: { count: error.count } } : {}) });

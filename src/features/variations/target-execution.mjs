@@ -9,9 +9,10 @@ import { admitResourceTransfer } from "./compile.mjs";
 import { imageIdentity } from "./recipe-model.mjs";
 import { backendProblem, problemFrom } from "./problems.mjs";
 import { sha256 } from "../../cache.mjs";
+import { inputScalingClasses, inputScalingEnabled } from "./graph-edits.mjs";
 
 export function makeTargetExecution(app, { executeTarget, canonical, digest, reject, current, currentDestination,
-  archivedTarget, descriptorOf, collect, throwInspection }) {
+  archivedTarget, archivedDimensions, descriptorOf, collect, throwInspection }) {
   const store = app.store, locks = new Map();
   const locked = async (key, operation) => {
     const previous = locks.get(key), done = Promise.withResolvers();
@@ -88,7 +89,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         use(expected.id, p, expected);
       }
 
-      const receipts = new Map(), localByHash = new Map();
+      const receipts = new Map(), localByHash = new Map(), inputDims = new Map(), dimsByHash = new Map();
       for (const [resourceId, { resource, parameters: involved }] of resources) {
         let named = null;
         if (resource.root && resource.host === destination.source) {
@@ -147,6 +148,12 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         const receipt = await (reuseKey === null ? deliver() : locked(canonical([id, reuseKey]), deliver));
         receipts.set(resourceId, receipt);
         if (!localByHash.has(resource.hash)) localByHash.set(resource.hash, receipt);
+        if (inputScalingEnabled(document.inputScaling)) {
+          if (!dimsByHash.has(resource.hash)) {
+            dimsByHash.set(resource.hash, await archivedDimensions(resource.hash));
+          }
+          inputDims.set(receipt.value, dimsByHash.get(resource.hash));
+        }
       }
 
       const graph = cloneJsonValue(saved.graph), bindings = [];
@@ -163,9 +170,9 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         const choices = imageBindings.get(pid);
         if (!choices.has(receipt.value)) choices.set(receipt.value, { resourceId, hash: receipt.hash });
       }
-      const inspection = throwInspection(await inspectSource(app, destination.source, target.filename, { origin: destination, graphHash: saved.hash }, { graph, hash: saved.hash }));
-      const { plan, randomSeeds, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename) },
-        cohortMode: row.cohort_mode, recipe: document.recipe, destination, resourceValues });
+      const inspection = throwInspection(await inspectSource(app, destination.source, target.filename, { origin: destination, graphHash: saved.hash }, { graph, hash: saved.hash }, inputScalingClasses(document.inputScaling)));
+      const { plan, randomSeeds, inputScaling, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename), inputDims },
+        cohortMode: row.cohort_mode, recipe: document.recipe, destination, resourceValues, inputScaling: document.inputScaling });
       if (count !== actual) throw reject("history-count", { ...where, numbers: { expected: count, actual } }, 409);
       const body = { id: target.id, host: target.host, filename: target.filename, ...plan.payload, context: inspection.context,
         acknowledgement: { version: 2, runId: id, requestId } };
@@ -176,6 +183,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
       const expectedExecution = plan.operations.filter(op => op.disposition !== "absent-relative-numeric");
       const response = await executeTarget({ body, inspection: () => inspection, journal: {
         randomSeeds,
+        inputScaling,
         runSeed: document.randomSeed,
         async beforeSends(proof) {
           if (proof.total !== count || !sameJsonValue(proof.operations, expectedExecution)) throw integrity();
@@ -191,7 +199,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
           const request = { ...base, planHash, jobIndex, changes: perm, ...(randomSeed === undefined ? {} : { randomSeed }) };
           store.variationLogSkipJob(id, index, `job-${jobIndex}`, canonical(request), await digest(request), canonical({ sent: false, problem }), leaseId);
         },
-        submit(job, { index: jobIndex, perm, applied, selections, naming, outputNames, randomSeed }) {
+        submit(job, { index: jobIndex, perm, applied, selections, naming, outputNames, randomSeed, inputScaling }) {
           const effectId = `job-${jobIndex}`, proof = { index: jobIndex, applied, selections, naming };
           let claimed = false, sent = false;
           const request = submitPrompt(inspection.backing, job, {
@@ -200,7 +208,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
               const imageChanges = Object.fromEntries([...imageBindings].filter(([pid]) => Object.hasOwn(perm, pid)).map(([pid, choices]) => [pid, choices.get(perm[pid])]));
               const requestHash = await sha256(new TextEncoder().encode(body));
               await prepare(effectId, "permutation", { ...base, planHash, jobIndex, changes: perm, imageChanges, bindings, outputNames, proof,
-                ...(randomSeed === undefined ? {} : { randomSeed }) }, leaseId, requestHash);
+                ...(randomSeed === undefined ? {} : { randomSeed }), ...(inputScaling ? { inputScaling } : {}) }, leaseId, requestHash);
               requireCurrent(); claim(effectId); claimed = true;
             },
             onSent() { sent = true; store.variationLogEffectSent(id, index, effectId); },

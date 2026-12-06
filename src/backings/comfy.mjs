@@ -455,7 +455,7 @@ function inputSchema(input, prefix, budget, depth = 0) {
   return schema;
 }
 
-export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, signal, graph } = {}) {
+export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, signal, graph, checkInstalled = [] } = {}) {
   // Cache the backend catalogue, not the success/failure of one consumer's
   // expansion. Only that graph's class definitions spend its schema budget.
   const classes = graph === undefined ? null : [...new Set(Object.values(graph).map(node => String(node?.class_type ?? "")))].sort();
@@ -479,10 +479,13 @@ export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, sig
     if (c.raw) cache.set(addr, c);
   }
   // Retain only the latest view, so graph changes cannot grow a scope cache.
-  if (c.scope === scope) return c.view;
-  const out = objectInfoView(c.raw, classes, c.error);
-  c.scope = scope; c.view = out;
-  return out;
+  if (c.scope !== scope) {
+    c.view = objectInfoView(c.raw, classes, c.error);
+    c.scope = scope;
+  }
+  // Optional synthetic classes are capability checks, not graph requirements.
+  return checkInstalled.length && c.view.installed ? { ...c.view,
+    installed: new Set([...c.view.installed, ...checkInstalled.filter(type => Object.hasOwn(c.raw, type))]) } : c.view;
 }
 
 // Pure normalization of one raw catalogue for the given class scope (null: all).

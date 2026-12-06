@@ -1,7 +1,7 @@
 // One engine owner for captured configurations, archive membership and durable
 // outbound-effect claims. SQL and byte storage remain injected capabilities.
 import { sha256 } from "../../cache.mjs";
-import { metaFromBytes } from "../../extractor.mjs";
+import { imageDims, metaFromBytes } from "../../extractor.mjs";
 import { validEntryName } from "../../backings/index.mjs";
 import { validOrigin, sameOrigin, sourceOrigin, validContext } from "../../source-origin.mjs";
 import { cloneJsonValue, parseExactJson, stringifyExactJson, resourceReference, parameterCurrent } from "../../parameters.mjs";
@@ -19,10 +19,18 @@ import { inspectSource, projectInspection, missingRecallDeclaration, projectLoca
 import { inspectDestination, inspectDestinationGraph } from "./destination.mjs";
 import { readImage } from "./folder-images.mjs";
 import { problemFrom, variationProblem, problemError } from "./problems.mjs";
+import { inputScalingClasses, inputScalingEnabled } from "./graph-edits.mjs";
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const reject = (code, context, status = 400) => Object.assign(problemError(variationProblem(code, { phase: "saved Run", ...context })), { status });
 const targetContext = target => ({ name: target?.filename, source: target?.host });
+function captureInputScaling(value) {
+  if (value === undefined) return undefined; // Old clients and saved runs.
+  if (!value || typeof value.down !== "boolean" || typeof value.up !== "boolean" || Object.keys(value).length !== 2) {
+    throw reject("history-request", { field: "inputScaling", detail: "Expected down and up booleans" });
+  }
+  return { down: value.down, up: value.up };
+}
 const countingFailure = (target, index, error) => ({ host: target?.host, filename: target?.filename,
   problem: problemFrom(error, { target: { ...targetContext(target), index }, phase: "counting" }) });
 const data = value => parseExactJson(value);
@@ -118,6 +126,14 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
     return ref;
   };
   const descriptorOf = ref => ({ ...data(ref.sealed_descriptor_json ?? ref.descriptor_json), hash: ref.hash });
+  // Archived-only legacy/native bytes may have no ordinary Ingest record.
+  // A dimension lookup is advisory; required archive reads still fail normally.
+  const archivedDimensions = async hash => {
+    const content = store.contentGet(hash);
+    if (content?.width && content?.height) return content;
+    try { return imageDims(await app.archive.read(hash)); }
+    catch { return null; }
+  };
   const logReference = target => {
     const origin = data(target.origin_json);
     return { id: target.target_id, host: target.source, filename: target.filename,
@@ -236,7 +252,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
     for (const hash of hashes) await app.archive.collect(hash, () => store.variationAssetRefs(hash) > 0, () => store.variationForgetAsset(hash));
   };
   const runTarget = makeTargetExecution(app, { executeTarget, canonical, digest, reject, current, currentDestination,
-    archivedTarget, descriptorOf, collect, throwInspection });
+    archivedTarget, archivedDimensions, descriptorOf, collect, throwInspection });
   const staleStream = id => reject("history-admission", { runId: id, detail: "This Run is closed or interrupted; it cannot be resumed" }, 409);
   const sealedTarget = (id, index, manifestDigest) => store.variationLogTarget(id, index, manifestDigest);
   const driveTarget = ({ id, index, manifestDigest, destination }, beforeSends, sendsDone) => {
@@ -273,10 +289,21 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
            body.cohortMode === "single" && body.targets.length !== 1 || !Array.isArray(body.resources)) throw reject("history-request", { operation: "calculate", field: "cohortMode/targets/resources", detail: "Invalid cohort plan" });
       if (body.destination && (!validOrigin(body.destination) || body.destination.kind !== "comfy")) throw reject("destination-invalid", { destination: body.destination?.source });
       const recipe = decodeHistoryRecipe({ format: 1, recipe: body.recipe });
+      const inputScaling = captureInputScaling(body.inputScaling), scaling = inputScalingEnabled(inputScaling);
+      const archiveDims = async hash => scaling ? await archivedDimensions(hash) : null;
       const resources = await Promise.all(body.resources.map(async descriptor => {
-        if (descriptor.kind === "upload") return { ...descriptor, hash: /^[a-f0-9]{64}$/.test(descriptor.hash) ? descriptor.hash : null };
-         if (descriptor.kind === "archive") return { ...descriptor, hash: member(descriptor.runId, descriptor.resourceId, descriptor.leaseId, true).hash };
-        if (descriptor.kind === "server-path") return targetPool.run(async () => ({ ...descriptor, hash: await sha256((await readImage(descriptor.path)).bytes) }), signal);
+        if (descriptor.kind === "upload") {
+          const hash = /^[a-f0-9]{64}$/.test(descriptor.hash) ? descriptor.hash : null;
+          return { ...descriptor, hash, dims: scaling ? store.contentGet(hash) ?? descriptor.dims : null };
+        }
+        if (descriptor.kind === "archive") return targetPool.run(async () => {
+          const { hash } = member(descriptor.runId, descriptor.resourceId, descriptor.leaseId, true);
+          return { ...descriptor, hash, dims: await archiveDims(hash) };
+        }, signal);
+        if (descriptor.kind === "server-path") return targetPool.run(async () => {
+          const { bytes } = await readImage(descriptor.path);
+          return { ...descriptor, hash: await sha256(bytes), dims: scaling ? imageDims(bytes) : null };
+        }, signal);
         if (descriptor.kind === "pexels") {
           if (!validImageSet([descriptor])) throw reject("history-request", { field: descriptor.id, detail: "Invalid photo reference" });
           return { ...descriptor, hash: null };
@@ -285,9 +312,10 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
         const target = referenceTarget(descriptor, body.targets); current(target);
         // Preview is address-only. Selected remote bytes are acquired by prepare,
         // not by every count recomputation. Exact same-byte dedupe follows sealing.
-        return { ...descriptor, host: target.host, hash: null };
+        const hash = scaling ? store.entryGet(target.host, descriptor.name, descriptor.root)?.hash : null;
+        return { ...descriptor, host: target.host, hash: null, dims: hash ? store.contentGet(hash) : null };
       }));
-      const options = { cohortMode: body.cohortMode, recipe, destination: body.destination, includeBurn: true };
+      const options = { cohortMode: body.cohortMode, recipe, destination: body.destination, includeBurn: true, inputScaling };
       const countTarget = async (index) => {
         const target = body.targets[index];
         let counted;
@@ -306,23 +334,26 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           const r = throwInspection(await inspectSource(app, target.host, target.filename, target.context ?? { origin: target.origin }, archived));
           signal?.throwIfAborted();
           const { catalogue, schema } = throwInspection(await inspectDestinationGraph(app, { graph: r.graph, hash: r.context.graphHash, name: target.filename,
-            original: projectInspection(r, target.filename), originContext: r.context, destination: body.destination }));
+            original: projectInspection(r, target.filename), originContext: r.context, destination: body.destination, checkInstalled: inputScalingClasses(inputScaling) }));
           signal?.throwIfAborted();
-          const graphResources = {}, targetResources = [...resources, { id: `target-${index}`, host: target.host, root: "output", name: target.filename, hash: r.context.graphHash }];
+          const targetDims = scaling ? archived ? imageDims(archived.bytes) : store.contentGet(r.context.graphHash) : null;
+          const graphResources = {}, targetResources = [...resources, { id: `target-${index}`, host: target.host, root: "output", name: target.filename, hash: r.context.graphHash, dims: targetDims }];
           for (const parameter of catalogue.parameters.filter(p => p.kind === "image")) {
             const value = parameterCurrent(parameter), ref = resourceReference(value);
             if (!ref) throw reject("history-resource", { target: targetContext(target), parameter, resource: String(value), detail: "original image reference unavailable; choose a valid replacement or repair the original workflow" }, 409);
             const resourceId = `graph-${index}-${Object.keys(graphResources).length}`;
-            let hash;
+            let hash, dims;
             if (target.historyRef) {
               hash = recalledBinding(target.historyRef, archived, parameter, value).hash;
+              dims = await archiveDims(hash);
             } else {
               const read = await app.ingest.ensure(target.host, ref.name, ref.root, { priority: "high" });
               signal?.throwIfAborted();
               if (read.status !== 200) throw reject("history-read", { target: targetContext(target), parameter, resource: ref.name, root: ref.root, numbers: { status: read.status }, detail: "declared graph input unavailable" }, read.status);
               hash = read.hash;
+              if (scaling) dims = store.contentGet(hash) ?? imageDims(read.bytes);
             }
-            targetResources.push({ id: resourceId, ...ref, value, host: target.host, hash }); graphResources[parameter.id] = resourceId;
+            targetResources.push({ id: resourceId, ...ref, value, host: target.host, hash, dims }); graphResources[parameter.id] = resourceId;
           }
           current(target); if (body.destination) currentDestination(body.destination);
           counted = countingTarget({ ...target, graph: r.graph, catalogue, schema, graphResources }, recipe, targetResources, body.destination, index);
@@ -351,7 +382,8 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
     begin(body) {
       if (!body || body.format !== 1 || !historyId(body.runId) || !["single", "bulk"].includes(body.cohortMode) ||
         !Array.isArray(body.targets) || !body.targets.length || body.cohortMode === "single" && body.targets.length !== 1 || !Array.isArray(body.resources)) throw reject("history-request", { runId: body?.runId, field: "format/cohortMode/targets/resources", detail: `Invalid history capture; format ${body?.format}, expected 1` });
-      for (const key of Object.keys(body)) if (!["runId", "format", "cohortMode", "targets", "recipe", "resources", "destination"].includes(key)) throw reject("history-request", { runId: body.runId, field: key, detail: "Unknown history capture field" });
+      for (const key of Object.keys(body)) if (!["runId", "format", "cohortMode", "targets", "recipe", "resources", "destination", "inputScaling"].includes(key)) throw reject("history-request", { runId: body.runId, field: key, detail: "Unknown history capture field" });
+      const inputScaling = captureInputScaling(body.inputScaling);
       if (body.destination !== undefined && (!validOrigin(body.destination) || body.destination.kind !== "comfy")) throw reject("destination-invalid", { destination: body.destination?.source });
       const recipe = decodeHistoryRecipe({ format: 1, recipe: body.recipe });
       const resources = cloneJsonValue(body.resources), ids = new Set();
@@ -371,7 +403,8 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
         if (target.context && (!validContext(target.context) || !sameOrigin(target.context.origin, target.origin))) throw reject("history-request", { runId: body.runId, target: targetContext(target), field: target.id, detail: "Invalid captured target context" });
         if (target.historyRef) recalledMembership(target);
       }
-      const document = { format: 1, cohortMode: body.cohortMode, recipe, resources, ...(body.destination ? { destination: cloneJsonValue(body.destination) } : {}) };
+      const document = { format: 1, cohortMode: body.cohortMode, recipe, resources,
+        ...(body.destination ? { destination: cloneJsonValue(body.destination) } : {}), ...(inputScaling ? { inputScaling } : {}) };
       return store.variationLogBegin({ id: body.runId, format: 1, recipeJson: canonical(document), cohortMode: body.cohortMode,
         destinationJson: body.destination ? canonical(body.destination) : null,
         targets: targets.map(t => ({ targetId: t.id, source: t.host, name: t.filename, originJson: canonical(t.origin),
@@ -388,9 +421,10 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
         submission: { sent: summary.effects.sent, total: row.total_count },
         snapshotHash: row.manifest_digest ?? row.snapshot_hash ?? null, summary, ...raw,
         effects: effects.map(e => {
-          const randomSeed = raw.recipe?.seed?.root?.values.mode === "per-job" && e.kind === "permutation" ? data(e.request_json)?.randomSeed : undefined;
+          const job = e.kind === "permutation" ? data(e.request_json) : null;
+          const randomSeed = raw.recipe?.seed?.root?.values.mode === "per-job" ? job?.randomSeed : undefined;
           return { id: e.effect_id, kind: e.kind, state: e.state, result: e.result_json ? data(e.result_json) : null,
-            ...(randomSeed === undefined ? {} : { randomSeed }) };
+            ...(randomSeed === undefined ? {} : { randomSeed }), ...(job?.inputScaling ? { inputScaling: job.inputScaling } : {}) };
         }),
         admission: refs ? (row.admitted_total === null ? null : refs.map(t => data(t.evidence_json))) : admission?.result_json ? data(admission.result_json).targets : null,
         targets: refs ? refs.map(logReference) : snapshot?.targets ?? data(row.targets_json),
@@ -423,6 +457,8 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           context: data(ref.context_json), historyRef: data(ref.contract_json) };
       };
       try {
+        const scaling = inputScalingEnabled(raw.inputScaling);
+        const inputDimsByResource = new Map();
         // Resolve recipe-wide memberships before admitting any target. Keep
         // only descriptors and verified hashes between shared pool slots.
         const resources = [];
@@ -434,7 +470,10 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           const ref = store.variationResource(id, descriptor.id);
           if (!ref || ref.descriptor_json !== canonical(descriptor)) throw reject("history-integrity", { runId: id, resource: descriptor.name }, 409);
           // A retried unsealed capture keeps its first attached bytes and provenance.
-          if (ref.hash) return descriptorOf(ref);
+          if (ref.hash) {
+            if (scaling) inputDimsByResource.set(descriptor.id, await archivedDimensions(ref.hash));
+            return descriptorOf(ref);
+          }
           let bytes, provenance = descriptor;
           if (descriptor.kind === "upload") throw reject("history-resource", { runId: id, resource: descriptor.name, detail: `browser bytes not archived (${archiveCounts(id).saved}/${archiveCounts(id).total} resources saved); keep the browser file and editor open to retry capture` }, 409);
           if (descriptor.kind === "archive") {
@@ -454,10 +493,12 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
             bytes = read.bytes; provenance = { ...descriptor, host: source.host };
           }
           const { hash } = await attach(id, descriptor.id, bytes, canonical(provenance));
+          if (scaling) inputDimsByResource.set(descriptor.id, imageDims(bytes));
           return { ...provenance, hash };
         }, signal));
+        const countResources = scaling ? resources.map(resource => ({ ...resource, dims: inputDimsByResource.get(resource.id) })) : resources;
         const seedBounds = [];
-        const options = { cohortMode: row.cohort_mode, recipe: raw.recipe, destination: data(row.destination_json) };
+        const options = { cohortMode: row.cohort_mode, recipe: raw.recipe, destination: data(row.destination_json), inputScaling: raw.inputScaling };
         const count = async index => {
           const target = captureTarget(index), destination = options.destination ?? target.origin;
           let contentHash = null, resourceId = null, graphHash = null, contextJson, evidence;
@@ -484,8 +525,9 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
           const r = throwInspection(await inspectSource(app, target.host, target.filename, { origin: target.origin, graphHash: hash }, { graph, hash }));
           contextJson = canonical(r.context);
           const { catalogue, schema } = throwInspection(await inspectDestinationGraph(app, { graph, hash, name: target.filename,
-            original: projectInspection(r, target.filename), originContext: r.context, destination }));
-          const graphResources = {}, targetResources = [...resources, { ...targetResource, hash }];
+            original: projectInspection(r, target.filename), originContext: r.context, destination, checkInstalled: inputScalingClasses(raw.inputScaling) }));
+          const graphResources = {}, targetResources = [...countResources,
+            { ...targetResource, hash, dims: scaling ? imageDims(bytes) : null }];
           for (const p of catalogue.parameters.filter(p => p.kind === "image")) {
             const reference = resourceReference(parameterCurrent(p));
             if (!reference) throw reject("history-resource", { runId: id, target: targetContext(target), parameter: p, resource: String(parameterCurrent(p)), detail: "original image reference unavailable; choose a valid replacement or repair the original workflow" }, 409);
@@ -501,7 +543,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
               original = read.bytes;
             }
             const archived = await attach(id, descriptor.id, original);
-            targetResources.push({ ...descriptor, hash: archived.hash }); graphResources[p.id] = descriptor.id;
+            targetResources.push({ ...descriptor, hash: archived.hash, dims: scaling ? imageDims(original) : null }); graphResources[p.id] = descriptor.id;
             bindings.push({ parameterId: p.id, nodeId: p.nodeIds[0], input: p.key, resourceId: descriptor.id,
               hash: archived.hash, root: reference.root, value: descriptor.value });
           }
@@ -655,7 +697,10 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
         await streams.get(id)?.drain();
         const capture = pending.get(`prepare-${id}`)?.task;
         if (capture) await Promise.allSettled([capture]);
-        return logOutcome(writable(id), error);
+        const row = writable(id), status = logOutcome(row, error);
+        // Only the bounded aggregate leaves Finish. Inspect reads job details on demand.
+        return inputScalingEnabled(captured(row)?.inputScaling)
+          ? { ...status, inputScaling: { skipped: store.variationInputScalingSkips(id) } } : status;
       } finally { closing.delete(id); }
     }); },
   };

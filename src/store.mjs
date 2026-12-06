@@ -427,6 +427,9 @@ const STATEMENTS = {
       COUNT(CASE WHEN state = 'partial' THEN 1 END) AS partial,
       COUNT(CASE WHEN state IN ('started','uncertain','unknown') THEN 1 END) AS unknown,
       COUNT(CASE WHEN sent OR state IN ('started','confirmed','partial','uncertain','unknown') THEN 1 END) AS attempted FROM jobs`])),
+  variationInputScalingSkips: `SELECT skip.value ->> '$.reason' AS reason, COUNT(*) AS count
+    FROM variation_effect e JOIN json_each(e.request_json, '$.inputScaling.skips') skip
+    WHERE e.run_id = ? AND e.kind = 'permutation' GROUP BY reason`,
   variationList: `WITH legacy_page AS (
     SELECT r.id,r.created_at,r.format,r.summary_json,r.capture_state,r.outcome,r.planned_count,r.submitted_count,r.total_count,r.updated_at,
     CASE WHEN l.run_id IS NOT NULL THEN l.destination_json WHEN json_valid(r.recipe_json) THEN r.recipe_json -> '$.destination' END AS destination_json,
@@ -688,6 +691,9 @@ export class Store {
   variationEffectCounts(id, total, targetIndex = null) {
     const { attempted, ...counts } = targetIndex === null ? this.#q.variationEffectCounts.get(id) : this.#q.variationTargetEffectCounts.get(id, targetIndex);
     return { ...counts, unsent: Number.isSafeInteger(total) ? Math.max(0, total - attempted) : null };
+  }
+  variationInputScalingSkips(id) {
+    return Object.fromEntries(this.#q.variationInputScalingSkips.all(id).map(({ reason, count }) => [reason, count]));
   }
   #convertLegacyVariations() {
     let after = 0, converted = 0, unconvertible = 0;

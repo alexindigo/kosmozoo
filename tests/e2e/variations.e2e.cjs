@@ -53,6 +53,9 @@ async function main() {
     await cdp.goto(ENGINE);
     await cdp.poll(`(async () => ${KZ}.state.images.length > 0)()`);
     await cdp.poll(`!!document.querySelector('.card[data-idx="0"]')`);
+    await attempt('input scaling controls and destination persistence', async () => {
+      await require('./variations-input-scaling.cjs')({ ENGINE, KZ, check });
+    });
     await require('./image-picker-idle.cjs')({ cdp, check });
 
     // --- wand button appears on cards ---

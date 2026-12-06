@@ -26,6 +26,7 @@ import { VariationDiscardConfirmation } from "./VariationDiscardConfirmation.js"
 import { ImageSetPanel } from "./ImageSetPanel.js";
 import { SingleLineText } from "../../components/SingleLineText.js";
 import { Checkbox } from "../../components/Checkbox.js";
+import { INPUT_SCALING_LABELS } from "./input-scaling.js";
 import { IconButton } from "../../components/IconButton.js";
 import { TextField } from "../../components/TextField.js";
 import { ParameterRow } from "./ParameterRow.js";
@@ -636,17 +637,31 @@ function ModalBody(props) {
                destinationConflict={read(editor.destinationConflictStatus)} onAutoResolve={() => editor.autoResolveConflicts()}
                problems={[...(read(editor.problems)), ...(tally().notices ?? []), ...(tally().naming?.notices ?? []), ...(destinationProblem() ? [destinationProblem()] : [])]} />
             <div class="vz-run-slot">
-              <Show when={!unavailable()}><Show when={!running()} fallback={
-                <>
-                  <div class="vz-submitting" role="status" aria-live="polite">
-                    <span class="vz-submit-spinner" aria-hidden="true" />
-                    <SingleLineText value={`Submitting ${read(editor.submission)?.sent ?? "--"} / ${read(editor.submission)?.total ?? "--"}`} />
-                  </div>
+              <div class="vz-run-options">
+                <div class="vz-submission-slot">
+                  <Show when={!unavailable() && running()}>
+                    <div class="vz-submitting" role="status" aria-live="polite">
+                      <span class="vz-submit-spinner" aria-hidden="true" />
+                      <SingleLineText value={`Submitting ${read(editor.submission)?.sent ?? "--"} / ${read(editor.submission)?.total ?? "--"}`} />
+                    </div>
+                  </Show>
+                </div>
+                <div class="vz-input-scaling" role="group" aria-label="Input scaling">
+                  <For each={Object.entries(INPUT_SCALING_LABELS)}>{([direction, label]) =>
+                    <label><Checkbox size="option" checked={read(editor.inputScaling)[direction]}
+                      disabled={!!decision()} onChange={enabled => editor.setInputScaling(direction, enabled)} />
+                      <SingleLineText value={label} />
+                    </label>
+                  }</For>
+                </div>
+              </div>
+              <div class="vz-run-action">
+                <Show when={!unavailable()}><Show when={!running()} fallback={
                   <button class="vz-cancel-run" type="button" disabled={!read(editor.canCancelRun)} onClick={() => editor.cancelRun()}>Cancel Run</button>
-                </>
-              }>
-                 <button class="vz-run" disabled={!!destinationProblem() || !read(editor.canRun)} onClick={() => store.handles.invoke("variations.run")}><SingleLineText value="Run" /></button>
-              </Show></Show>
+                }>
+                  <button class="vz-run" disabled={!!destinationProblem() || !read(editor.canRun)} onClick={() => store.handles.invoke("variations.run")}><SingleLineText value="Run" /></button>
+                </Show></Show>
+              </div>
             </div>
           </div>
         </div></div>

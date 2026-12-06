@@ -48,7 +48,7 @@ export function outputNamingTargets(graph, filename, producingId, outputClasses)
       leafOnly: filename.includes("/") };
   });
 }
-export async function inspectSource(app, collection, name, expected = null, archived = null) {
+export async function inspectSource(app, collection, name, expected = null, archived = null, checkInstalled = []) {
   const failure = (code, error, status, context = {}) => ({ error, status, problem: variationProblem(code, { phase: "inspection", target: { source: collection, name }, source: collection, ...context }) });
   if (!app.backings.accepting()) return failure("source-stopping", "Sources are stopping; no new operation was admitted", 503);
   const token = app.backings.capture(collection), addr = token?.address;
@@ -66,7 +66,7 @@ export async function inspectSource(app, collection, name, expected = null, arch
   if (!graph) return failure("workflow-missing", "no embedded ComfyUI graph", 422);
   try { stringifyExactJson(graph); }
   catch (error) { return failure("workflow-inexact", `Embedded graph cannot be represented exactly: ${error.message}`, 422, { detail: error.message }); }
-  const { types, enums, outputClasses, dynamicCombos, declarations, outputs, installed, schemaError, schemaIssue, schemaWarnings } = await backing.objectInfo({ graph });
+  const { types, enums, outputClasses, dynamicCombos, declarations, outputs, installed, schemaError, schemaIssue, schemaWarnings } = await backing.objectInfo({ graph, checkInstalled });
   if (!app.backings.isCurrent(token)) return failure("inspection-retired", "source changed during inspection", 409);
   // Known only with a successful catalogue; unavailable knowledge is never "missing".
   const missing = installed ? [...new Set(Object.values(graph).map(node => String(node?.class_type ?? "")))].filter(type => !installed.has(type)).sort() : null;

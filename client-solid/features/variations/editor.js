@@ -16,6 +16,7 @@ import { composeRotation, rotatedName } from "./image-rotate.js";
 import { connectionPresentation, connectionProblem } from "./field-filter.js";
 import { estimateGenerationTime, knownGenerationTime } from "./time-estimate.js";
 import { observeSubmission } from "./submission-progress.js";
+import { INPUT_SCALING_KEY, INPUT_SCALING_LABELS, readInputScaling, writeInputScaling, summarizeInputScalingSkips } from "./input-scaling.js";
 import { planPresentation } from "./plan-presentation.js";
 import { burnGroups, burnSummary, burnTooltip, compareBurnRisk } from "./burn-risk.js";
 import { stepWarning } from "./step-warning.js";
@@ -76,6 +77,13 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   // Where the Run executes, chosen independently of the targets' sources. Its
   // catalogue's conflicts are readonly facts; until it is inspected Run waits.
   let destination = validOrigin(initialDestination) ? freeze(snapshotDraft(initialDestination)) : null;
+  const scalingSource = () => destination?.source ?? capturedTargets[0]?.origin?.source;
+  const scalingStorage = () => services.inputScalingStorage ?? globalThis.localStorage;
+  // Keep successful edits for this editor even where the browser denies storage.
+  const scalingEdits = new Map();
+  const scalingRaw = () => { try { return scalingStorage()?.getItem(INPUT_SCALING_KEY) ?? null; } catch { return null; } };
+  const scalingForSource = () => scalingEdits.get(scalingSource()) ?? readInputScaling(scalingRaw(), scalingSource());
+  let inputScaling = scalingForSource();
   let conflicts = {}, unchecked = [], destinationPending = !!destination;
   // A failed catalogue request is a state with a way out, never a silent wait.
   let catalogueError = null;
@@ -431,6 +439,11 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   const compatible = ticket => owns(ticket) && ticket.editRevision === recipe.revision() && !deciding && ticket.targets.every(originCurrent);
   const canClose = ticket => compatible(ticket) && ticket.closeGeneration === closeGeneration && acceptedRevision === ticket.editRevision;
   const publish = value => { result = Object.freeze(value); notify(); };
+  const clearScalingResult = () => {
+    if (!result || !Object.hasOwn(result, "inputScalingNotice")) return;
+    const { inputScalingNotice, ...previous } = result;
+    result = Object.freeze(previous);
+  };
 
   const planInput = () => {
     const snapshot = captureRows(), encoded = encodeHistoryRecipe(snapshot, previewId), bindings = new Map(), rows = new Map();
@@ -451,7 +464,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     const targets = selectedTargets.map(target => ({ id: target.id, host: target.host, filename: target.filename, origin: target.origin,
       ...(catalogues.get(target.id)?.context ?? target.context ? { context: catalogues.get(target.id)?.context ?? target.context } : {}),
       ...(target.historyRef ? { historyRef: target.historyRef } : {}) }));
-    return { input: { targets, cohortMode: batch ? "bulk" : "single", recipe: encoded.recipe, resources, ...(destination ? { destination } : {}) }, bindings, rows };
+    return { input: { targets, cohortMode: batch ? "bulk" : "single", recipe: encoded.recipe, resources, inputScaling, ...(destination ? { destination } : {}) }, bindings, rows };
   };
   function reconcilePlan() {
     if (!services.plan || !catalogueReady || destinationPending || catalogueError !== null || running) return;
@@ -513,6 +526,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     // Reference discovery is address-only; byte dedupe becomes exact at sealing.
     const warnings = burnProjection();
     return { ...preview, ...presentation, ...(warnings?.summary ? { burn: warnings.summary } : {}),
+      inputScalingNotice: summarizeInputScalingSkips(presentation.admitted.map(target => target.inputScaling?.skipped)),
       ...(warnings?.stepWarning ? { stepWarning: warnings.stepWarning } : {}), exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
       timeEstimate: estimateGenerationTime(n > 0 ? 1 : null, times) };
   };
@@ -541,11 +555,29 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     clearProblem: key => problems.clear(key),
     canRun,
     destination: () => destination,
+    inputScaling: () => inputScaling,
+    setInputScaling(direction, enabled) {
+      const source = scalingSource();
+      if (!alive || deciding || !source || !Object.hasOwn(INPUT_SCALING_LABELS, direction) || typeof enabled !== "boolean" || inputScaling[direction] === enabled) return false;
+      inputScaling = Object.freeze({ ...inputScaling, [direction]: enabled });
+      clearScalingResult();
+      try {
+        const storage = scalingStorage();
+        if (storage) {
+          storage.setItem(INPUT_SCALING_KEY, writeInputScaling(storage.getItem(INPUT_SCALING_KEY), source, inputScaling));
+          scalingEdits.delete(source);
+        } else scalingEdits.set(source, inputScaling);
+      }
+      catch { scalingEdits.set(source, inputScaling); }
+      notify(); return true;
+    },
     setDestination(origin) {
       if (!alive || deciding || running || !validOrigin(origin) || origin.kind !== "comfy") return false;
       if (sameOrigin(origin, destination)) return false;
       restoreQueuedCohort();
       destination = freeze(snapshotDraft(origin)); conflicts = {}; unchecked = []; destinationPending = true; catalogueError = null;
+      inputScaling = scalingForSource();
+      clearScalingResult();
       problems.clear("catalogue"); problems.clearPrefix("schema:");
       planGeneration++; planKey = null; enginePlan = null; enginePlanPending = true; planController?.abort(); runProblems.clear(); runOutcomes.clear();
       invalidateClose(); notify(); return true;
@@ -1051,7 +1083,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (destinationPending) { publish({ text: `Still checking ${destination.source}; nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (services.plan ? !canRun() : unresolvedConflicts()) { publish({ text: `${services.plan ? withCohort({}).message || "No image has work to submit." : conflictMessage(unresolvedConflicts())} Nothing was sent.`, ok: false, state: "invalid" }); return { status: "invalid" }; }
       invalidateClose();
-      const ticket = Object.freeze({ runId: createRunId(), editRevision: recipe.revision(), closeGeneration, snapshot: freeze(captureRows()), targets: selectedTargets, cohortMode: batch ? "bulk" : "single", destination });
+      const ticket = Object.freeze({ runId: createRunId(), editRevision: recipe.revision(), closeGeneration, snapshot: freeze(captureRows()), targets: selectedTargets, cohortMode: batch ? "bulk" : "single", destination, inputScaling });
       const contexts = new Map([...catalogues].map(([id, catalogue]) => [id, catalogue.context]));
       const checkRun = target => check(ticket, { ...target, ...(ticket.destination ? { origin: ticket.destination, host: ticket.destination.source } : {}) });
       const stopIssuing = () => !owns(ticket) || cancelled || (ticket.destination
@@ -1267,6 +1299,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
                 }
                 outcome = { ...outcome, effectCounts };
               }
+              if (finished?.inputScaling) outcome = { ...outcome, inputScalingNotice: summarizeInputScalingSkips([finished.inputScaling.skipped]) };
               if (finished?.refreshProblem && owns(ticket)) { problems.report("history-refresh", finished.refreshProblem); closable = false; }
             }
            catch (error) {

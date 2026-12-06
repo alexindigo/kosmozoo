@@ -15,6 +15,8 @@ export function runStatus({ preview, result, unavailable, problems = [], destina
     if (!result && preview.uncheckedMessage) current.push({ text: preview.uncheckedMessage, tier: "warning" });
   }
   for (const problem of problemPresentation(problems).problems) current.push({ text: problemText(problem), tier: problemTier(problem) });
+  const inputScalingNotice = result?.inputScalingNotice ?? preview.inputScalingNotice;
+  if (inputScalingNotice) current.push({ text: inputScalingNotice, tier: "warning" });
   const items = byPrecedence(current, item => item.tier).map(({ text, tier }) => ({ text, class: tone(tier) }));
   if (result) {
     if (result.effectCounts) items.push({ text: effectMessage(result.effectCounts), class: result.ok ? "vz-queued vz-ok" : "vz-queued" });

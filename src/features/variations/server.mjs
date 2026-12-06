@@ -372,7 +372,14 @@ export function register(app, historyOptions) {
       const selections = Object.fromEntries(["ranges", "imageParams"].map(channel => [channel,
         [...appliedPlan[channel], ...axes.excluded[channel].filter(id => !Object.hasOwn(perm, id))]]));
       const outputNames = namingWrites.map(nodeId => ({ nodeId, value: mutated[nodeId].inputs.filename_prefix }));
-      return { mutated, applied: appliedPlan, selections, naming, outputNames,
+      // The synthetic routing must not erase proof of an explicit connection
+      // write. Verify the composed graph above, then scale its surviving inputs.
+      const scaled = journal?.inputScaling && mutateGraph(mutated, {}, [], null, { inputScaling: journal.inputScaling });
+      const inputScaling = scaled && {
+        scaled: scaled.inputScaling.insertions.map(({ consumers, ...fact }) => fact),
+        skips: scaled.inputScaling.skips.map(({ image, ...skip }) => ({ ...skip, image: typeof image === "string" ? image : null })),
+      };
+      return { mutated: scaled?.graph ?? mutated, applied: appliedPlan, selections, naming, outputNames, inputScaling,
         randomSeed: seed !== undefined && randomSeeds.mode === "per-job" ? String(seed) : undefined };
     };
     const responses = [];
@@ -396,9 +403,9 @@ export function register(app, historyOptions) {
           await journal?.skip({ index, perm, problem });
           continue;
         }
-        const { mutated, applied, selections, naming, outputNames, randomSeed } = prepared;
+        const { mutated, applied, selections, naming, outputNames, randomSeed, inputScaling } = prepared;
         const job = { prompt: mutated, extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) } };
-        const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames, randomSeed }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
+        const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames, randomSeed, inputScaling }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
         responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
         await request.sent;
       }

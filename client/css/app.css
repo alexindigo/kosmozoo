@@ -935,11 +935,11 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 /* vertical divider */
 .vz-divider { width: 1px; background: var(--foreground-dim); flex: 0 0 auto; }
 
-/* The body uses the remaining space above the status and Run. The burn row
-   consumes space upward, without moving the body start or the Run slot. */
-.vz-right { display: grid; grid-template-rows: minmax(0, 1fr) auto auto;
-  gap: 10px; min-height: 0; line-height: 16px; }
-.vz-sidebar-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
+/* The body alone yields space to the fixed rows below it. */
+.vz-right { --vz-column-gap: 10px; display: flex; flex-direction: column;
+  gap: var(--vz-column-gap); min-height: 0; line-height: 16px; }
+.vz-right > * { flex: none; }
+.vz-sidebar-body { display: flex; flex: 1 1 0; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
 .vz-sidebar-body > * { flex: 0 0 auto; }
 .vz-count-group, .vz-naming-group { display: grid; gap: 4px; align-content: start; }
 .vz-messages { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 3lh auto; column-gap: 4px;
@@ -1363,10 +1363,17 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .confirm-actions { min-height: 28px; align-items: center; }
 .confirm-error { color: var(--negative); font-size: 12px; overflow-wrap: anywhere; }
 .delete-down-voted { min-width: 0; max-width: 100%; }
-.vz-run-slot { min-width: 0; display: grid; grid-template-rows: minmax(var(--control-height-sm), auto) minmax(38px, auto); gap: 4px; text-align: center; }
-.vz-run-slot > button { grid-row: 2; }
-.vz-submitting { grid-row: 1; display: flex; align-items: center; justify-content: center; gap: 8px; min-width: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.vz-cancel-run { justify-self: center; align-self: center; padding: 4px 12px; white-space: nowrap; }
+.vz-run-slot, .vz-run-options { min-width: 0; display: flex; flex-direction: column; }
+.vz-run-slot { gap: var(--vz-column-gap); text-align: center; }
+.vz-run-options { gap: 4px; }
+.vz-submission-slot, .vz-run-action { display: flex; justify-content: center; min-width: 0; }
+.vz-submission-slot { min-height: var(--control-height-sm); }
+.vz-run-action { min-height: 38px; }
+.vz-input-scaling { display: grid; align-content: center; gap: 2px; text-align: start; }
+.vz-input-scaling label { display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding-inline: 4px; font: 12px/16px system-ui; cursor: pointer; }
+.vz-submitting { display: flex; align-items: center; justify-content: center; gap: 8px; min-width: 0; width: 100%; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.vz-cancel-run { align-self: center; padding: 4px 12px; white-space: nowrap; }
 .vz-submit-spinner { flex: none; }
 .vz-folder-controls > .vz-field-help { margin: 0; }
 .viewer-modes-slot, .viewer-control-slot { min-height: calc(var(--control-height-viewer) + 8px); display: grid; align-items: center; }

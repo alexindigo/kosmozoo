@@ -196,7 +196,7 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
         ...(contexts.get(target.id) ?? target.context ? { context: contexts.get(target.id) ?? target.context } : {}),
         ...(target.historyRef ? { historyRef: target.historyRef } : {}) }));
       try { await api.historyBegin({ runId: ticket.runId, format: encoded.format, cohortMode: ticket.cohortMode ?? (targets.length > 1 ? "bulk" : "single"),
-        targets, recipe: encoded.recipe, resources: encoded.resources, ...(ticket.destination ? { destination: ticket.destination } : {}) }); }
+        targets, recipe: encoded.recipe, resources: encoded.resources, ...(ticket.inputScaling ? { inputScaling: ticket.inputScaling } : {}), ...(ticket.destination ? { destination: ticket.destination } : {}) }); }
       catch (error) { throw problemError(problemFrom(withStatus(error), { code: "history-capture", phase: "capture", runId: ticket.runId, numbers: { images: targets.length } })); }
       for (const target of targets) check(target);
       // Bounded, disk-backed archive uploads; never upstream materialization.
