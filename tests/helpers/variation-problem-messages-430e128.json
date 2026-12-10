@@ -1,0 +1,826 @@
+{
+  "pexels-config": [
+    "Pexels configuration cannot be read: the operation did not return usable data. Existing settings were not overwritten.",
+    "Pexels configuration cannot be read at /synthetic/path: synthetic cause. Existing settings were not overwritten."
+  ],
+  "pexels-name": [
+    "Name must contain 1 to 60 characters without line breaks or control characters; current length undefined (the operation did not return usable data).",
+    "Name must contain 1 to 60 characters without line breaks or control characters; current length undefined (synthetic cause)."
+  ],
+  "pexels-key": [
+    "API key must be nonempty when replacing it and contain no line breaks or control characters; the operation did not return usable data.",
+    "API key must be nonempty when replacing it and contain no line breaks or control characters; synthetic cause."
+  ],
+  "pexels-limit": [
+    "undefined of undefined Pexels service slots are used.",
+    "undefined of 20 Pexels service slots are used."
+  ],
+  "pexels-request": [
+    "Cannot undefined the Pexels service: invalid undefined (the operation did not return usable data). Current settings and images are kept.",
+    "Cannot synthetic operation synthetic-origin: invalid limit \"synthetic-value\" (synthetic cause). Current settings and images are kept."
+  ],
+  "pexels-removed": [
+    "This Pexels service was removed; its photos cannot be loaded from it. Images already added to your set are kept.",
+    "synthetic-origin was removed; synthetic item cannot be loaded from it. Images already added to your set are kept."
+  ],
+  "pexels-storage": [
+    "Could not undefined Pexels service : the operation did not return usable data. Your draft remains; the saved list was not changed by this attempt.",
+    "Could not synthetic operation Pexels service synthetic-origin: synthetic cause. Your draft remains; the saved list was not changed by this attempt."
+  ],
+  "pexels-reload": [
+    "undefined was undefined, but the current service list could not be reloaded: the operation did not return usable data.",
+    "synthetic-origin was synthetic operation, but the current service list could not be reloaded: synthetic cause."
+  ],
+  "pexels-list": [
+    "Could not read Pexels services: the operation did not return usable data.",
+    "Could not read Pexels services: synthetic cause."
+  ],
+  "pexels-status": [
+    "Could not check undefined: the operation did not return usable data.",
+    "Could not check synthetic-origin: synthetic cause."
+  ],
+  "pexels-auth": [
+    "undefined needs an API key (HTTP undefined); cannot load undefined.",
+    "synthetic-origin rejected the API key (HTTP 422); cannot load synthetic item."
+  ],
+  "pexels-rate": [
+    "undefined rate limit reached (HTTP 429) while loading undefined.",
+    "synthetic-origin rate limit reached (HTTP 429) while loading synthetic item; it asks to wait 3 seconds."
+  ],
+  "pexels-missing": [
+    "undefined no longer has photo undefined (HTTP 404), or its ID is invalid. It was not added.",
+    "synthetic-origin no longer has photo synthetic-photo (HTTP 404), or its ID is invalid. It was not added."
+  ],
+  "pexels-http": [
+    "undefined failed while loading undefined (HTTP undefined).",
+    "synthetic-origin failed while loading synthetic item (HTTP 422)."
+  ],
+  "pexels-unreachable": [
+    "undefined could not be reached while loading undefined: the operation did not return usable data.",
+    "synthetic-origin did not answer within undefined seconds while loading synthetic item."
+  ],
+  "pexels-stalled": [
+    "undefined stopped sending undefined after undefined bytes (connection lost). Incomplete bytes were not added as an image.",
+    "synthetic-origin stopped sending synthetic item after undefined bytes (no data for undefined seconds). Incomplete bytes were not added as an image."
+  ],
+  "pexels-size": [
+    "undefined, undefined: reply size at least undefined bytes exceeds the undefined-byte limit.",
+    "synthetic-origin, synthetic item: reply size undefined bytes exceeds the 20-byte limit."
+  ],
+  "pexels-redirect": [
+    "undefined cannot load undefined: the operation did not return usable data.",
+    "synthetic-origin cannot load synthetic item: synthetic cause."
+  ],
+  "pexels-reply": [
+    "undefined returned an unreadable reply for undefined: the operation did not return usable data.",
+    "synthetic-origin returned an unreadable reply for synthetic item: synthetic cause."
+  ],
+  "pexels-records": [
+    "undefined, undefined: 0 of undefined photos have usable IDs or image links.",
+    "synthetic-origin, synthetic item: 0 of undefined photos have usable IDs or image links."
+  ],
+  "pexels-browse": [
+    "Could not browse undefined: the operation did not return usable data.",
+    "Could not browse synthetic-origin: synthetic cause."
+  ],
+  "pexels-photo": [
+    "undefined, photo undefined: the record has no usable undefined. It was not added.",
+    "synthetic-origin, photo synthetic-photo: the record has no usable limit. It was not added."
+  ],
+  "pexels-mime": [
+    "Photo undefined from undefined is not a supported image (undefined); supported: JPEG, PNG, WebP, GIF, AVIF.",
+    "Photo synthetic-photo from synthetic-origin is not a supported image (synthetic-type); supported: JPEG, PNG, WebP, GIF, AVIF."
+  ],
+  "pexels-binding": [
+    "Photo undefined belongs to an older or missing undefined configuration: the operation did not return usable data.",
+    "Photo synthetic-photo belongs to an older or missing synthetic-origin configuration: synthetic cause."
+  ],
+  "pexels-page": [
+    "undefined: could not load page undefined for undefined: the operation did not return usable data. Showing undefined photos already loaded; more results are unavailable until Retry succeeds.",
+    "synthetic-origin: could not load page undefined for synthetic item: synthetic cause. Showing undefined photos already loaded; more results are unavailable until Retry succeeds."
+  ],
+  "pexels-search": [
+    "Could not browse undefined: the operation did not return usable data. No photos are shown for this listing; your image set is unchanged.",
+    "Could not search synthetic-origin for \"synthetic query\": synthetic cause. No photos are shown for this query; your image set is unchanged."
+  ],
+  "folder-not-directory": [
+    "undefined is not a folder on the engine computer.",
+    "\"/synthetic/path\" is not a folder on the engine computer."
+  ],
+  "folder-read": [
+    "Could not import undefined: cannot read undefined (the operation did not return usable data). Nothing from this import was added.",
+    "Could not import \"/synthetic/path\": cannot read \"/synthetic/failed\" (synthetic cause). Nothing from this import was added."
+  ],
+  "folder-empty": [
+    "undefined: 0 supported images found, including subfolders; 0 unsupported files and 0 symbolic links were not imported.",
+    "\"/synthetic/path\": 0 supported images found, including subfolders; 0 unsupported files and 0 symbolic links were not imported."
+  ],
+  "folder-image": [
+    "undefined is not a usable image file: the operation did not return usable data.",
+    "\"synthetic-resource\" for Synthetic parameter is not a usable image file: synthetic cause."
+  ],
+  "folder-not-added": [
+    "undefined was not added: the operation did not return usable data. Your current image set is unchanged.",
+    "\"/synthetic/path\" was not added: synthetic cause. Your current image set is unchanged."
+  ],
+  "chooser-failed": [
+    "Could not open the engine folder chooser: the operation did not return usable data.",
+    "Could not open the engine folder chooser: synthetic cause."
+  ],
+  "chooser-stale": [
+    "The chosen path undefined was not applied because you edited the field while the chooser was open.",
+    "The chosen path \"/synthetic/path\" was not applied because you edited the field while the chooser was open."
+  ],
+  "history-io": [
+    "Could not complete the history operation in saved Run (new capture): the operation did not return usable data. Submission effects are not established by this storage operation.",
+    "Could not synthetic operation synthetic-resource in saved Run synthetic-run: synthetic cause. 1 confirmed, 1 partial, 1 unknown, 2 unsent; 3 sent."
+  ],
+  "history-id": [
+    "Cannot read saved Run undefined: Invalid history Run ID.",
+    "Cannot synthetic operation saved Run synthetic-run: Invalid history Run ID."
+  ],
+  "history-record": [
+    "Saved Run undefined is unavailable: the operation did not return usable data. Current edits are unchanged.",
+    "Saved Run synthetic-run is unavailable: synthetic cause. Current edits are unchanged."
+  ],
+  "history-incomplete": [
+    "Saved Run undefined: The saved archive is incomplete; undefined of undefined resources are missing (synthetic-name). It cannot be recalled or run yet.",
+    "Saved Run synthetic-run: The saved archive is incomplete; undefined of 5 resources are missing (synthetic-name). It cannot be recalled or run yet."
+  ],
+  "history-resource": [
+    "Saved Run undefined, requested image: the operation did not return usable data. This resource cannot be used as-is.",
+    "Saved Run synthetic-run, synthetic-resource for Synthetic parameter: synthetic cause. This resource cannot be used as-is."
+  ],
+  "history-conflict": [
+    "Saved Run (pending), undefined: History operation conflict; another operation is active with a different source or snapshot. No duplicate request was admitted.",
+    "Saved Run synthetic-run, synthetic operation: History operation conflict; another operation is active with a different source or snapshot. No duplicate request was admitted."
+  ],
+  "history-admission": [
+    "This image, saved Run undefined: the operation did not return usable data. This attempt cannot continue automatically.",
+    "synthetic-source.png, saved Run synthetic-run: synthetic cause. This attempt cannot continue automatically."
+  ],
+  "history-request": [
+    "Cannot save this selection: invalid undefined (the operation did not return usable data). No new generation jobs were admitted by this request. Your setup is kept.",
+    "Cannot synthetic operation Run synthetic-run: invalid limit (synthetic cause). No new generation jobs were admitted by this request. Your setup is kept."
+  ],
+  "history-read": [
+    "This image: cannot read This image from undefined/output (HTTP unavailable): the operation did not return usable data. No generation jobs were submitted by this read.",
+    "synthetic-source.png, Synthetic parameter: cannot read synthetic-resource from synthetic-origin/output (HTTP 422): synthetic cause. No generation jobs were submitted by this read."
+  ],
+  "history-binding": [
+    "This image: saved Run undefined request binding mismatch (the operation did not return usable data); expected the captured snapshot/source, received a different or missing binding. No new jobs were admitted by this request.",
+    "synthetic-source.png, synthetic-resource: saved Run synthetic-run synthetic operation binding mismatch (synthetic cause); expected INT, received string. No new jobs were admitted by this request."
+  ],
+  "history-capture-state": [
+    "Saved Run undefined: the operation did not return usable data; capture state is undefined. undefined of undefined resources saved. Its snapshot cannot be changed or resumed automatically.",
+    "Saved Run synthetic-run: synthetic cause; capture state is synthetic state. undefined of 5 resources saved. Its snapshot cannot be changed or resumed automatically."
+  ],
+  "history-target-changed": [
+    "This image: Captured target changed since workflow inspection. The archive was not sealed; no jobs were submitted by this capture.",
+    "synthetic-source.png: Captured target changed since workflow inspection. The archive was not sealed; no jobs were submitted by this capture."
+  ],
+  "history-integrity": [
+    "Saved Run undefined: Saved snapshot integrity check failed. This snapshot will not be used.",
+    "Saved Run synthetic-run: Saved snapshot integrity check failed. This snapshot will not be used."
+  ],
+  "history-target": [
+    "Saved Run undefined contains undefined targets; requested target undefined is unavailable.",
+    "Saved Run synthetic-run contains 5 targets; requested target 1 is unavailable."
+  ],
+  "history-inactive": [
+    "This image: undefined is not an active target requirement in saved Run undefined. It was not uploaded by this request.",
+    "synthetic-source.png: synthetic-resource is not an active target requirement in saved Run synthetic-run. It was not uploaded by this request."
+  ],
+  "history-effect": [
+    "This image, saved Run undefined: undefined is undefined. This duplicate attempt was not admitted.",
+    "synthetic-source.png, saved Run synthetic-run, synthetic-resource, job 1/5: synthetic operation is synthetic state. This duplicate attempt was not admitted."
+  ],
+  "history-receipt": [
+    "This image, This parameter, saved Run undefined: no confirmed materialization receipt for undefined on undefined. Acceptance may be unknown; your image and edits remain.",
+    "synthetic-source.png, Synthetic parameter, limit, saved Run synthetic-run: no confirmed materialization receipt for synthetic-resource on synthetic-destination. Acceptance may be unknown; your image and edits remain."
+  ],
+  "history-count": [
+    "This image: Receipt-backed count changed from the saved admission: confirmed uploaded values produce undefined jobs, but saved Run undefined admitted undefined. No jobs for this target were dispatched.",
+    "synthetic-source.png: Receipt-backed count changed from the saved admission: confirmed uploaded values produce undefined jobs, but saved Run synthetic-run admitted undefined. No jobs for this target were dispatched."
+  ],
+  "history-page": [
+    "Cannot load this history page: invalid history cursor. Saved Runs are unchanged.",
+    "Cannot load this history page: limit \"synthetic-value\" is outside whole numbers 1 to 100. Saved Runs are unchanged."
+  ],
+  "history-list": [
+    "Could not load first-page saved Runs: the operation did not return usable data. Previously loaded entries remain.",
+    "Could not load more saved Runs: synthetic cause. Previously loaded entries remain."
+  ],
+  "history-open": [
+    "Could not undefined saved Run undefined: the operation did not return usable data. Current edits are unchanged.",
+    "Could not synthetic operation saved Run synthetic-run: synthetic cause. Current edits are unchanged."
+  ],
+  "history-delete": [
+    "Could not delete saved Run undefined: the operation did not return usable data. Generation jobs are unaffected; refresh to check whether deletion took effect.",
+    "Could not delete saved Run synthetic-run: synthetic cause. Generation jobs are unaffected; refresh to check whether deletion took effect."
+  ],
+  "history-capture": [
+    "Could not create saved Run undefined for undefined images: the operation did not return usable data. No generation jobs were submitted by this capture. Your setup remains.",
+    "Could not create saved Run synthetic-run for undefined images: synthetic cause. No generation jobs were submitted by this capture. Your setup remains."
+  ],
+  "history-upload": [
+    "Could not archive undefined for This parameter in saved Run undefined (undefined/undefined browser files saved): the operation did not return usable data. No generation jobs were submitted by this capture.",
+    "Could not archive synthetic-resource for Synthetic parameter in saved Run synthetic-run (undefined/5 browser files saved): synthetic cause. No generation jobs were submitted by this capture."
+  ],
+  "history-admission-reply": [
+    "Cannot prepare saved Run undefined: admission for undefined/undefined targets does not match the saved selection (the operation did not return usable data). No generation dispatch has begun here; uploads may already exist.",
+    "Cannot prepare saved Run synthetic-run: admission for undefined/undefined targets does not match the saved selection (synthetic cause). No generation dispatch has begun here; uploads may already exist."
+  ],
+  "history-codec": [
+    "Saved Run (capture): undefined has incompatible data (the operation did not return usable data). Saved values were not applied; current edits remain.",
+    "Saved Run synthetic-run: /synthetic/path has incompatible INT (synthetic cause). Saved values were not applied; current edits remain."
+  ],
+  "recall-skip": [
+    "Skipped This parameter from saved Run undefined: the operation did not return usable data. Existing values kept.",
+    "Skipped Synthetic parameter on synthetic-source.png from saved Run synthetic-run: synthetic cause. Existing values kept."
+  ],
+  "recall-summary": [
+    "From saved Run undefined, applied undefined/undefined parameters; skipped undefined. All unrelated or incompatible current values were kept.",
+    "From saved Run synthetic-run, applied undefined/undefined parameters; skipped undefined. All unrelated or incompatible current values were kept."
+  ],
+  "recall-busy": [
+    "Still reading saved Run undefined; selected Run undefined was not applied.",
+    "Still reading saved Run synthetic-current; selected Run synthetic-run was not applied."
+  ],
+  "transition-failed": [
+    "Could not change Variations: the operation did not return usable data. Your current setup is kept.",
+    "Could not synthetic operation: synthetic cause. Your current setup is kept."
+  ],
+  "comparison-current": [
+    "Cannot compare undefined for This parameter: current image undefined on undefined/undefined is unavailable (HTTP undefined).",
+    "Cannot compare synthetic-resource for Synthetic parameter: current image synthetic-current on synthetic-origin/output is unavailable (HTTP 422)."
+  ],
+  "comparison-existing": [
+    "Cannot verify undefined: existing input undefined on undefined could not be read (HTTP undefined). No upload was authorized by this check.",
+    "Cannot verify synthetic-resource: existing input synthetic-current on synthetic-origin could not be read (HTTP 422). No upload was authorized by this check."
+  ],
+  "comparison-request": [
+    "Cannot compare This image for This parameter: invalid undefined. No file was uploaded by comparison.",
+    "Cannot compare synthetic-resource for Synthetic parameter: invalid limit: synthetic cause. No file was uploaded by comparison."
+  ],
+  "comparison-reply": [
+    "undefined, This parameter: comparison reply has no valid undefined. Run cannot use unverified bytes.",
+    "synthetic-resource, Synthetic parameter: comparison reply has no valid limit. Run cannot use unverified bytes."
+  ],
+  "image-changed": [
+    "undefined for This parameter changed after comparison or lacks a verified comparison. It was not uploaded.",
+    "synthetic-resource for Synthetic parameter changed after comparison or lacks a verified comparison. It was not uploaded."
+  ],
+  "source-list": [
+    "Cannot list undefined's imported images: the operation did not return usable data. Previously loaded images remain.",
+    "Cannot list synthetic-origin's generated images: synthetic cause. Previously loaded images remain."
+  ],
+  "source-list-shape": [
+    "Cannot use undefined's imported catalogue: the operation did not return usable data. Your chosen image set is unchanged.",
+    "Cannot use synthetic-origin's generated catalogue: synthetic cause. Your chosen image set is unchanged."
+  ],
+  "acquisition-read": [
+    "Cannot add undefined from the selected source/image: the operation did not return usable data. It was not added to This parameter.",
+    "Cannot add synthetic-resource from synthetic-origin/output: synthetic cause. It was not added to Synthetic parameter."
+  ],
+  "preview-failed": [
+    "Preview for This image could not load from its image address. This alone does not prove the Run failed.",
+    "Preview for synthetic-resource could not load from synthetic-origin. This alone does not prove the Run failed."
+  ],
+  "picker-selection": [
+    "undefined selected in listing; undefined in image set.",
+    "undefined selected in listing; 5 in image set."
+  ],
+  "history-finish": [
+    "Could not save the final history status for Run undefined: the operation did not return usable data. The Run result and backend effects are unchanged.",
+    "Could not save the final history status for Run synthetic-run: synthetic cause. The Run result and backend effects are unchanged."
+  ],
+  "source-retired": [
+    "This image: undefined changed. Your edits remain here; previously issued jobs/uploads are not reversed. Effect counts are unavailable for this action.",
+    "synthetic-source.png: synthetic-origin changed. Your edits remain here; previously issued jobs/uploads are not reversed. 1 confirmed, 1 partial, 1 unknown, 2 unsent; 3 sent."
+  ],
+  "enqueue-rejected": [
+    "This image, job undefined/undefined: undefined rejected submission (HTTP undefined): the operation did not return usable data.",
+    "synthetic-source.png, job 1/5: synthetic-destination rejected submission (HTTP 422): synthetic cause."
+  ],
+  "enqueue-unknown": [
+    "This image, job undefined/undefined: response from undefined was lost or incomplete (the operation did not return usable data). Acceptance is unknown.",
+    "synthetic-source.png, job 1/5: response from synthetic-destination was lost or incomplete (synthetic cause). Acceptance is unknown."
+  ],
+  "enqueue-partial": [
+    "This image, job undefined/undefined: undefined reported partial acceptance: the operation did not return usable data.",
+    "synthetic-source.png, job 1/5: synthetic-destination reported partial acceptance: synthetic cause."
+  ],
+  "dispatch-retired": [
+    "This image: undefined changed undefined submission. Previously issued effects need checking.",
+    "synthetic-source.png: synthetic-destination changed before submission. 1 confirmed, 1 partial, 1 unknown, 2 unsent; 3 sent."
+  ],
+  "dispatch-tracking": [
+    "This image: submission tracking failed after dispatch began: the operation did not return usable data. Acceptance is unknown for issued requests.",
+    "synthetic-source.png: submission tracking failed after dispatch began: synthetic cause. 1 confirmed, 1 partial, 1 unknown, 2 unsent; 3 sent."
+  ],
+  "run-response-lost": [
+    "This image: lost the Run response from undefined: the operation did not return usable data. Receipts for undefined expected jobs could not be verified.",
+    "synthetic-source.png: lost the Run response from synthetic-destination: synthetic cause. Receipts for undefined expected jobs could not be verified."
+  ],
+  "run-receipt": [
+    "This image: could not verify receipts for the expected undefined jobs (the operation did not return usable data). Your edits are kept.",
+    "synthetic-source.png: could not verify receipts for the expected undefined jobs (synthetic cause). Your edits are kept."
+  ],
+  "run-request": [
+    "Cannot submit This image: the Run request is incomplete or unreadable (the operation did not return usable data). No jobs were admitted by this request.",
+    "Cannot submit synthetic-source.png: the Run request is incomplete or unreadable (synthetic cause). No jobs were admitted by this request."
+  ],
+  "run-unbound": [
+    "This image: the client could not bind Run to a saved history capture. No jobs were sent by this request.",
+    "synthetic-source.png: the client could not bind Run to a saved history capture. No jobs were sent by this request."
+  ],
+  "legacy-backends": [
+    "undefined target images use undefined backends, but this legacy Run cannot distribute undefined local files. No jobs were sent.",
+    "undefined target images use undefined backends, but this legacy Run cannot distribute undefined local files. No jobs were sent."
+  ],
+  "run-no-work": [
+    "This image: 0 jobs remain after applying this target's parameters and excluding unchanged combinations (synthetic-name).",
+    "synthetic-source.png: 0 jobs remain after applying this target's parameters and excluding unchanged combinations (synthetic-name)."
+  ],
+  "cohort-result": [
+    "Captured Run result: undefined jobs confirmed; undefined of undefined images fully acknowledged; undefined images remain, undefined jobs need verification (undefined jobs planned).",
+    "Captured Run result: undefined jobs confirmed; undefined of undefined images fully acknowledged; 0 images remain, undefined jobs need verification (undefined jobs planned). Your newer edits were not submitted and remain with all undefined images. No images remain to run."
+  ],
+  "upload-name": [
+    "undefined for This parameter cannot be uploaded to undefined: invalid filename (use a supported leaf filename without controls or path separators). No jobs for this target were submitted.",
+    "synthetic-resource for Synthetic parameter cannot be uploaded to synthetic-destination: invalid filename (use a supported leaf filename without controls or path separators). No jobs for this target were submitted."
+  ],
+  "upload-rejected": [
+    "undefined for This image/This parameter: undefined rejected the upload (HTTP undefined): the operation did not return usable data.",
+    "synthetic-resource for synthetic-source.png/Synthetic parameter: synthetic-destination rejected the upload (HTTP 422): synthetic cause."
+  ],
+  "upload-unknown": [
+    "Upload response for undefined to undefined was lost or invalid (the operation did not return usable data); the file may already exist there. No generation jobs for this target were dispatched.",
+    "Upload response for synthetic-resource to synthetic-destination was lost or invalid (synthetic cause); the file may already exist there. No generation jobs for this target were dispatched."
+  ],
+  "upload-retired": [
+    "undefined: undefined changed undefined upload. Acceptance is unknown. No follow-up was authorized.",
+    "synthetic-resource: synthetic-destination changed before upload. Confirmed uploaded as synthetic-upload.png on the old destination. No follow-up was authorized."
+  ],
+  "upload-conflict": [
+    "undefined conflicts with existing undefined on undefined. Nothing was overwritten.",
+    "synthetic-resource conflicts with existing string on synthetic-destination. Nothing was overwritten."
+  ],
+  "output-type": [
+    "This image, This parameter: filename_prefix requires text; received undefined.",
+    "synthetic-source.png, Synthetic parameter, limit: filename_prefix requires text; received \"synthetic-value\"."
+  ],
+  "output-path": [
+    "This image, This parameter: invalid filename_prefix path undefined (the operation did not return usable data); output directory is undefined.",
+    "synthetic-source.png, Synthetic parameter, limit: invalid composed filename_prefix path \"synthetic-value\" (synthetic cause); output directory is \"synthetic-directory\"."
+  ],
+  "output-directory": [
+    "This image, This parameter: filename_prefix must retain the original output directory undefined; requested undefined.",
+    "synthetic-source.png, Synthetic parameter, limit: filename_prefix must retain the original output directory \"synthetic-directory\"; requested \"string\"."
+  ],
+  "output-budget": [
+    "This image, This parameter: composed filename_prefix exceeds undefined bytes: selected name plus Prefix/Suffix uses undefined UTF-8 bytes. The selected name was not shortened.",
+    "synthetic-source.png, Synthetic parameter, limit: composed filename_prefix exceeds 20 bytes: selected name plus Prefix/Suffix uses undefined UTF-8 bytes. The selected name was not shortened."
+  ],
+  "output-separator": [
+    "This image, undefined: Prefix/suffix must stay within the producing directory's filename leaf undefined; undefined contains directory separator undefined.",
+    "synthetic-source.png, limit: Prefix/suffix must stay within the producing directory's filename leaf \"synthetic-directory\"; \"synthetic-value\" contains directory separator \"/\"."
+  ],
+  "naming-token": [
+    "This image, undefined: Unresolved naming token undefined (the operation did not return usable data).",
+    "synthetic-source.png, limit: Unresolved naming token \"synthetic-token\" (synthetic cause)."
+  ],
+  "producer-ambiguous": [
+    "This image: Cannot identify an unambiguous producing output directory undefined; undefined recorded output nodes match that directory. Nothing was queued for this plan.",
+    "synthetic-source.png: Cannot identify an unambiguous producing output directory \"synthetic-directory\"; 4 recorded output nodes match that directory. Nothing was queued for this plan."
+  ],
+  "producer-missing": [
+    "This image: Producing output node undefined is missing from the final workflow. No jobs for this plan were submitted.",
+    "synthetic-source.png: Producing output node 42 is missing from the final workflow. No jobs for this plan were submitted."
+  ],
+  "output-missing": [
+    "This image: No output node in graph; 0 recognized output nodes remain on undefined. No jobs for this plan were submitted.",
+    "synthetic-source.png: No output node in graph; 0 recognized output nodes remain on synthetic-destination. No jobs for this plan were submitted."
+  ],
+  "dynamic-option": [
+    "This image, This parameter, node undefined: Unknown dynamic option undefined on the destination. No jobs for this plan were queued.",
+    "synthetic-source.png, Synthetic parameter, limit, node 42: Unknown dynamic option \"synthetic-value\" on synthetic-destination. No jobs for this plan were queued."
+  ],
+  "dynamic-default": [
+    "This image, This parameter: No object_info default for undefined in selected branch undefined on the destination. No jobs for this plan were queued.",
+    "synthetic-source.png, Synthetic parameter, limit: No object_info default for synthetic-child in selected branch \"synthetic-value\" on synthetic-destination. No jobs for this plan were queued."
+  ],
+  "mutation-empty": [
+    "This image: No applicable nodes found for synthetic-name; 0 of undefined jobs were sent.",
+    "synthetic-source.png: No applicable nodes found for synthetic-name; 0 of undefined jobs were sent."
+  ],
+  "mutation-lost": [
+    "This image: Operation synthetic-name was pruned or overwritten in the final graph by the selected branch/output; 0 of undefined jobs were sent.",
+    "synthetic-source.png: Operation synthetic-name was pruned or overwritten in the final graph by the selected branch/output; 0 of undefined jobs were sent."
+  ],
+  "workflow-pending": [
+    "Reading the workflow for This image on undefined. Run is unavailable until inspection finishes.",
+    "Reading the workflow for synthetic-source.png on synthetic-origin. Run is unavailable until inspection finishes."
+  ],
+  "destination-pending": [
+    "Checking whether undefined can run undefined selected images. Run is unavailable until this check finishes.",
+    "Checking whether synthetic-destination can run undefined selected images. Run is unavailable until this check finishes."
+  ],
+  "catalogue-read": [
+    "Could not read This image's workflow for undefined: the operation did not return usable data. Your edits are kept.",
+    "Could not read synthetic-source.png's workflow for synthetic-destination: synthetic cause. Your edits are kept."
+  ],
+  "catalogue-stale": [
+    "This image's catalogue no longer matches undefined. Nothing was queued by this check; your current edits remain.",
+    "synthetic-source.png's catalogue no longer matches synthetic-origin. Nothing was queued by this check; your current edits remain."
+  ],
+  "catalogue-empty": [
+    "This image: no editable generation parameters were found in the recorded workflow.",
+    "synthetic-source.png: no editable generation parameters were found in the recorded workflow."
+  ],
+  "destination-conflicts": [
+    "This image: undefined destination conflicts block Run on undefined: synthetic-name.",
+    "synthetic-source.png: undefined destination conflicts block Run on synthetic-destination: synthetic-name."
+  ],
+  "destination-missing": [
+    "This image: undefined is missing 1 required node classes: synthetic-name. This image cannot run yet.",
+    "synthetic-source.png: synthetic-destination is missing 1 required node classes: synthetic-name. This image cannot run yet."
+  ],
+  "destination-value": [
+    "This image, This parameter: value undefined is not available on undefined; undefined available values are declared there.",
+    "synthetic-source.png, Synthetic parameter, limit: value \"synthetic-value\" is not available on synthetic-destination; 2 available values are declared there."
+  ],
+  "destination-unchecked": [
+    "This image: 1 recorded inputs (synthetic-name) are unchecked on undefined; they have no usable declarations. ComfyUI will validate them at submission.",
+    "synthetic-source.png: 1 recorded inputs (synthetic-name) are unchecked on synthetic-destination; they have no usable declarations. ComfyUI will validate them at submission."
+  ],
+  "saved-unavailable": [
+    "Run is unavailable for undefined of undefined saved images: synthetic-name. Saved values remain inspectable.",
+    "Run is unavailable for undefined of 5 saved images: synthetic-name. Saved values remain inspectable."
+  ],
+  "source-stopping": [
+    "The engine is stopping source operations for undefined; This image cannot be checked or run now. No new operation was admitted.",
+    "The engine is stopping source operations for synthetic-origin; synthetic-source.png cannot be checked or run now. No new operation was admitted."
+  ],
+  "source-missing": [
+    "This image: source undefined is no longer configured. Saved values are kept.",
+    "synthetic-source.png: source synthetic-origin is no longer configured. Saved values are kept."
+  ],
+  "source-path": [
+    "This image: the recorded path is not valid for undefined. No jobs for this check were submitted.",
+    "synthetic-source.png: the recorded path is not valid for synthetic-origin. No jobs for this check were submitted."
+  ],
+  "source-unindexed": [
+    "This image on undefined has not been indexed yet, so its workflow cannot be read.",
+    "synthetic-source.png on synthetic-origin has not been indexed yet, so its workflow cannot be read."
+  ],
+  "workflow-missing": [
+    "This image has no embedded ComfyUI workflow and cannot provide a Variations recipe.",
+    "synthetic-source.png has no embedded ComfyUI workflow and cannot provide a Variations recipe."
+  ],
+  "workflow-inexact": [
+    "This image's recorded workflow cannot be preserved exactly: the operation did not return usable data. Its numbers will not be silently rounded; nothing was queued by this check.",
+    "synthetic-source.png's recorded workflow cannot be preserved exactly: synthetic cause. Its numbers will not be silently rounded; nothing was queued by this check."
+  ],
+  "workflow-changed": [
+    "This image's workflow changed since it was inspected. Nothing for this stale plan was queued; your edits remain.",
+    "synthetic-source.png's workflow changed since it was inspected. Nothing for this stale plan was queued; your edits remain."
+  ],
+  "inspection-retired": [
+    "This image: undefined changed while its workflow was being read. The check was discarded; your edits remain here.",
+    "synthetic-source.png: synthetic-origin changed while its workflow was being read. The check was discarded; your edits remain here."
+  ],
+  "declarations-unavailable": [
+    "This image: cannot read node declarations from undefined: the operation did not return usable data. No jobs for this plan were submitted.",
+    "synthetic-source.png: cannot read node declarations from synthetic-destination: synthetic cause. No jobs for this plan were submitted."
+  ],
+  "origin-unavailable": [
+    "This image's original source (unavailable) is unavailable.",
+    "synthetic-source.png's original source synthetic-origin is unavailable."
+  ],
+  "destination-invalid": [
+    "Run on must name a currently configured ComfyUI source; the requested destination is invalid or unsupported. No jobs were admitted by this request.",
+    "Run on must name a currently configured ComfyUI source; synthetic-destination is invalid or unsupported. No jobs were admitted by this request."
+  ],
+  "inspection-request": [
+    "Cannot inspect This image: the client sent an invalid undefined. No jobs were admitted by this check.",
+    "Cannot inspect synthetic-source.png: the client sent an invalid limit. No jobs were admitted by this check."
+  ],
+  "catalogue-location": [
+    "This image's catalogue has an invalid input location undefined: the operation did not return usable data. Run cannot safely assign values; your setup is kept.",
+    "synthetic-source.png's catalogue has an invalid input location /synthetic/path: synthetic cause. Run cannot safely assign values; your setup is kept."
+  ],
+  "resource-root": [
+    "This image, This parameter: resource root undefined is not supported.",
+    "synthetic-source.png, Synthetic parameter, limit: resource root \"output\" is not supported."
+  ],
+  "schema-budget": [
+    "This image: undefined's node schema undefined exceeds the undefined-entry expansion budget (requested at least undefined).",
+    "synthetic-source.png: synthetic-destination's node schema /synthetic/path exceeds the 20-entry expansion budget (requested at least undefined)."
+  ],
+  "schema-depth": [
+    "This image: schema undefined on undefined exceeds nesting depth undefined (requested undefined).",
+    "synthetic-source.png: schema /synthetic/path on synthetic-destination exceeds nesting depth 20 (requested undefined)."
+  ],
+  "schema-group": [
+    "This image: undefined, undefined declares group max undefined; supported bounds are whole numbers 1 to undefined.",
+    "synthetic-source.png: synthetic-destination, /synthetic/path declares group max \"synthetic-value\"; supported bounds are whole numbers 1 to 20."
+  ],
+  "exact-json": [
+    "This browser cannot preserve exact JSON numbers required by Variations. Your text is kept and numbers will not be rounded.",
+    "This browser cannot preserve exact JSON numbers required by Variations. Your text is kept and numbers will not be rounded."
+  ],
+  "recipe-internal": [
+    "Cannot prepare This image's recipe: internal field undefined has incompatible data (the operation did not return usable data). Your edits remain.",
+    "Cannot prepare synthetic-source.png's recipe: internal field /synthetic/path has incompatible data (synthetic cause). Your edits remain."
+  ],
+  "plan-binding": [
+    "This image: Run has an invalid source/plan binding for the request: the operation did not return usable data. No jobs were admitted by this request.",
+    "synthetic-source.png: Run has an invalid source/plan binding for Synthetic parameter: synthetic cause. No jobs were admitted by this request."
+  ],
+  "plan-scope": [
+    "0 of undefined images can run; 0 jobs.",
+    "Run will submit 3 jobs for 1 of undefined images. undefined images will remain; see each image's reason below."
+  ],
+  "value-encoding": [
+    "This image, This parameter: value undefined cannot be preserved as a valid workflow value: the operation did not return usable data. Your text is kept.",
+    "synthetic-source.png, Synthetic parameter, limit: value \"synthetic-value\" cannot be preserved as INT: synthetic cause. Your text is kept."
+  ],
+  "numeric-text": [
+    "This image, This parameter: Enter a number for undefined; undefined is not a complete finite number. Your text is kept.",
+    "synthetic-source.png, Synthetic parameter, limit: Enter a number for limit; \"synthetic-value\" is not a complete finite number or exact integer. Your text is kept."
+  ],
+  "numeric-step": [
+    "This image, This parameter: enter a valid positive Step of at least undefined; received undefined. Your text is kept.",
+    "synthetic-source.png, Synthetic parameter, limit: enter a valid positive Step of at least 1; received \"synthetic-value\". Your text is kept."
+  ],
+  "numeric-order": [
+    "This image, This parameter: Minimum exceeds maximum: From undefined exceeds To undefined. Both values are kept for correction.",
+    "synthetic-source.png, Synthetic parameter, limit: Minimum exceeds maximum: From 2 exceeds To 4. Both values are kept for correction."
+  ],
+  "value-type": [
+    "This image, This parameter: undefined requires text; received undefined (undefined). Your text is kept.",
+    "synthetic-source.png, Synthetic parameter, limit, candidate 2: INT requires an exact integer; received \"synthetic-value\" (string). Your text is kept."
+  ],
+  "value-choice": [
+    "This image, This parameter: value is not a declared option: undefined is not one of undefined options.",
+    "synthetic-source.png, Synthetic parameter, limit: value is not a declared option: \"synthetic-value\" is not one of 2 options on synthetic-destination."
+  ],
+  "value-bound": [
+    "This image, This parameter: value is above the declared maximum: undefined > undefined. Allowed range: \"unbounded\" to \"unbounded\".",
+    "synthetic-source.png, Synthetic parameter, limit: value is below the declared minimum: \"synthetic-value\" < 1. Allowed range: 1 to 5."
+  ],
+  "resource-reference": [
+    "This image, This parameter: undefined has no valid relative filename (the operation did not return usable data).",
+    "synthetic-source.png, Synthetic parameter, limit: \"synthetic-value\" has no valid relative filename (synthetic cause)."
+  ],
+  "parameter-missing": [
+    "This image: This parameter parameter is missing from this target; no matching workflow input exists.",
+    "synthetic-source.png: Synthetic parameter parameter is missing from this target; no matching workflow input exists."
+  ],
+  "transfer-unsupported": [
+    "This image, This parameter: selected file cannot be uploaded; this input the operation did not return usable data.",
+    "synthetic-source.png, Synthetic parameter, limit: synthetic-resource cannot be uploaded; this input synthetic cause."
+  ],
+  "template-empty": [
+    "This image, This parameter: enter values for every template label; synthetic-name have 0 values, so this sweep produces 0 jobs.",
+    "synthetic-source.png, Synthetic parameter, limit: enter values for every template label; synthetic-name have 0 values, so this sweep produces 0 jobs."
+  ],
+  "candidate-connection": [
+    "This image, This parameter: choose an existing node and nonnegative output slot; node undefined, slot undefined is invalid.",
+    "synthetic-source.png, Synthetic parameter, limit, candidate 2: choose an existing node and nonnegative output slot; node \"42\", slot 3 is invalid."
+  ],
+  "graph-link": [
+    "This image, This parameter: the operation did not return usable data. ",
+    "synthetic-source.png, Synthetic parameter, limit: synthetic cause. Node 42, slot 3; 4 outputs available (slots 0 to 3)."
+  ],
+  "range-integer": [
+    "This image, This parameter: Exact integer ranges require integer bounds/increment; value is undefined.",
+    "synthetic-source.png, Synthetic parameter, limit: Exact relative integer ranges require integer offsets and bounds; limit is \"synthetic-value\"."
+  ],
+  "range-step": [
+    "This image, This parameter: every enabled range needs a positive increment; Step undefined must be finite and > 0.",
+    "synthetic-source.png, Synthetic parameter, limit: every enabled range needs a positive increment; Step \"synthetic-value\" must be finite and > 0."
+  ],
+  "range-bounds": [
+    "This image, This parameter: range bounds must be finite; undefined is undefined.",
+    "synthetic-source.png, Synthetic parameter, limit: range bounds must be finite; limit is \"synthetic-value\"."
+  ],
+  "range-size": [
+    "This image, This parameter: range is too large: undefined to undefined by undefined contains undefined values, beyond supported exact count undefined.",
+    "synthetic-source.png, Synthetic parameter, limit: range is too large: 2 to 4 by 1 contains 3 values, beyond supported exact count 20."
+  ],
+  "range-clamp": [
+    "This image, This parameter: the destination did not provide clamp bounds for this relative sweep.",
+    "synthetic-source.png, Synthetic parameter, limit: the destination did not provide clamp bounds for this relative sweep."
+  ],
+  "axis-budget": [
+    "This image: permutation axis work budget exceeded: undefined enabled axes exceed the undefined-axis planning limit; remove at least NaN axes.",
+    "synthetic-source.png: permutation axis work budget exceeded: undefined enabled axes exceed the 20-axis planning limit; remove at least NaN axes."
+  ],
+  "visit-budget": [
+    "This image: permutation work budget exceeded: this sweep requires at least undefined planning visits, above undefined. Largest axes: synthetic-name.",
+    "synthetic-source.png: permutation work budget exceeded: this sweep requires at least undefined planning visits, above 20. Largest axes: synthetic-name."
+  ],
+  "relative-clamped": [
+    "This image, This parameter: offsets undefined to undefined from undefined clamp to undefined to undefined within undefined to undefined; undefined new jobs.",
+    "synthetic-source.png, Synthetic parameter, limit: offsets 2 to 4 from 3 clamp to 2 to 5 within 1 to 5; 3 new jobs."
+  ],
+  "plan-no-work": [
+    "This image: 0 jobs after excluding undefined unchanged combinations on undefined. synthetic-name match the original.",
+    "synthetic-source.png: 0 jobs after excluding undefined unchanged combinations on synthetic-destination. synthetic-name match the original."
+  ],
+  "plan-pending": [
+    "Checking undefined images before Run; job count is not available yet. No jobs are being submitted.",
+    "Checking undefined images before Run; job count is not available yet. No jobs are being submitted."
+  ],
+  "plan-failed": [
+    "Could not calculate jobs for undefined images: the operation did not return usable data. Your setup is kept; Run is unavailable until this check succeeds.",
+    "Could not calculate jobs for undefined images: synthetic cause. Your setup is kept; Run is unavailable until this check succeeds."
+  ],
+  "plan-invalid-reply": [
+    "The engine returned an invalid job plan for undefined images (the operation did not return usable data). No jobs were sent by this check.",
+    "The engine returned an invalid job plan for undefined images (synthetic cause). No jobs were sent by this check."
+  ],
+  "plan-input": [
+    "Cannot prepare the job-count request for undefined images: the operation did not return usable data. Your setup is kept.",
+    "Cannot prepare the job-count request for undefined images: synthetic cause. Your setup is kept."
+  ],
+  "estimate-unsafe": [
+    "The local estimate undefined exceeds exact counting precision; waiting for the engine's per-image validation. Run is unavailable until an exact admitted plan is known.",
+    "The local estimate 3 exceeds exact counting precision; waiting for the engine's per-image validation. Run is unavailable until an exact admitted plan is known."
+  ],
+  "images-checking": [
+    "Checking bytes for undefined of undefined images in This parameter, including undefined. Nothing is queued by this check.",
+    "Checking bytes for undefined of 3 images in Synthetic parameter, including synthetic-resource. Nothing is queued by this check."
+  ],
+  "operation": [
+    "This image: preflight failed: the operation did not return usable data.",
+    "synthetic-source.png: validation failed: synthetic cause."
+  ],
+  "relative-absent": [
+    "This image: This parameter is absent, so its relative sweep is not applied. undefined jobs use undefined of undefined selected parameters.",
+    "synthetic-source.png: Synthetic parameter is absent, so its relative sweep is not applied. 3 jobs use undefined of 3 selected parameters."
+  ],
+  "catalogue-install": [
+    "Cannot use the workflow catalogue for This image: the operation did not return usable data. Run is unavailable.",
+    "Cannot use the workflow catalogue for synthetic-source.png: synthetic cause. Run is unavailable."
+  ],
+  "catalogue-destination": [
+    "The catalogue reply belongs to undefined, not selected undefined. Run remains unavailable.",
+    "The catalogue reply belongs to string, not selected INT. Run remains unavailable."
+  ],
+  "no-destination": [
+    "No ComfyUI destination is configured for Run. Your setup is kept.",
+    "No ComfyUI destination is configured for Run. Your setup is kept."
+  ],
+  "connection-empty": [
+    "This parameter: no compatible known outputs among undefined nodes. This input needs a compatible output.",
+    "Synthetic parameter: no compatible known outputs among undefined nodes. This input needs INT."
+  ],
+  "large-sweep": [
+    "This Run will queue undefined jobs across undefined images (undefined maximum for one image; limit 1000).",
+    "This Run will queue 3 jobs across undefined images (undefined maximum for one image; limit 1000)."
+  ],
+  "deduplicated": [
+    "This parameter: undefined selections represent undefined distinct values/images; undefined duplicates are counted once.",
+    "Synthetic parameter: 3 selections represent undefined distinct values/images; undefined duplicates are counted once."
+  ],
+  "name-shortened": [
+    "This image: source-name/token text was shortened from undefined to undefined UTF-8 bytes to fit the undefined-byte output-name budget; Prefix/Suffix remain intact.",
+    "synthetic-source.png: source-name/token text was shortened from undefined to undefined UTF-8 bytes to fit the 20-byte output-name budget; Prefix/Suffix remain intact."
+  ],
+  "naming": [
+    "This image: Run unavailable: the operation did not return usable data. Job count is not permission to run with an invalid output name.",
+    "synthetic-source.png: Run unavailable: synthetic cause. Job count is not permission to run with an invalid output name."
+  ],
+  "busy": [
+    "Run was not started: submission or confirmation is still in progress.",
+    "Run was not started: synthetic cause is still in progress."
+  ],
+  "session-changed": [
+    "This Variations session changed; the requested action was not applied. Your current editor was kept.",
+    "This Variations session changed; the requested action was not applied. Your current editor was kept."
+  ],
+  "progress-unavailable": [
+    "Submission continues, but progress could not be read: the operation did not return usable data. Last known progress -- / --.",
+    "Submission continues, but progress could not be read: synthetic cause. Last known progress -- / 5."
+  ],
+  "history-refresh": [
+    "Run completed, but the history list could not refresh: the operation did not return usable data. Your queued jobs are unchanged.",
+    "Run completed, but the history list could not refresh: synthetic cause. Your queued jobs are unchanged."
+  ],
+  "history-cleanup": [
+    "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.",
+    "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected."
+  ],
+  "recall-changed": [
+    "Saved Run undefined was not applied because the editor changed while it was loading. Your current edits are unchanged.",
+    "Saved Run synthetic-run was not applied because the editor changed while it was loading. Your current edits are unchanged."
+  ],
+  "restore-failed": [
+    "Could not open saved Run undefined: the operation did not return usable data. Saved values were not applied.",
+    "Could not open saved Run synthetic-run: synthetic cause. Saved values were not applied."
+  ],
+  "time-unavailable": [
+    "Time estimate unavailable for undefined of undefined images (synthetic-name): the operation did not return usable data. Job count is unaffected.",
+    "Time estimate unavailable for undefined of 5 images (synthetic-name): synthetic cause. Job count is unaffected."
+  ],
+  "folder-skipped": [
+    "Imported undefined images from undefined; skipped undefined symbolic links and undefined unsupported/nonregular entries.",
+    "Imported undefined images from /synthetic/path; skipped undefined symbolic links and undefined unsupported/nonregular entries."
+  ],
+  "chooser-unavailable": [
+    "The engine's folder chooser is unavailable: the operation did not return usable data.",
+    "The engine's folder chooser is unavailable: synthetic cause."
+  ],
+  "listing-filtered": [
+    "Showing undefined of undefined imported images from undefined; undefined hidden by visibility preferences and undefined invalid paths omitted.",
+    "Showing undefined of undefined generated images from synthetic-origin; undefined hidden by visibility preferences and undefined invalid paths omitted."
+  ],
+  "no-listing-source": [
+    "No configured ComfyUI source offers image listing.",
+    "No configured ComfyUI source offers image listing."
+  ],
+  "acquisition-retired": [
+    "Image was not added to This parameter because the source/editor membership changed while loading. Your current set is unchanged.",
+    "synthetic-resource was not added to Synthetic parameter because synthetic-origin changed while loading. Your current set is unchanged."
+  ],
+  "preview-unavailable": [
+    "Preview unavailable for This image: no image address is available.",
+    "Preview unavailable for synthetic-resource: no image address is available."
+  ],
+  "drop-unreadable": [
+    "Could not read undefined dropped file items from the browser. No files were added for those items.",
+    "Could not read undefined dropped file items from the browser. No files were added for those items."
+  ],
+  "drop-skipped": [
+    "This parameter: added undefined images; skipped undefined unsupported files (synthetic-name); undefined folders were not imported. Supported: PNG, JPEG, WebP, GIF, AVIF, BMP.",
+    "Synthetic parameter: added undefined images; skipped undefined unsupported files (synthetic-name); undefined folders were not imported. Supported: PNG, JPEG, WebP, GIF, AVIF, BMP."
+  ],
+  "rotation-failed": [
+    "Could not rotate this image in This parameter: the operation did not return usable data. The image is unchanged.",
+    "Could not rotate synthetic-resource in Synthetic parameter: synthetic cause. The image is unchanged."
+  ],
+  "images-merged": [
+    "This parameter: added undefined of undefined images; undefined were already in the set. Nothing was replaced.",
+    "Synthetic parameter: added undefined of undefined images; undefined were already in the set. Nothing was replaced."
+  ],
+  "pexels-unavailable": [
+    "Could not load Pexels services: the operation did not return usable data. Your image set is unchanged; existing service data may be stale.",
+    "Could not load Pexels services: synthetic cause. Your image set is unchanged; existing service data may be stale."
+  ],
+  "no-pexels": [
+    "No Pexels services configured.",
+    "No Pexels services configured."
+  ],
+  "photos-skipped": [
+    "undefined, page undefined: showing undefined of undefined photos; skipped undefined invalid records and undefined duplicate IDs.",
+    "synthetic-origin, page undefined: showing undefined of undefined photos; skipped undefined invalid records and undefined duplicate IDs."
+  ],
+  "edit-failed": [
+    "Could not apply your edit to This parameter: the operation did not return usable data. Current values are kept.",
+    "Could not apply your edit to Synthetic parameter: synthetic cause. Current values are kept."
+  ],
+  "opening-unavailable": [
+    "Could not open Variations: undefined of undefined selected images are unavailable (synthetic-name).",
+    "Could not open Variations: undefined of 3 selected images are unavailable (synthetic-name)."
+  ],
+  "last-target": [
+    "This image is the last remaining target. This editor requires at least 1 target.",
+    "synthetic-source.png is the last remaining target. This editor requires at least 1 target."
+  ],
+  "schema-incomplete": [
+    "This image, This parameter: declarations are incomplete (the operation did not return usable data). These inputs cannot be fully prechecked.",
+    "synthetic-source.png, Synthetic parameter: declarations are incomplete (synthetic cause). These inputs cannot be fully prechecked."
+  ],
+  "template-budget": [
+    "This parameter: labels synthetic-name expand to undefined text candidates, beyond the existing undefined-visit planning limit.",
+    "Synthetic parameter: labels synthetic-name expand to undefined text candidates, beyond the existing 20-visit planning limit."
+  ],
+  "run-retired": [
+    "Saved Run undefined continued or ended after the editor closed. Its effects are retained in history.",
+    "Saved Run synthetic-run continued or ended after the editor closed. Its effects are retained in history."
+  ],
+  "invalid-plan": [
+    "This image: the operation did not return usable data.",
+    "synthetic-source.png: synthetic cause."
+  ],
+  "work-budget": [
+    "This image: the operation did not return usable data.",
+    "synthetic-source.png: synthetic cause."
+  ],
+  "missing-class": [
+    "This image: undefined is missing 1 required node classes: synthetic-name. This image cannot run yet.",
+    "synthetic-source.png: synthetic-destination is missing 1 required node classes: synthetic-name. This image cannot run yet."
+  ],
+  "no-work": [
+    "This image: 0 jobs after excluding undefined unchanged combinations on undefined. synthetic-name match the original.",
+    "synthetic-source.png: 0 jobs after excluding undefined unchanged combinations on synthetic-destination. synthetic-name match the original."
+  ],
+  "too-many": [
+    "This image: undefined jobs for this image; the limit is 1000 per image. Reduce the axes or increase the increment.",
+    "synthetic-source.png: 3 jobs for this image; the limit is 1000 per image. Reduce the axes or increase the increment."
+  ]
+}

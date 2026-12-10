@@ -1,8 +1,8 @@
-import { createUniqueId, Show, For, onMount, onCleanup } from "solid-js";
+import { createMemo, createUniqueId, Show, For, onMount, onCleanup } from "solid-js";
 import { SingleLineText } from "../../components/SingleLineText.js";
 import { IconButton } from "../../components/IconButton.js";
 import { iconSvg } from "/js/icons.mjs";
-import { parameterName, conflictReason, conflictValue } from "./field-filter.js";
+import { parameterName, conflictReason, conflictValue, rowProblemScope } from "./field-filter.js";
 import { ProblemFeedback } from "./ProblemFeedback.js";
 
 // Presentation only: identity, current context, enable intent and editor slot.
@@ -11,6 +11,8 @@ export { parameterName };
 
 export function ParameterRow(props) {
   const id = `vz-param-${createUniqueId()}`;
+  const scope = () => rowProblemScope(props.row(), props.cohort);
+  const reason = createMemo(() => props.row().conflict && conflictReason(props.row().conflict, scope()));
   let heading;
   onMount(() => { const dispose = props.registerFocus?.(() => heading.focus()); if (dispose) onCleanup(dispose); });
   return <div class={`vz-parameter ${props.class ?? ""}${props.enabled() ? " on" : " vz-off"}`}
@@ -33,7 +35,7 @@ export function ParameterRow(props) {
       </div>
     </div>
     <Show when={props.enabled() && props.row().conflict}>{conflict => <div class="vz-conflict-note" role="status">
-      <SingleLineText class="vz-conflict-reason" value={conflictReason(conflict())} hint={conflictReason(conflict())} />
+      <SingleLineText class="vz-conflict-reason" value={reason()?.text} hint={reason()?.hint} />
       <Show when={props.onResolve && conflict().suggestions?.length}>
         <div class="vz-conflict-suggestions">
           <SingleLineText class="vz-conflict-label" value={`Closest on ${conflict().host}:`} />
@@ -44,6 +46,6 @@ export function ParameterRow(props) {
     </div>}</Show>
     <Show when={props.enabled()}>{props.children}</Show>
     {props.status}
-    <ProblemFeedback problems={props.row().problems ?? []} />
+    <ProblemFeedback problems={props.row().problems ?? []} scope={scope()} />
   </div>;
 }

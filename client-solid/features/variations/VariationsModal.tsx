@@ -457,7 +457,7 @@ function ModalBody(props) {
                 trailing={<Show when={fieldFilter()}><IconButton chrome size="md" variant="plain vz-filter-clear" title="Clear field filter" icon={iconSvg("x")}
                   onAction={() => { setFieldFilter(""); filterInput.focus(); }} /></Show>} />
             </div>
-            <ParameterCatalogue sections={catalogueSections()} row={id => catalogueById().get(id)} matches={fieldMatches}
+            <ParameterCatalogue sections={catalogueSections()} row={id => catalogueById().get(id)} cohort={targets()} matches={fieldMatches}
               registerPopup={registerImagePopup} registerEditor={registerEditor}
               previewActive={!decision() && sameOrigin(image.origin, sourceOrigin(image.host, store.state.hosts[image.host]))}
               thumbnail={currentThumbnail} registerThumbnail={services.registerThumbnail}
@@ -474,7 +474,7 @@ function ModalBody(props) {
                   const r = () => imgRows()[id];
                   return (
                     <Show when={r()?.enabled}>
-                      <ImageSetPanel id={id} row={r} onEnable={checked => onImgToggle(id, checked)} registerFocus={panelFocusPort(id)}
+                      <ImageSetPanel id={id} row={r} cohort={targets()} onEnable={checked => onImgToggle(id, checked)} registerFocus={panelFocusPort(id)}
                          totalSelected={(() => { selectionVersion(); return editor.imageCount(id); })()}
                          onInsert={onInsertPlaceholder} onReset={resetOverride}
                          onFiles={(resources, index) => editor.dropImages(id, resources, name => UPLOAD_IMG_EXT.test(name), index)}
@@ -514,7 +514,7 @@ function ModalBody(props) {
                     {(itemId) => {
                       if (itemId.startsWith("candidate:")) {
                         const id = itemId.slice(10), row = () => candidateRows()[id];
-                        return <Show when={row()?.enabled}><CandidateEditor row={row} summary={valueSummary(id)}
+                        return <Show when={row()?.enabled}><CandidateEditor row={row} cohort={targets()} summary={valueSummary(id)}
                           onEnable={enabled => setEnabled(id, enabled)} registerFocus={panelFocusPort(id)} rememberFocus={rememberFocus}
                           onInsert={onInsertPlaceholder} nodes={read(() => editor.connectionNodes(id))}
                           onCandidate={(index, raw) => editor.candidate(id, index, raw)} onAdd={() => editor.addCandidate(id)}
@@ -530,6 +530,7 @@ function ModalBody(props) {
                             <EnumRow
                               p={p}
                               row={() => enumRows()[id]}
+                              cohort={targets()}
                                registerFocus={panelFocusPort(id)}
                               onToggle={onEnumToggle}
                               onPick={onEnumPick}
@@ -549,6 +550,7 @@ function ModalBody(props) {
                             <TextRow
                               p={p}
                               row={() => textRows()[id]}
+                              cohort={targets()}
                                registerFocus={panelFocusPort(id)}
                               onToggle={onTextToggle}
                               onField={onTextField}
@@ -566,6 +568,7 @@ function ModalBody(props) {
                       return (
                         <Show when={rows()[key]?.enabled}><SliderRow
                           row={() => rows()[key]}
+                          cohort={targets()}
                            registerFocus={panelFocusPort(key)}
                           param={{ ...p, key, label: row0.label }}
                           current={() => rows()[key]?.current ?? null}
@@ -688,7 +691,7 @@ function EnumRow(props) {
   const [filter, setFilter] = createSignal("");
   const r = () => props.row();
   return (
-    <ParameterRow class="vz-imgrow vz-enumrow" row={r} enabled={() => r().enabled} filteredOut={props.filteredOut}
+    <ParameterRow class="vz-imgrow vz-enumrow" row={r} cohort={props.cohort} enabled={() => r().enabled} filteredOut={props.filteredOut}
       attributes={{ "data-enum-id": props.p.id }} onEnable={checked => props.onToggle(props.p.id, checked)}
       registerFocus={props.registerFocus} onInsert={props.onInsert} onReset={props.onReset} onResolve={props.onResolve} summary={`${r().picks.length} ${r().picks.length === 1 ? "option" : "options"}`}>
         <div class="vz-imgrow-body vz-enum-body">
@@ -794,7 +797,7 @@ function TextRow(props) {
   const focus = focusMemory(props.rememberFocus);
   const r = () => props.row();
   return (
-    <ParameterRow class="vz-imgrow vz-textrow" row={r} enabled={() => r().enabled} filteredOut={props.filteredOut}
+    <ParameterRow class="vz-imgrow vz-textrow" row={r} cohort={props.cohort} enabled={() => r().enabled} filteredOut={props.filteredOut}
       attributes={{ "data-text-id": props.p.id }} onEnable={checked => props.onToggle(props.p.id, checked)}
       registerFocus={props.registerFocus} onInsert={props.onInsert} onReset={props.onReset} summary={props.summary}>
         <div class="vz-imgrow-body vz-enum-body">

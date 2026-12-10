@@ -13,7 +13,7 @@ import { ProblemFeedback } from "./ProblemFeedback.js";
 // private editor. This component presents them and forwards semantic intents.
 export function CandidateEditor(props) {
   const row = () => props.row(), focus = focusMemory(props.rememberFocus);
-  return <ParameterRow class="vz-candidate-row" row={row} enabled={() => row().enabled}
+  return <ParameterRow class="vz-candidate-row" row={row} cohort={props.cohort} enabled={() => row().enabled}
     attributes={{ "data-candidate-id": row().id }} onEnable={props.onEnable} onInsert={props.onInsert}
     registerFocus={props.registerFocus} summary={props.summary} onReset={props.onReset} onResolve={props.onResolve}>
     <div class="vz-candidate-body">

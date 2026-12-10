@@ -9,6 +9,10 @@ const cause = p => p.detail || "the operation did not return usable data";
 const value = v => typeof v === "bigint" ? String(v) : typeof v === "string" ? JSON.stringify(v) : String(v);
 const size = n => n >= 1048576 && n % 1048576 === 0 ? `${n / 1048576} MiB` : `${n}-byte`;
 const field = p => `${name(p)}, ${label(p)}${p.field ? `, ${p.field}` : ""}`;
+const fieldStatement = (statement, qualifier = "") => ({ subject: field, qualifier, statement });
+const imageStatement = statement => ({ subject: name, statement });
+const parameterStatement = statement => ({ subject: label, statement });
+const candidateQualifier = p => facts(p).candidate ? `candidate ${facts(p).candidate}` : "";
 const formats = {
   "pexels-config": p => `Pexels configuration cannot be read${p.path ? ` at ${p.path}` : ""}: ${cause(p)}. Existing settings were not overwritten.`,
   "pexels-name": p => `Name must contain 1 to 60 characters without line breaks or control characters; current length ${facts(p).length} (${cause(p)}).`,
@@ -59,7 +63,7 @@ const formats = {
   "history-target": p => `Saved Run ${p.runId} contains ${facts(p).total} targets; requested target ${facts(p).index} is unavailable.`,
   "history-inactive": p => `${name(p)}: ${p.resource} is not an active target requirement in saved Run ${p.runId}. It was not uploaded by this request.`,
   "history-effect": p => `${name(p)}, saved Run ${p.runId}${p.resource ? `, ${p.resource}` : ""}${facts(p).index !== undefined ? `, job ${facts(p).index}/${facts(p).total}` : ""}: ${p.operation} is ${p.state}. This duplicate attempt was not admitted.`,
-  "history-receipt": p => `${field(p)}, saved Run ${p.runId}: no confirmed materialization receipt for ${p.resource} on ${p.destination}. Acceptance may be unknown; your image and edits remain.`,
+  "history-receipt": p => fieldStatement(`no confirmed materialization receipt for ${p.resource} on ${p.destination}. Acceptance may be unknown; your image and edits remain.`, `saved Run ${p.runId}`),
   "history-count": p => `${name(p)}: Receipt-backed count changed from the saved admission: confirmed uploaded values produce ${facts(p).actual} jobs, but saved Run ${p.runId} admitted ${facts(p).expected}. No jobs for this target were dispatched.`,
   "history-page": p => `Cannot load this history page: ${p.field === "limit" ? `limit ${value(p.value)} is outside whole numbers 1 to 100` : "invalid history cursor"}. Saved Runs are unchanged.`,
   "history-list": p => `Could not load ${p.more ? "more" : "first-page"} saved Runs: ${cause(p)}. Previously loaded entries remain.`,
@@ -76,7 +80,8 @@ const formats = {
   "comparison-current": p => `Cannot compare ${p.resource} for ${label(p)}: current image ${p.current} on ${p.source}/${p.root} is unavailable (HTTP ${facts(p).status}).`,
   "comparison-existing": p => `Cannot verify ${p.resource}: existing input ${p.current} on ${p.source} could not be read (HTTP ${facts(p).status}). No upload was authorized by this check.`,
   "comparison-request": p => `Cannot compare ${p.resource ?? name(p)} for ${label(p)}: invalid ${p.field}${p.detail ? `: ${p.detail}` : ""}. No file was uploaded by comparison.`,
-  "comparison-reply": p => `${p.resource}, ${label(p)}: comparison reply has no valid ${p.field}. Run cannot use unverified bytes.`,
+  "comparison-reply": p => ({ subject: q => `${q.resource}, ${label(q)}`, scopedContext: p.resource,
+    statement: `comparison reply has no valid ${p.field}. Run cannot use unverified bytes.` }),
   "image-changed": p => `${p.resource} for ${label(p)} changed after comparison or lacks a verified comparison. It was not uploaded.`,
   "source-list": p => `Cannot list ${p.source}'s ${p.root === "output" ? "generated" : "imported"} images: ${cause(p)}. Previously loaded images remain.`,
   "source-list-shape": p => `Cannot use ${p.source}'s ${p.root === "output" ? "generated" : "imported"} catalogue: ${cause(p)}. Your chosen image set is unchanged.`,
@@ -102,17 +107,17 @@ const formats = {
   "upload-unknown": p => `Upload response for ${p.resource} to ${p.destination} was lost or invalid (${cause(p)}); the file may already exist there. No generation jobs for this target were dispatched.`,
   "upload-retired": p => `${p.resource}: ${p.destination} changed ${p.stage} upload. ${p.uploaded?.name ? `Confirmed uploaded as ${p.uploaded.name} on the old destination.` : p.stage === "before" ? "Not uploaded." : "Acceptance is unknown."} No follow-up was authorized.`,
   "upload-conflict": p => `${p.resource} conflicts with existing ${p.actual} on ${p.destination}. Nothing was overwritten.`,
-  "output-type": p => `${field(p)}: filename_prefix requires text; received ${value(p.value)}.`,
-  "output-path": p => `${field(p)}: invalid ${p.composed ? "composed " : ""}filename_prefix path ${value(p.value)} (${cause(p)}); output directory is ${value(p.directory)}.`,
-  "output-directory": p => `${field(p)}: filename_prefix must retain the original output directory ${value(p.directory)}; requested ${value(p.actual)}.`,
-  "output-budget": p => `${field(p)}: composed filename_prefix exceeds ${facts(p).limit} bytes: selected name plus Prefix/Suffix uses ${facts(p).bytes} UTF-8 bytes. The selected name was not shortened.`,
+  "output-type": p => fieldStatement(`filename_prefix requires text; received ${value(p.value)}.`),
+  "output-path": p => fieldStatement(`invalid ${p.composed ? "composed " : ""}filename_prefix path ${value(p.value)} (${cause(p)}); output directory is ${value(p.directory)}.`),
+  "output-directory": p => fieldStatement(`filename_prefix must retain the original output directory ${value(p.directory)}; requested ${value(p.actual)}.`),
+  "output-budget": p => fieldStatement(`composed filename_prefix exceeds ${facts(p).limit} bytes: selected name plus Prefix/Suffix uses ${facts(p).bytes} UTF-8 bytes. The selected name was not shortened.`),
   "output-separator": p => `${name(p)}, ${p.field}: Prefix/suffix must stay within the producing directory's filename leaf ${value(p.directory)}; ${value(p.value)} contains directory separator ${value(p.separator)}.`,
   "naming-token": p => `${name(p)}, ${p.field}: Unresolved naming token ${value(p.token)} (${cause(p)}).`,
   "producer-ambiguous": p => `${name(p)}: Cannot identify an unambiguous producing output directory ${value(p.directory)}; ${facts(p).outputs} recorded output nodes match that directory. Nothing was queued for this plan.`,
   "producer-missing": p => `${name(p)}: Producing output node ${p.node} is missing from the final workflow. No jobs for this plan were submitted.`,
   "output-missing": p => `${name(p)}: No output node in graph; 0 recognized output nodes remain on ${p.destination}. No jobs for this plan were submitted.`,
-  "dynamic-option": p => `${field(p)}, node ${p.node}: Unknown dynamic option ${value(p.value)} on ${p.destination ?? "the destination"}. No jobs for this plan were queued.`,
-  "dynamic-default": p => `${field(p)}: No object_info default for ${p.child} in selected branch ${value(p.value)} on ${p.destination ?? "the destination"}. No jobs for this plan were queued.`,
+  "dynamic-option": p => fieldStatement(`Unknown dynamic option ${value(p.value)} on ${p.destination ?? "the destination"}. No jobs for this plan were queued.`, `node ${p.node}`),
+  "dynamic-default": p => fieldStatement(`No object_info default for ${p.child} in selected branch ${value(p.value)} on ${p.destination ?? "the destination"}. No jobs for this plan were queued.`),
   "mutation-empty": p => `${name(p)}: No applicable nodes found for ${p.names.join(", ")}; 0 of ${facts(p).planned} jobs were sent.`,
   "mutation-lost": p => `${name(p)}: Operation ${p.names.join(", ")} was pruned or overwritten in the final graph by the selected branch/output; 0 of ${facts(p).planned} jobs were sent.`,
   "workflow-pending": p => `Reading the workflow for ${name(p)} on ${p.source ?? p.target?.source}. Run is unavailable until inspection finishes.`,
@@ -121,9 +126,9 @@ const formats = {
   "catalogue-stale": p => `${name(p)}'s catalogue no longer matches ${p.source ?? p.target?.source}. Nothing was queued by this check; your current edits remain.`,
   "catalogue-empty": p => `${name(p)}: no editable generation parameters were found in the recorded workflow.`,
   "destination-conflicts": p => `${name(p)}: ${facts(p).conflicts} destination conflicts block Run on ${p.destination}: ${p.names.join(", ")}.`,
-  "destination-missing": p => `${name(p)}: ${p.destination} is missing ${p.names.length} required node classes: ${p.names.join(", ")}. This image cannot run yet.`,
-  "destination-value": p => `${field(p)}: value ${value(p.value)} is not available on ${p.destination}; ${facts(p).options} available values are declared there.`,
-  "destination-unchecked": p => `${name(p)}: ${p.names.length} recorded inputs (${p.names.join(", ")}) are unchecked on ${p.destination}; they have no usable declarations. ComfyUI will validate them at submission.`,
+  "destination-missing": p => imageStatement(`${p.destination} is missing ${p.names.length} required node classes: ${p.names.join(", ")}. This image cannot run yet.`),
+  "destination-value": p => fieldStatement(`value ${value(p.value)} is not available on ${p.destination}; ${facts(p).options} available values are declared there.`),
+  "destination-unchecked": p => imageStatement(`${p.names.length} recorded inputs (${p.names.join(", ")}) are unchecked on ${p.destination}; they have no usable declarations. ComfyUI will validate them at submission.`),
   "saved-unavailable": p => `Run is unavailable for ${facts(p).unavailable} of ${facts(p).total} saved images: ${p.names.join("; ")}. Saved values remain inspectable.`,
   "source-stopping": p => `The engine is stopping source operations for ${p.source}; ${name(p)} cannot be checked or run now. No new operation was admitted.`,
   "source-missing": p => `${name(p)}: source ${p.source} is no longer configured. Saved values are kept.`,
@@ -138,35 +143,35 @@ const formats = {
   "destination-invalid": p => `Run on must name a currently configured ComfyUI source; ${p.destination ?? "the requested destination"} is invalid or unsupported. No jobs were admitted by this request.`,
   "inspection-request": p => `Cannot inspect ${name(p)}: the client sent an invalid ${p.field}. No jobs were admitted by this check.`,
   "catalogue-location": p => `${name(p)}'s catalogue has an invalid input location ${p.path}: ${cause(p)}. Run cannot safely assign values; your setup is kept.`,
-  "resource-root": p => `${field(p)}: resource root ${value(p.root)} is not supported.`,
+  "resource-root": p => fieldStatement(`resource root ${value(p.root)} is not supported.`),
   "schema-budget": p => `${name(p)}: ${p.destination}'s node schema ${p.path} exceeds the ${facts(p).limit}-entry expansion budget (requested at least ${facts(p).requested}).`,
   "schema-depth": p => `${name(p)}: schema ${p.path} on ${p.destination} exceeds nesting depth ${facts(p).limit} (requested ${facts(p).depth}).`,
   "schema-group": p => `${name(p)}: ${p.destination}, ${p.path} declares group max ${value(p.value)}; supported bounds are whole numbers 1 to ${facts(p).limit}.`,
   "exact-json": () => "This browser cannot preserve exact JSON numbers required by Variations. Your text is kept and numbers will not be rounded.",
   "recipe-internal": p => `Cannot prepare ${name(p)}'s recipe: internal field ${p.path} has incompatible data (${cause(p)}). Your edits remain.`,
-  "plan-binding": p => `${name(p)}: Run has an invalid source/plan binding for ${p.parameter ? label(p) : p.field ?? "the request"}: ${cause(p)}. No jobs were admitted by this request.`,
+  "plan-binding": p => imageStatement(`Run has an invalid source/plan binding for ${p.parameter ? label(p) : p.field ?? "the request"}: ${cause(p)}. No jobs were admitted by this request.`),
   "plan-scope": p => facts(p).admitted ? `Run will submit ${facts(p).jobs} jobs for ${facts(p).admitted} of ${facts(p).images} images. ${facts(p).blocked} images will remain; see each image's reason below.` : `0 of ${facts(p).images} images can run; 0 jobs.`,
-  "value-encoding": p => `${field(p)}: value ${value(p.value)} cannot be preserved as ${p.expected ?? "a valid workflow value"}: ${cause(p)}. Your text is kept.`,
-  "numeric-text": p => `${field(p)}: Enter a number for ${p.field}; ${value(p.value)} is not a complete finite number${p.expected === "INT" ? " or exact integer" : ""}. Your text is kept.`,
-  "numeric-step": p => `${field(p)}: enter a valid positive Step of at least ${value(facts(p).minimum)}; received ${value(p.value)}. Your text is kept.`,
-  "numeric-order": p => `${field(p)}: Minimum exceeds maximum: From ${value(facts(p).from)} exceeds To ${value(facts(p).to)}. Both values are kept for correction.`,
-  "value-type": p => `${field(p)}${facts(p).candidate ? `, candidate ${facts(p).candidate}` : ""}: ${p.expected} requires ${p.expected === "INT" ? "an exact integer" : p.expected === "FLOAT" ? "a finite number" : p.expected === "BOOLEAN" ? "true or false" : "text"}; received ${value(p.value)} (${p.actual}). Your text is kept.`,
-  "value-choice": p => `${field(p)}: value is not a declared option: ${value(p.value)} is not one of ${facts(p).options} options${p.destination ? ` on ${p.destination}` : ""}.`,
-  "value-bound": p => `${field(p)}: value is ${p.side === "min" ? "below the declared minimum" : "above the declared maximum"}: ${value(p.value)} ${p.side === "min" ? "<" : ">"} ${value(facts(p).bound)}. Allowed range: ${value(facts(p).min ?? "unbounded")} to ${value(facts(p).max ?? "unbounded")}.`,
-  "resource-reference": p => `${field(p)}: ${value(p.value)} has no valid relative filename (${cause(p)}).`,
-  "parameter-missing": p => `${name(p)}: ${label(p)} parameter is missing from this target; no matching workflow input exists.`,
-  "transfer-unsupported": p => `${field(p)}: ${p.resource ?? "selected file"} cannot be uploaded; this input ${cause(p)}.`,
-  "template-empty": p => `${field(p)}: enter values for every template label; ${p.names.join(", ")} have 0 values, so this sweep produces 0 jobs.`,
-  "candidate-connection": p => `${field(p)}${facts(p).candidate ? `, candidate ${facts(p).candidate}` : ""}: choose an existing node and nonnegative output slot; node ${value(p.node)}, slot ${value(p.slot)} is invalid.`,
-  "graph-link": p => `${field(p)}: ${cause(p)}. ${p.node !== undefined ? `Node ${p.node}, slot ${p.slot ?? "unknown"}; ` : ""}${facts(p).outputs !== undefined ? `${facts(p).outputs} outputs available (slots 0 to ${facts(p).outputs - 1}).` : p.expected ? `Expected ${p.expected}; received ${p.actual}.` : ""}`,
-  "range-integer": p => `${field(p)}: ${p.relative ? "Exact relative integer ranges require integer offsets and bounds" : "Exact integer ranges require integer bounds/increment"}; ${p.field ?? "value"} is ${value(p.value)}.`,
-  "range-step": p => `${field(p)}: every enabled range needs a positive increment; Step ${value(p.value)} must be finite and > 0.`,
-  "range-bounds": p => `${field(p)}: range bounds must be finite; ${p.field} is ${value(p.value)}.`,
-  "range-size": p => `${field(p)}: range is too large: ${value(facts(p).from)} to ${value(facts(p).to)} by ${value(facts(p).step)} contains ${facts(p).count} values, beyond supported exact count ${facts(p).limit}.`,
-  "range-clamp": p => `${field(p)}: the destination did not provide clamp bounds for this relative sweep.`,
+  "value-encoding": p => fieldStatement(`value ${value(p.value)} cannot be preserved as ${p.expected ?? "a valid workflow value"}: ${cause(p)}. Your text is kept.`),
+  "numeric-text": p => fieldStatement(`Enter a number for ${p.field}; ${value(p.value)} is not a complete finite number${p.expected === "INT" ? " or exact integer" : ""}. Your text is kept.`),
+  "numeric-step": p => fieldStatement(`enter a valid positive Step of at least ${value(facts(p).minimum)}; received ${value(p.value)}. Your text is kept.`),
+  "numeric-order": p => fieldStatement(`Minimum exceeds maximum: From ${value(facts(p).from)} exceeds To ${value(facts(p).to)}. Both values are kept for correction.`),
+  "value-type": p => fieldStatement(`${p.expected} requires ${p.expected === "INT" ? "an exact integer" : p.expected === "FLOAT" ? "a finite number" : p.expected === "BOOLEAN" ? "true or false" : "text"}; received ${value(p.value)} (${p.actual}). Your text is kept.`, candidateQualifier(p)),
+  "value-choice": p => fieldStatement(`value is not a declared option: ${value(p.value)} is not one of ${facts(p).options} options${p.destination ? ` on ${p.destination}` : ""}.`),
+  "value-bound": p => fieldStatement(`value is ${p.side === "min" ? "below the declared minimum" : "above the declared maximum"}: ${value(p.value)} ${p.side === "min" ? "<" : ">"} ${value(facts(p).bound)}. Allowed range: ${value(facts(p).min ?? "unbounded")} to ${value(facts(p).max ?? "unbounded")}.`),
+  "resource-reference": p => fieldStatement(`${value(p.value)} has no valid relative filename (${cause(p)}).`),
+  "parameter-missing": p => imageStatement(`${label(p)} parameter is missing from this target; no matching workflow input exists.`),
+  "transfer-unsupported": p => fieldStatement(`${p.resource ?? "selected file"} cannot be uploaded; this input ${cause(p)}.`),
+  "template-empty": p => fieldStatement(`enter values for every template label; ${p.names.join(", ")} have 0 values, so this sweep produces 0 jobs.`),
+  "candidate-connection": p => fieldStatement(`choose an existing node and nonnegative output slot; node ${value(p.node)}, slot ${value(p.slot)} is invalid.`, candidateQualifier(p)),
+  "graph-link": p => fieldStatement(`${cause(p)}. ${p.node !== undefined ? `Node ${p.node}, slot ${p.slot ?? "unknown"}; ` : ""}${facts(p).outputs !== undefined ? `${facts(p).outputs} outputs available (slots 0 to ${facts(p).outputs - 1}).` : p.expected ? `Expected ${p.expected}; received ${p.actual}.` : ""}`),
+  "range-integer": p => fieldStatement(`${p.relative ? "Exact relative integer ranges require integer offsets and bounds" : "Exact integer ranges require integer bounds/increment"}; ${p.field ?? "value"} is ${value(p.value)}.`),
+  "range-step": p => fieldStatement(`every enabled range needs a positive increment; Step ${value(p.value)} must be finite and > 0.`),
+  "range-bounds": p => fieldStatement(`range bounds must be finite; ${p.field} is ${value(p.value)}.`),
+  "range-size": p => fieldStatement(`range is too large: ${value(facts(p).from)} to ${value(facts(p).to)} by ${value(facts(p).step)} contains ${facts(p).count} values, beyond supported exact count ${facts(p).limit}.`),
+  "range-clamp": p => fieldStatement(`the destination did not provide clamp bounds for this relative sweep.`),
   "axis-budget": p => `${name(p)}: permutation axis work budget exceeded: ${facts(p).axes} enabled axes exceed the ${facts(p).limit}-axis planning limit; remove at least ${facts(p).axes - facts(p).limit} axes.`,
   "visit-budget": p => `${name(p)}: permutation work budget exceeded: this sweep requires at least ${facts(p).visits} planning visits, above ${facts(p).limit}. Largest axes: ${p.names.join(", ")}.`,
-  "relative-clamped": p => `${field(p)}: offsets ${value(facts(p).from)} to ${value(facts(p).to)} from ${value(facts(p).current)} clamp to ${value(facts(p).lo)} to ${value(facts(p).hi)} within ${value(facts(p).min)} to ${value(facts(p).max)}; ${facts(p).jobs} new jobs.`,
+  "relative-clamped": p => fieldStatement(`offsets ${value(facts(p).from)} to ${value(facts(p).to)} from ${value(facts(p).current)} clamp to ${value(facts(p).lo)} to ${value(facts(p).hi)} within ${value(facts(p).min)} to ${value(facts(p).max)}; ${facts(p).jobs} new jobs.`),
   "plan-no-work": p => `${name(p)}: 0 jobs after excluding ${facts(p).excluded} unchanged combinations on ${p.destination}. ${p.names.length ? `${p.names.join(", ")} match the original.` : "No generation parameter differs from the original; Prefix/Suffix alone do not create a variation."}`,
   "plan-pending": p => `Checking ${facts(p).images} images before Run; job count is not available yet. No jobs are being submitted.`,
   "plan-failed": p => `Could not calculate jobs for ${facts(p).images} images: ${cause(p)}. Your setup is kept; Run is unavailable until this check succeeds.`,
@@ -174,14 +179,14 @@ const formats = {
   "plan-input": p => `Cannot prepare the job-count request for ${facts(p).images} images: ${cause(p)}. Your setup is kept.`,
   "estimate-unsafe": p => `The local estimate ${facts(p).count} exceeds exact counting precision; waiting for the engine's per-image validation. Run is unavailable until an exact admitted plan is known.`,
   "images-checking": p => `Checking bytes for ${facts(p).pending} of ${facts(p).selected} images in ${label(p)}, including ${p.resource}. Nothing is queued by this check.`,
-  operation: p => `${name(p)}: ${p.phase} failed: ${cause(p)}.`,
-  "relative-absent": p => `${name(p)}: ${label(p)} is absent, so its relative sweep is not applied. ${facts(p).jobs} jobs use ${facts(p).applied} of ${facts(p).selected} selected parameters.`,
+  operation: p => imageStatement(`${p.phase} failed: ${cause(p)}.`),
+  "relative-absent": p => imageStatement(`${label(p)} is absent, so its relative sweep is not applied. ${facts(p).jobs} jobs use ${facts(p).applied} of ${facts(p).selected} selected parameters.`),
   "catalogue-install": p => `Cannot use the workflow catalogue for ${name(p)}: ${cause(p)}. Run is unavailable.`,
   "catalogue-destination": p => `The catalogue reply belongs to ${p.actual}, not selected ${p.expected}. Run remains unavailable.`,
   "no-destination": () => "No ComfyUI destination is configured for Run. Your setup is kept.",
-  "connection-empty": p => `${label(p)}: no compatible known outputs among ${facts(p).nodes} nodes. This input needs ${p.expected ?? "a compatible output"}.`,
+  "connection-empty": p => parameterStatement(`no compatible known outputs among ${facts(p).nodes} nodes. This input needs ${p.expected ?? "a compatible output"}.`),
   "large-sweep": p => `This Run will queue ${facts(p).jobs} jobs across ${facts(p).images} images (${facts(p).maximum} maximum for one image; limit ${MAX_JOBS_PER_IMAGE}).`,
-  "deduplicated": p => `${label(p)}: ${facts(p).selected} selections represent ${facts(p).distinct} distinct values/images; ${facts(p).duplicates} duplicates are counted once.`,
+  "deduplicated": p => parameterStatement(`${facts(p).selected} selections represent ${facts(p).distinct} distinct values/images; ${facts(p).duplicates} duplicates are counted once.`),
   "name-shortened": p => `${name(p)}: source-name/token text was shortened from ${facts(p).before} to ${facts(p).after} UTF-8 bytes to fit the ${facts(p).limit}-byte output-name budget; Prefix/Suffix remain intact.`,
   naming: p => `${name(p)}: Run unavailable: ${cause(p)}. Job count is not permission to run with an invalid output name.`,
   busy: p => `Run was not started: ${p.detail ?? "submission or confirmation"} is still in progress.`,
@@ -199,21 +204,22 @@ const formats = {
   "acquisition-retired": p => `${p.resource ?? "Image"} was not added to ${label(p)} because ${p.source ?? "the source/editor membership"} changed while loading. Your current set is unchanged.`,
   "preview-unavailable": p => `Preview unavailable for ${p.resource ?? name(p)}: no image address is available.`,
   "drop-unreadable": p => `Could not read ${facts(p).unreadable} dropped file items from the browser. No files were added for those items.`,
-  "drop-skipped": p => `${label(p)}: added ${facts(p).added} images; skipped ${facts(p).skipped} unsupported files (${p.names?.join(", ") || "none"}); ${facts(p).folders} folders were not imported. Supported: PNG, JPEG, WebP, GIF, AVIF, BMP.`,
+  "drop-skipped": p => parameterStatement(`added ${facts(p).added} images; skipped ${facts(p).skipped} unsupported files (${p.names?.join(", ") || "none"}); ${facts(p).folders} folders were not imported. Supported: PNG, JPEG, WebP, GIF, AVIF, BMP.`),
   "rotation-failed": p => `Could not rotate ${p.resource ?? "this image"} in ${label(p)}: ${cause(p)}. The image is unchanged.`,
-  "images-merged": p => `${label(p)}: added ${facts(p).added} of ${facts(p).listed} images; ${facts(p).duplicates} were already in the set. Nothing was replaced.`,
+  "images-merged": p => parameterStatement(`added ${facts(p).added} of ${facts(p).listed} images; ${facts(p).duplicates} were already in the set. Nothing was replaced.`),
   "pexels-unavailable": p => `Could not load Pexels services: ${cause(p)}. Your image set is unchanged; existing service data may be stale.`,
   "no-pexels": () => "No Pexels services configured.",
   "photos-skipped": p => `${p.source}, page ${facts(p).page}: showing ${facts(p).shown} of ${facts(p).received} photos; skipped ${facts(p).invalid} invalid records and ${facts(p).duplicates} duplicate IDs.`,
   "edit-failed": p => `Could not apply your edit to ${label(p)}: ${cause(p)}. Current values are kept.`,
   "opening-unavailable": p => facts(p).selected === 0 ? "Select at least 1 image." : `Could not open Variations: ${facts(p).missing} of ${facts(p).selected} selected images are unavailable (${p.names?.join(", ")}).`,
   "last-target": p => `${name(p)} is the last remaining target. This editor requires at least 1 target.`,
-  "schema-incomplete": p => `${name(p)}, ${label(p)}: declarations are incomplete (${cause(p)}). These inputs cannot be fully prechecked.`,
-  "template-budget": p => `${label(p)}: labels ${p.names?.join(", ")} expand to ${facts(p).requested} text candidates, beyond the existing ${facts(p).limit}-visit planning limit.`,
+  "schema-incomplete": p => ({ subject: q => `${name(q)}, ${label(q)}`,
+    statement: `declarations are incomplete (${cause(p)}). These inputs cannot be fully prechecked.` }),
+  "template-budget": p => parameterStatement(`labels ${p.names?.join(", ")} expand to ${facts(p).requested} text candidates, beyond the existing ${facts(p).limit}-visit planning limit.`),
   "run-retired": p => `Saved Run ${p.runId} continued or ended after the editor closed. Its effects are retained in history.`,
-  "invalid-plan": p => `${name(p)}: ${cause(p).replace(/[.!]+$/, "")}.`,
-  "work-budget": p => `${name(p)}: ${cause(p).replace(/[.!]+$/, "")}.`,
-  "missing-class": p => p.names ? formats["destination-missing"](p) : `${name(p)}: ${cause(p).replace(/[.!]+$/, "")}.`,
+  "invalid-plan": p => imageStatement(`${cause(p).replace(/[.!]+$/, "")}.`),
+  "work-budget": p => imageStatement(`${cause(p).replace(/[.!]+$/, "")}.`),
+  "missing-class": p => p.names ? formats["destination-missing"](p) : imageStatement(`${cause(p).replace(/[.!]+$/, "")}.`),
   "no-work": p => Array.isArray(p.names) ? formats["plan-no-work"](p) : `${name(p)}: ${cause(p).replace(/[.!]+$/, "")}.`,
   "too-many": p => `${name(p)}: ${facts(p).count} jobs for this image; the limit is ${MAX_JOBS_PER_IMAGE} per image. Reduce the axes or increase the increment.`,
 };
@@ -417,12 +423,47 @@ const data = value => typeof value === "bigint" || typeof value === "number" && 
 export function variationProblem(code, context = {}) {
   if (!Object.hasOwn(formats, code)) throw new Error(`Unknown variation problem code: ${code}`);
   const problem = { ...data(context), code, severity: context.severity ?? "error", phase: context.phase ?? "preflight" };
-  problem.action = actions[code]; problem.message = formats[code](problem);
+  const formatted = formats[code](problem);
+  problem.action = actions[code];
+  delete problem.qualifier;
+  if (typeof formatted === "string") problem.statement = problem.message = formatted;
+  else {
+    const { subject, qualifier, statement, scopedContext } = formatted;
+    problem.statement = scopedContext ? `${scopedContext}: ${statement}` : statement;
+    if (qualifier) problem.qualifier = qualifier;
+    problem.message = `${subject(problem)}${qualifier ? `, ${qualifier}` : ""}: ${statement}`;
+  }
   return Object.freeze(problem);
 }
 // An informational problem may have no recovery instruction.
 export const isVariationProblem = value => !!value?.message && Object.hasOwn(formats, value.code) && typeof value.action === "string";
 export const problemText = problem => [problem?.message, problem?.action].filter(Boolean).join(" ");
+const targetName = target => target.name ?? target.filename;
+const targetSource = target => target.source ?? target.host;
+function selectedTargetIndex(target, selected) {
+  if (!target) return -1;
+  if (target.id != null) return selected.findIndex(member => member.id === target.id);
+  // Planner indices refer to its request, not the captured editor cohort.
+  if (targetName(target) == null) return -1;
+  const matches = selected.flatMap((member, index) => targetName(member) === targetName(target) &&
+    (targetSource(target) == null || targetSource(member) === targetSource(target)) ? [index] : []);
+  return matches.length === 1 ? matches[0] : -1;
+}
+export function problemTextWithin(problem, scope) {
+  const full = problemText(problem);
+  if (!scope?.parameter?.id || scope.parameter.id !== problem?.parameter?.id || typeof problem.statement !== "string")
+    return { text: full, hint: full };
+  const text = [problem.qualifier ? `${problem.qualifier}: ${problem.statement}` : problem.statement, problem.action].filter(Boolean).join(" ");
+  if (!(scope.targets?.length > 1) || selectedTargetIndex(problem.target, scope.targets) < 0) return { text, hint: full };
+  const shown = new Map();
+  for (const item of [...(scope.problems ?? []), problem]) {
+    if (item.code !== problem.code || item.severity !== problem.severity || item.statement !== problem.statement ||
+        item.parameter?.id !== problem.parameter.id || item.qualifier !== problem.qualifier || item.action !== problem.action) continue;
+    const key = selectedTargetIndex(item.target, scope.targets);
+    if (key >= 0 && !shown.has(key)) shown.set(key, problemText(item));
+  }
+  return { text: `${shown.size} of ${scope.targets.length} images: ${text}`, hint: [...shown.values()].join("\n") };
+}
 export function problemFrom(error, context = {}) {
   if (error?.catalogueIssue) return variationProblem("catalogue-location", { ...context, ...error.catalogueIssue });
   if (error?.resourceIssue) return variationProblem("resource-root", { ...context, ...error.resourceIssue });

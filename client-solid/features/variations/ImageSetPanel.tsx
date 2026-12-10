@@ -35,7 +35,7 @@ export function ImageSetPanel(props) {
     props.onAdd(result.images.map(uploadImage), index);
   };
   onCleanup(props.registerEditor({ suspend: clearDrop, resume() {} }));
-  return <ParameterRow class={`vz-imgrow vz-image-set${dropping() ? " vz-image-dropping" : ""}`} row={row} enabled={() => row().enabled} filteredOut={props.filteredOut}
+  return <ParameterRow class={`vz-imgrow vz-image-set${dropping() ? " vz-image-dropping" : ""}`} row={row} cohort={props.cohort} enabled={() => row().enabled} filteredOut={props.filteredOut}
     attributes={{ "data-image-id": props.id,
       onDragEnter: event => { if (isFileDrag(event.dataTransfer)) { event.preventDefault(); dragDepth++; setDropping(true); } },
       onDragOver: event => { if (isFileDrag(event.dataTransfer)) { event.dataTransfer.dropEffect = "copy"; setDropping(true); } },

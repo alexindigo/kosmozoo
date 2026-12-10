@@ -121,7 +121,9 @@ Deno.test("run on: Auto resolve skips models without counterparts and keeps thei
   assertEquals(rows["second.model"].enabled, false);
   assertEquals(rows["second.model"].picks, [former]);
   const conflict = e.catalogue().find(row => row.id === "second.model").conflict;
-  assertEquals(conflictReason(conflict), "No equivalent model on other, choose one");
+  const reason = conflictReason(conflict);
+  assertEquals(reason.text, "No equivalent model on other, choose one");
+  assertEquals(reason.hint, `image.png, Loader #second · model: value "${former}" is not available on other; 1 available values are declared there. Choose an available value, install the required resource, or select another destination.`);
   assertEquals(conflict.suggestions, [{ value: turbo, counterpart: false }]);
   const remaining = e.destinationConflictStatus();
   assertEquals(remaining.canAutoResolve, false);
