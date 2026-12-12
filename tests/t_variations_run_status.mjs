@@ -1,5 +1,6 @@
 import { assertEquals } from "jsr:@std/assert";
-import { runStatus } from "../client-solid/features/variations/run-status.js";
+import { closedRunNotice, recordedRunNotice, runStatus, settledRunStatus } from "../client-solid/features/variations/run-status.js";
+import { problemText, variationProblem } from "../src/features/variations/problems.mjs";
 
 Deno.test("Run status keeps complete readiness and unchecked guidance in one projection", () => {
   const message = "A long conflict description. ".repeat(40);
@@ -24,6 +25,55 @@ Deno.test("Empty and successful Run status preserve their presentation semantics
   assertEquals(runStatus({ preview: { status: "ready" } }), { items: [], warnings: [], retry: false, fullText: "" });
   const status = runStatus({ preview: { status: "ready" }, result: { ok: true, submitted: 1, total: 1, text: "Closing shortly." } });
   assertEquals(status.items, [{ text: "Queued 1 of 1 jobs", class: "vz-queued vz-ok" }, { text: "Closing shortly.", class: "vz-error vz-neutral" }]);
+});
+
+Deno.test("Rejected outcome and its field-scoped cause lead; title retains the full problem", () => {
+  const problem = variationProblem("output-budget", { phase: "naming", target: { name: "long-source-name-".repeat(10) + ".png" },
+    parameter: { id: "5.filename_prefix", label: "Output name" }, numbers: { limit: 200, bytes: 257 } });
+  const scope = "Captured Run result: 0 jobs confirmed.";
+  const status = runStatus({ preview: { status: "failed", message: "Current blocker" }, unavailable: "Source unavailable",
+    result: { ok: false, outcome: "rejected", submitted: 0, total: 413, problem, reason: `${scope}\n${problemText(problem)}`,
+      effectCounts: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: 413 } } });
+  assertEquals(status.items.slice(0, 3).map(({ text }) => text), ["Run rejected: 0 of 413 jobs sent",
+    `${problem.statement} ${problem.action}`, "Source unavailable"]);
+  assertEquals(status.fullText.startsWith(`Run rejected: 0 of 413 jobs sent\n${problemText(problem)}\n`), true);
+  assertEquals(status.fullText.includes(scope), true);
+  assertEquals(status.retry, true);
+});
+
+Deno.test("A partial Run heads with durable sent count, not the fully confirmed count", () => {
+  const status = runStatus({ preview: { status: "ready" }, result: { ok: false, outcome: "partial-effects",
+    submitted: 1, total: 4, reason: "The backend refused one job.", effectCounts: { sent: 2, confirmed: 1, partial: 0, unknown: 0, unsent: 2 } } });
+  assertEquals(status.items[0].text, "Run partially sent: 2 of 4 jobs sent");
+});
+
+Deno.test("Recorded settings are one deduplicated ordinary notice ahead of other warnings", () => {
+  const make = (destination, names) => variationProblem("destination-recorded", { destination, names,
+    severity: "warning", phase: "plan", numbers: { count: names.length } });
+  const recorded = [make("fake", ['11 device "cuda"']), make("fake", ['11 device "cuda"', '19 device "cuda"'])];
+  const time = variationProblem("time-unavailable", { severity: "warning", numbers: { missing: 1, total: 1 }, names: ["image.png"] });
+  const preview = { status: "ready", n: 2 };
+  const aggregate = recordedRunNotice(recorded);
+  assertEquals(aggregate, problemText(recorded[1]));
+  assertEquals(recordedRunNotice([]), "");
+  assertEquals(runStatus({ preview, problems: [time, ...recorded] }).items, [
+    { text: aggregate, class: "vz-field-help" }, { text: problemText(time), class: "vz-field-help" },
+  ]);
+});
+
+Deno.test("Durable rejection, acceptance and uncertainty are not inferred from sent count", () => {
+  const problem = variationProblem("enqueue-rejected", { target: { name: "long-filename.png" },
+    detail: "Backend refused the value", destination: "fake", numbers: { index: 1, total: 1, status: 400 } });
+  const effectCounts = { sent: 1, confirmed: 0, partial: 0, unknown: 0, unsent: 0 };
+  const result = { savedOutcome: "rejected", total: 1, effectCounts, problem };
+  assertEquals(settledRunStatus(result), { heading: "Run rejected: 1 of 1 jobs sent", reason: problem.detail,
+    fullReason: problemText(problem), accepted: false });
+  assertEquals(settledRunStatus({ ...result, savedOutcome: "submitted", effectCounts: { ...effectCounts, confirmed: 1 } }).heading, "Run accepted: 1 of 1 jobs sent");
+  assertEquals(settledRunStatus({ ...result, savedOutcome: "uncertain", effectCounts: { ...effectCounts, unknown: 1 } }).heading,
+    "Run acceptance not confirmed: 1 of 1 jobs sent");
+  assertEquals(settledRunStatus({ ...result, savedOutcome: "preparing" }), null);
+  assertEquals(closedRunNotice("saved-a", null).code, "run-retired");
+  assertEquals(closedRunNotice("saved-a", result).message, "Run rejected: 1 of 1 jobs sent. Backend refused the value");
 });
 
 Deno.test("Run status precedence: warnings such as no Pexels services never displace the zero-work explanation", async () => {

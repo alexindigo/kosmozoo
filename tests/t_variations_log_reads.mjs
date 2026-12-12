@@ -109,7 +109,7 @@ Deno.test("capture writes compact target admissions and excludes an unarchivable
   let effects = 0;
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, req => {
     const url = new URL(req.url);
-    if (url.pathname === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
+    if (url.pathname === "/api/object_info") return Response.json({ Text: {}, SaveImage: { output_node: true, input: {} } });
     if (url.pathname === "/api/view" && url.searchParams.get("filename") === "good_00001_.png") {
       return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
     }
@@ -200,7 +200,7 @@ Deno.test("target execution journals exact intent and restart cannot resend or r
   let engine, runId;
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
     const url = new URL(req.url);
-    if (url.pathname === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
+    if (url.pathname === "/api/object_info") return Response.json({ Text: {}, SaveImage: { output_node: true, input: {} } });
     if (url.pathname === "/api/view" && names.includes(url.searchParams.get("filename"))) {
       const png = testPng(10, 10, undefined, graph(url.searchParams.get("filename")));
       return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });

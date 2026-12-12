@@ -17,6 +17,8 @@ const FIXTURES = new URL("./fixtures", import.meta.url).pathname;
 // object_info mirroring a real host: every loader string is a combo (enum),
 // only CLIPTextEncode.text and the output prefix remain free text
 const OBJECT_INFO = {
+  BasicGuider: {}, CLIPTextEncode: {}, EmptyLatentImage: {}, FluxGuidance: {},
+  RandomNoise: {}, SamplerCustomAdvanced: {}, VAEDecode: {},
   UNETLoader: { input: { required: { unet_name: [["flux1-dev.safetensors"], {}], weight_dtype: [["default"], {}] } } },
   CLIPLoader: { input: { required: { clip_name: [["t5xxl_fp16.safetensors"], {}], type: [["flux"], {}] } } },
   VAELoader: { input: { required: { vae_name: [["ae.safetensors"], {}] } } },

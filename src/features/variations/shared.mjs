@@ -507,7 +507,7 @@ export function makeRunProofFold(expected, total) {
 
 export function acknowledgedFields(request, response) {
   const ack = response?.acknowledgement;
-  if (!matchesRunAcknowledgement(request, ack) ||
+  if (!matchesRunAcknowledgement(request, ack) || response.exclusions?.length ||
       !Number.isSafeInteger(response.total) || response.total <= 0 || response.submitted !== response.total ||
       !Array.isArray(response.errors) || response.errors.length || !Array.isArray(ack.accepted) || ack.accepted.length !== response.total) return null;
   let expected;

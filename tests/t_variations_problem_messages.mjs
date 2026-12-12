@@ -31,6 +31,13 @@ export function messageSamples() {
 
 Deno.test("every Variations problem format preserves the full message from 430e128", function preservesFullMessages() {
   const expected = JSON.parse(Deno.readTextFileSync(snapshot));
+  // New formats extend the census without changing the historical snapshot.
+  expected["destination-recorded"] = [
+    "undefined settings kept from the original workflow aren't in undefined's current declarations (synthetic-name). ComfyUI will validate them at submission.",
+    "3 settings kept from the original workflow aren't in synthetic-destination's current declarations (synthetic-name). ComfyUI will validate them at submission.",
+  ];
+  expected["compatibility-exclusions"] = ["Excluding undefined combinations: undefined", "Excluding 3 combinations: synthetic cause"];
+  expected["run-settled"] = ["Run ended", "synthetic cause"];
   const actual = messageSamples();
   assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
   for (const [code, messages] of Object.entries(expected)) {

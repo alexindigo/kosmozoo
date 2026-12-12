@@ -60,7 +60,6 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
       const original = throwInspection(await inspectSource(app, target.host, target.filename, context, saved));
       const catalogue = throwInspection(await inspectDestination(app, { graph: saved.graph, hash: saved.hash, name: target.filename,
         original: projectInspection(original, target.filename), originContext: context, destination }));
-      if (catalogue.destination.missing.length) throw reject("destination-missing", { ...where, names: catalogue.destination.missing }, 409);
       const parameters = parameterIndex(catalogue.parameters), resources = new Map(), captured = new Map(document.resources.map(resource => [resource.id, resource]));
       const use = (resourceId, p, expected) => {
         let use = resources.get(resourceId);
@@ -171,7 +170,11 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         if (!choices.has(receipt.value)) choices.set(receipt.value, { resourceId, hash: receipt.hash });
       }
       const inspection = throwInspection(await inspectSource(app, destination.source, target.filename, { origin: destination, graphHash: saved.hash }, { graph, hash: saved.hash }, inputScalingClasses(document.inputScaling)));
-      const { plan, randomSeeds, inputScaling, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename), inputDims },
+      // Missing-class facts belong to the compatibility check on each projected job, not the archived graph.
+      inspection.missing = catalogue.destination.missing;
+      const provenance = { recordedGraph: saved.graph, origin, destination };
+      const baseWrites = bindings.map(({ nodeId, input: key }) => ({ nodeId, key }));
+      const { plan, randomSeeds, inputScaling, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename), inputDims, provenance, baseWrites },
         cohortMode: row.cohort_mode, recipe: document.recipe, destination, resourceValues, inputScaling: document.inputScaling });
       if (count !== actual) throw reject("history-count", { ...where, numbers: { expected: count, actual } }, 409);
       const body = { id: target.id, host: target.host, filename: target.filename, ...plan.payload, context: inspection.context,
@@ -181,7 +184,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
       // exclusions. Verify its exact coverage, then retain the full target
       // disposition in the sealed proof consumed by the browser.
       const expectedExecution = plan.operations.filter(op => op.disposition !== "absent-relative-numeric");
-      const response = await executeTarget({ body, inspection: () => inspection, journal: {
+      const response = await executeTarget({ body, inspection: () => inspection, provenance, baseWrites, journal: {
         randomSeeds,
         inputScaling,
         runSeed: document.randomSeed,

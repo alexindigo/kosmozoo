@@ -18,6 +18,7 @@ import { estimateGenerationTime, knownGenerationTime } from "./time-estimate.js"
 import { observeSubmission } from "./submission-progress.js";
 import { INPUT_SCALING_KEY, INPUT_SCALING_LABELS, readInputScaling, writeInputScaling, summarizeInputScalingSkips } from "./input-scaling.js";
 import { planPresentation } from "./plan-presentation.js";
+import { closedRunNotice } from "./run-status.js";
 import { burnGroups, burnSummary, burnTooltip, compareBurnRisk } from "./burn-risk.js";
 import { stepWarning } from "./step-warning.js";
 import { burnGraphReader } from "/shared/features/variations/burn-graph.mjs";
@@ -33,6 +34,16 @@ import { isEntryLeaf } from "/shared/entry-path.mjs";
 import { makeVariationRecipe, validRecipeValue as validValue, freezeRecipe as freeze, moveRecipeImage, recipeField } from "./recipe.js";
 import { sameDraft, hasSeedOverride } from "/shared/features/variations/recipe-model.mjs";
 export { RECIPE_FIELDS as EDITOR_FIELDS } from "./recipe.js";
+
+function savedRunResult(outcome, finished) {
+  const summary = finished.summary ?? finished;
+  const effectCounts = summary.effects ?? finished.effects;
+  const problem = (summary.problems ?? finished.problems)?.[0] ??
+    (summary.leftovers ?? finished.leftovers)?.[0]?.problem ?? outcome?.problem;
+  return { ...outcome, savedOutcome: finished.outcome ?? summary.outcome,
+    submitted: finished.submitted ?? summary.submitted ?? outcome?.submitted,
+    total: finished.total ?? summary.total ?? outcome?.total, effectCounts, problem };
+}
 const filename = isEntryLeaf;
 const allParameters = catalogue => catalogue.parameters ?? catalogueParams(catalogue);
 // Legacy-first ordering preserves existing manual aliases independently of layout.
@@ -1276,6 +1287,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
         show = true;
         outcome = ({ text: submitted || total ? summary + (reason ? ` — ${reason}` : "") : reason || "nothing submitted", reason, ok: complete,
           state: eligible ? "adopted" : complete ? "kept" : "unavailable", submitted, total, adopted: eligible, summaryProblem: scope,
+          problem: leftovers.values().next().value?.problem,
           effects: freeze(snapshotDraft(effects)), outcome: complete ? "accepted-plan" : !ticket.targets.every(originCurrent) ? "retired" : uncertain ? "uncertain-effects" : submitted ? "partial-effects" : "rejected" });
         // Only a complete, eligible run may close itself; failures stay on screen.
         closable = eligible;
@@ -1283,7 +1295,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       } catch (error) {
         show = owns(ticket);
         if (show && recipe.revision() !== ticket.editRevision) for (const target of ticket.targets) runOutcomes.set(target.id, freeze({ state: "issue", message: error.message }));
-        outcome = { text: error.message, ok: false, state: error.stale ? "stale" : "invalid", outcome: error.stale ? "retired" : "rejected", submitted, total, adopted: false, effects: freeze(snapshotDraft(effects)) };
+        outcome = { text: error.message, ok: false, state: error.stale ? "stale" : "invalid", outcome: error.stale ? "retired" : "rejected", submitted, total, adopted: false, problem: error.problem, effects: freeze(snapshotDraft(effects)) };
         return { status: owns(ticket) ? error.stale ? "stale" : "invalid" : "stale", submitted, total, adopted: false };
        } finally {
           const stop = stopProgress; stopProgress = null;
@@ -1291,13 +1303,13 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
          if (services.history) {
             try {
                finished ??= await finish(outcome?.ok ? null : outcome?.reason ?? outcome?.text ?? null);
-              if (finished?.summary?.effects || finished?.effects) {
-                const effectCounts = finished.summary?.effects ?? finished.effects, previous = outcome?.summaryProblem;
-                if (previous) {
+              if (finished) {
+                outcome = savedRunResult(outcome, finished);
+                const { effectCounts, summaryProblem: previous } = outcome;
+                if (previous && effectCounts) {
                   const next = variationProblem(previous.code, { ...previous, numbers: { ...previous.numbers, confirmed: effectCounts.confirmed, unknown: effectCounts.unknown } });
                   outcome = { ...outcome, summaryProblem: next, reason: outcome.reason.replace(problemText(previous), problemText(next)), text: outcome.text.replace(problemText(previous), problemText(next)) };
                 }
-                outcome = { ...outcome, effectCounts };
               }
               if (finished?.inputScaling) outcome = { ...outcome, inputScalingNotice: summarizeInputScalingSkips([finished.inputScaling.skipped]) };
               if (finished?.refreshProblem && owns(ticket)) { problems.report("history-refresh", finished.refreshProblem); closable = false; }
@@ -1309,7 +1321,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
                outcome = { ...outcome, historyError: error.message, reason: `${outcome?.reason || outcome?.text || "Run ended"}; ${failed}`, text: `${outcome?.text ?? "Run ended"}; ${failed}` }; }
            }
          }
-          if (!owns(ticket)) services.history?.notice?.(ticket.runId, variationProblem("run-retired", { severity: "warning", phase: "submission", runId: ticket.runId }));
+          if (!owns(ticket)) services.history?.notice?.(ticket.runId, closedRunNotice(ticket.runId, outcome?.savedOutcome ? outcome : null));
            if (show && owns(ticket)) result = Object.freeze(outcome);
          if (owns(ticket)) running = false;
          // The automatic close starts only once the run has fully ended.

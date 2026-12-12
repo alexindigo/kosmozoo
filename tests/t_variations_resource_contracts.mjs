@@ -292,7 +292,7 @@ Deno.test("contract: DynamicSlot keeps its nested DynamicCombo branches, default
   const schema = objectInfoView({ Control: { input: { required: { slot: ["COMFY_DYNAMICSLOT_V3", { slotType: "IMAGE", inputs: { required: {
     mode: ["COMFY_DYNAMICCOMBO_V3", { options: [{ key: "on", inputs: { required: { gain: ["FLOAT", { default: 0.5, min: 0, max: 1 }] } } },
       { key: "off", inputs: { required: { level: ["INT", { default: 3, lazy: true }] } } }] }],
-  } } }] } }, output: ["IMAGE"] }, Source: { input: {}, output: ["IMAGE"] } });
+  } } }] } }, output: ["IMAGE"] }, Source: { input: {}, output: ["IMAGE"] }, SaveImage: {} });
   assertEquals(schema.schemaError, null);
   const branches = schema.dynamicCombos.get("Control.slot.mode");
   assertEquals([...branches.keys()], ["on", "off"]);

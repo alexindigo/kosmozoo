@@ -36,7 +36,7 @@ Deno.test("typed Run: exact final request bytes preserve originals and whole ass
   if (directory) { await Deno.mkdir(directory, { recursive: true }); await Deno.writeTextFile(`${directory}/actual-prompt.json`, rig.bytes[0]); }
 });
 
-Deno.test("typed Run: an invalid known candidate is unsent; partial/uncertain never certify", async () => {
+Deno.test("typed Run: an invalid known candidate is excluded; partial/uncertain never certify", async () => {
   const schema = { declarations: new Map([["Custom.flag", { type: "BOOLEAN" }]]) };
   const rig = typedRunRig({ graph, schema });
   const body = await rig.request({ "node.flag": { enabled: true, values: [true, "false"] } });
@@ -46,9 +46,10 @@ Deno.test("typed Run: an invalid known candidate is unsent; partial/uncertain ne
     node: { ...graph.node, inputs: { ...graph.node.inputs, flag: true } },
     save: { ...graph.save, inputs: { ...graph.save.inputs, filename_prefix: "manual_source_00001_" } },
   }]);
-  assertEquals(result.data.outcome, "partial-effects");
-  assertEquals(result.data.effectCounts.unsent, 1);
-  assertEquals(result.data.errors.map(({ index, permutation, problem }) => [index, permutation["node.flag"], problem.code]), [[1, "false", "value-type"]]);
+  assertEquals(result.data.outcome, "accepted-plan");
+  assertEquals(result.data.effectCounts.unsent, 0);
+  assertEquals(result.data.errors, []);
+  assertEquals(result.data.exclusions.map(({ permutation, problem }) => [permutation["node.flag"], problem.code]), [["false", "value-type"]]);
   assertEquals(result.data.acknowledgement.accepted.map(({ index, promptId }) => [index, promptId]), [[0, "typed-1"]]);
   assertEquals(shared.acknowledgedFields(body, result.data), null);
 

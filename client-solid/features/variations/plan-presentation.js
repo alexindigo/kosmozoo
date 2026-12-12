@@ -15,7 +15,8 @@ export function planPresentation(plan, targets, { pending = false, error = "" } 
   if (n > 100 && !overLimit) notices.push(variationProblem("large-sweep", { severity: "warning", phase: "plan", numbers: { jobs: admitted.reduce((sum, target) => sum + target.count, 0), images: admitted.length, maximum: Math.max(...admitted.map(target => target.count)) } }));
   const chain = (plan ?? []).filter(target => target.counts).map(target => {
     const c = target.counts;
-    return `${targets[target.index].filename}: ${c.requested} requested parameters -> ${c.applicable} applicable -> ${c.distinct} distinct combinations -> ${c.excluded} unchanged excluded -> ${c.admitted} admitted jobs`;
+    const compatibility = c.compatibilityExcluded ?? 0;
+    return `${targets[target.index].filename}: ${c.requested} requested parameters -> ${c.applicable} applicable -> ${c.distinct} distinct combinations -> ${c.excluded - compatibility} unchanged excluded${compatibility ? ` -> ${compatibility} incompatible excluded` : ""} -> ${c.admitted} admitted jobs`;
   }).join("\n");
   return { n, overLimit, problemMessage, message, admitted, notices, countChain: chain, pending: checking,
     problems: new Map(problems.map(target => [targets[target.index].id, target.problem])),

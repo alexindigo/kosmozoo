@@ -2,10 +2,12 @@
 // target image came from. Its own object_info is the authority for what can run
 // there; the workflow and images come from the target (or its saved archive).
 import { sameOrigin, validOrigin } from "../../source-origin.mjs";
-import { parameterContract, parameterCurrent, sameJsonValue, stringifyExactJson } from "../../parameters.mjs";
+import { parameterContract, stringifyExactJson } from "../../parameters.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
 import { isModelFile, modelIdentity } from "./model-identity.mjs";
 import { variationProblem } from "./problems.mjs";
+import { graphCompatibility } from "./graph-compatibility.mjs";
+import { recordedNotice } from "./job-projection.mjs";
 
 const CHANNELS = ["params", "stringParams", "enumParams", "textParams", "parameters"];
 const text = value => typeof value === "string" ? value : stringifyExactJson(value);
@@ -45,21 +47,19 @@ function rankedChoices(current, values, model, limit = 3) {
 
 // Conflicts are evidence-based: a class the host does not list, or a value
 // outside a closed list the host declares. Unknown/custom inputs stay unflagged.
-export function destinationConflicts(parameters, graph, missing) {
-  const absent = new Set(missing ?? []), conflicts = {};
+export function destinationConflicts(parameters, facts) {
+  const blocked = facts.filter(fact => fact.status === "conflict"), conflicts = {};
   for (const parameter of parameters) {
-    const types = parameter.nodeIds.map(nodeId => String(graph[nodeId]?.class_type ?? ""));
-    const node = types.find(type => absent.has(type));
-    if (node) { conflicts[parameter.id] = { kind: "node", type: node }; continue; }
-    if (parameter.valueKind === "connection") continue;
-    const choices = parameterContract(parameter).choices;
-    if (choices?.evidence !== "closed" || !choices.values.length) continue;
-    const current = parameterCurrent(parameter);
-    if (choices.values.some(value => sameJsonValue(value, current))) continue;
-    const model = choices.values.every(isModelFile);
-    const suggestions = model ? rankedChoices(current, choices.values, true).map(({ value, counterpart }) => ({ value, counterpart }))
-      : closestChoices(current, choices.values);
-    conflicts[parameter.id] = { kind: "value", current, choices: choices.values, ...(model ? { model } : {}), suggestions };
+    const matches = blocked.filter(fact => parameter.nodeIds.includes(fact.nodeId));
+    const missing = matches.find(fact => fact.issue.code === "missing-class");
+    if (missing) { conflicts[parameter.id] = { kind: "node", type: missing.type }; continue; }
+    const choice = matches.find(fact => fact.key === parameter.key && fact.issue.code === "value-choice");
+    if (!choice) continue; // Non-choice conflicts are reported by tuple admission, not as picker suggestions.
+    const { value: current, choices } = choice.issue;
+    const model = choices.length > 0 && choices.every(isModelFile);
+    const suggestions = model ? rankedChoices(current, choices, true).map(({ value, counterpart }) => ({ value, counterpart }))
+      : closestChoices(current, choices);
+    conflicts[parameter.id] = { kind: "value", current, choices, ...(model ? { model } : {}), suggestions };
   }
   return conflicts;
 }
@@ -102,10 +102,8 @@ export async function inspectDestinationGraph(app, { graph, hash, name, original
   }
   if (inspected.error) return inspected;
   if (!inspected.outputClasses) return failure(inspected.schemaIssue?.code ?? "declarations-unavailable", `${inspected.context.origin.source}: node information unavailable: ${inspected.schemaError ?? "unknown error"}`, 502, { destination: inspected.context.origin.source, detail: inspected.schemaError, ...inspected.schemaIssue });
-  // On the image's own source the workflow already ran: behaviour is unchanged.
-  // Conflicts describe moving the workflow to a different host.
   const catalogue = projectInspection(inspected, name);
-  const missing = local ? [] : await destinationMissing(app, { graph, hash, name, originContext, inspected });
+  const missing = local ? inspected.missing ?? [] : await destinationMissing(app, { graph, hash, name, originContext, inspected });
   if (missing.length && original) {
     const absent = new Set(missing), keep = parameter => parameter.nodeIds.some(nodeId => absent.has(String(graph[nodeId]?.class_type ?? "")));
     for (const channel of CHANNELS) {
@@ -117,8 +115,11 @@ export async function inspectDestinationGraph(app, { graph, hash, name, original
     catalogue.outputNaming ??= original.outputNaming ?? null;
     if (!catalogue.outputNamingTargets?.length) catalogue.outputNamingTargets = original.outputNamingTargets ?? [];
   }
-  const conflicts = local ? {} : destinationConflicts(catalogue.parameters, graph, missing);
-  const { outputClasses, declarations, dynamicCombos, installed } = inspected;
-  return { schema: { outputClasses, declarations, dynamicCombos, installed }, catalogue: { ...catalogue, context: originContext ?? null,
-    destination: { origin: inspected.context.origin, missing, conflicts, unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } } };
+  const { outputClasses, declarations, dynamicCombos, installed, outputs } = inspected;
+  const schema = { outputClasses, declarations, dynamicCombos, installed, outputs, missing };
+  const facts = graphCompatibility(graph, schema, { recordedGraph: graph, origin: originContext?.origin, destination: inspected.context.origin });
+  const conflicts = destinationConflicts(catalogue.parameters, facts);
+  const recorded = recordedNotice(facts.filter(fact => fact.status === "recorded"), { phase: "destination", destination: inspected.context.origin.source });
+  return { schema, catalogue: { ...catalogue, context: originContext ?? null,
+    destination: { origin: inspected.context.origin, missing, conflicts, ...(recorded ? { recorded } : {}), unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } } };
 }

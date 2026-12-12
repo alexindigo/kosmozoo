@@ -117,12 +117,12 @@ export function mutateGraph(graph, permutation, params, dynamicCombos = null, { 
     if (writes.some(write => write.id === id)) applied.push(id);
   }
   if (!inputScaling) return { graph: clone, applied, writes };
-  const { dims, toggles, schema, roots, previewImages } = inputScaling;
+  const { dims, toggles, schema, roots, previewImages, projectInsertions } = inputScaling;
   const live = roots && new Set(roots.flatMap(id => [...dependencyClosure(clone, id)]));
   // Preview transfer identities are only dimension-lookup keys, not writes.
   const projection = Object.fromEntries(Object.entries(clone).filter(([id]) => !live || live.has(id)).map(([id, node]) =>
     [id, previewImages?.has(id) ? { ...node, inputs: { ...node.inputs, image: previewImages.get(id) } } : node]));
   const scaling = planInputScaling(projection, dims, toggles, schema);
-  if (!previewImages) insertInputScaling(clone, scaling.insertions);
+  if (!previewImages || projectInsertions) insertInputScaling(clone, scaling.insertions);
   return { graph: clone, applied, writes, inputScaling: scaling };
 }

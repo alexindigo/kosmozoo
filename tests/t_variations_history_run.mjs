@@ -61,7 +61,7 @@ Deno.test("history HTTP: newline text variations queue only addressable prefixes
   const png = testPng(10, 10, undefined, graph);
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
     const url = new URL(req.url);
-    if (url.pathname === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
+    if (url.pathname === "/api/object_info") return Response.json({ Text: {}, SaveImage: { output_node: true, input: {} } });
     if (url.pathname === "/api/view") return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
     if (url.pathname === "/api/prompt") {
       const bytes = new Uint8Array(await req.arrayBuffer());
@@ -155,7 +155,7 @@ Deno.test("history Seed mode: exact linked seeds reach prompts and are recorded 
   const png = testPng(10, 10, undefined, graph);
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
     const path = new URL(req.url).pathname;
-    if (path === "/api/object_info") return new Response(stringifyExactJson({ Seed: { input: { required: { seed: ["INT", { min, max }] } }, output: ["INT"] }, SaveImage: { output_node: true, input: {} } }));
+    if (path === "/api/object_info") return new Response(stringifyExactJson({ KSampler: {}, Seed: { input: { required: { seed: ["INT", { min, max }] } }, output: ["INT"] }, SaveImage: { output_node: true, input: {} } }));
     if (path === "/api/view") return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
     if (path === "/api/prompt") {
       jobs.push(parseExactJson(await req.text()));
@@ -232,6 +232,7 @@ Deno.test("history Seed mode follows the edited output path and leaves detached 
       KSampler: { input: { required: { seed: ["INT", { min: 9, max: 9 }] } } },
       SpareSampler: { input: { required: { seed: ["INT", { min: 4, max: 8 }] } } },
       NarrowSampler: { input: { required: { seed: ["INT", { min: 7, max: 7 }] } } },
+      IndependentSampler: {}, Text: {},
       SaveImage: { output_node: true, input: {} },
     });
     if (path === "/api/view") {
@@ -335,7 +336,7 @@ Deno.test("history job streaming: invalid middle job has durable unsent evidence
   const png = testPng(10, 10, undefined, graph);
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
     const path = new URL(req.url).pathname;
-    if (path === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
+    if (path === "/api/object_info") return Response.json({ Text: {}, SaveImage: { output_node: true, input: {} } });
     if (path === "/api/view") return new Response(req.method === "HEAD" ? null : png, { headers: { ETag: '"fixture"', "Content-Length": String(png.length) } });
     if (path === "/api/prompt") {
       jobs.push(await req.json());
@@ -435,6 +436,19 @@ async function recallFixture(work) {
     await work({ ctx, dir, graph, png, target, recipe, call, capture, run, catalogue, editorFor, reopen, jobs });
   } finally { await engine?.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
 }
+
+Deno.test("history Run records a naming-proof failure as unsent, not excluded", () => recallFixture(async f => {
+  f.recipe.write("naming", "root", "suffix", "{text.value}".repeat(12));
+  f.recipe.write("texts", "text.value", "text", "x".repeat(450));
+  const prepared = await f.capture([f.target]);
+  assertEquals(prepared.admittedTotal, 1, stringifyExactJson(prepared));
+  const result = await f.run(prepared, 0, f.target.origin);
+  assertEquals(result.data.effectCounts, { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: 1 }, stringifyExactJson(result));
+  assertEquals(f.jobs, []);
+  const effect = f.ctx.store.variationLogEffect(prepared.id, 0, "job-0");
+  assertEquals(effect.state, "rejected");
+  assert(parseExactJson(effect.result_json).problem.message.includes("Shorten Prefix or Suffix"));
+}));
 
 Deno.test("recall: archive failure at ordinal zero does not hide confirmed later targets or recipe-only runs", () => recallFixture(async f => {
   const { target, call, jobs } = f, missing = { ...target, id: "fake:missing.png", filename: "missing.png" };
@@ -563,7 +577,7 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
   let acceptance = "confirmed";
   const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
     const url = new URL(req.url);
-    if (url.pathname === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} } });
+    if (url.pathname === "/api/object_info") return Response.json({ LoadImage: {}, Test: {}, KSampler: {}, Text: {}, SaveImage: { output_node: true, input: {} } });
     if (url.pathname === "/api/view") {
       const bytes = (url.searchParams.get("type") === "input" ? inputs : outputs).get(url.searchParams.get("filename"));
       return bytes ? new Response(bytes, { headers: { ETag: '"fixture"' } }) : new Response(null, { status: 404 });

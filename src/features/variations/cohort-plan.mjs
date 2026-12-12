@@ -10,6 +10,7 @@ import { burnGraphReader } from "./burn-graph.mjs";
 import { graphEditImpact, inputScalingEnabled, mutateGraph } from "./graph-edits.mjs";
 import { findProducingOutputNode, outputNodeIndex } from "./inspection.mjs";
 import { intersectSeedBounds, seedResolver } from "./seed-mode.mjs";
+import { jobProjection, partitionCompatible, recordedNotice } from "./job-projection.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
   generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, validateNamingBase, parameterAliases } from "./shared.mjs";
 
@@ -63,26 +64,6 @@ export function countingTarget(target, recipe, resources, destination, index) {
     admitResourceTransfer(parameter);
   }
   return { ...target, resourceIdentities, currentIdentities, inputDims };
-}
-
-function previewInputScaling(graph, parameters, permutations, ranges, inputScaling) {
-  const skipped = {}, index = parameterIndex(parameters), rangeIds = new Set(Object.keys(ranges));
-  for (const permutation of permutations) {
-    const writes = [], previewImages = new Map();
-    for (const [id, value] of Object.entries(permutation)) {
-      const parameter = index.get(id);
-      if (parameter?.kind === "image" && typeof value !== "string") {
-        for (const nodeId of parameter.nodeIds) previewImages.set(nodeId, value);
-      } else writes.push([id, value]);
-    }
-    let evidence;
-    try {
-      evidence = mutateGraph(graph, Object.fromEntries(writes), parameters, inputScaling.schema.dynamicCombos,
-        { rangeIds, inputScaling: { ...inputScaling, previewImages } }).inputScaling;
-    } catch { continue; } // Dispatch owns invalid writes; an advisory cannot affect admission.
-    for (const { reason } of evidence.skips) skipped[reason] = (skipped[reason] ?? 0) + 1;
-  }
-  return { skipped };
 }
 
 function stepEvidence(target, parameters, axes, rangeIds, permutations) {
@@ -167,7 +148,8 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   const randomSeeds = seedResolver({ mode: compiled.seedMode, recipe: bound, graph: target.graph, schema: target.schema,
     filename: target.filename, catalogue, ranges, imageParams: plan.payload.imageParams, transfers: compiled.transfers });
   const options = { sameHost: !randomSeeds?.randomizesCurrent && reproducesOriginal(target.host, destination?.source) };
-  const kernel = permutationPlan(ranges, values, plan.payload.imageParams, options), count = kernel.total;
+  const kernel = permutationPlan(ranges, values, plan.payload.imageParams, options);
+  let count = kernel.total;
   const enabled = Object.values(recipe).flatMap(rows => Object.entries(rows)).filter(([, entry]) => entry.values.enabled);
   const absent = plan.operations.filter(op => op.channel === "ranges" && op.disposition === "absent-relative-numeric");
   const notices = absent.map(op => variationProblem("relative-absent", { severity: "warning", phase: "plan",
@@ -184,22 +166,10 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   if (!Number.isSafeInteger(count) || count > MAX_JOBS_PER_IMAGE) throw Object.assign(new Error(`${count} jobs for this image; the limit is ${MAX_JOBS_PER_IMAGE} per image. Reduce the axes or increase the increment.`), {
     code: "too-many", count: Number.isSafeInteger(count) ? count : 0, counts: { ...counts, admitted: 0 }, notices,
   });
-  if (plan.payload.relative) for (const [id, range] of Object.entries(ranges)) {
-    const requested = plan.payload.ranges[id];
-    if (!requested.enabled || requested.absolute || !requested.clamp) continue;
-    if (range.min === range.max && range.min == values[id]) notices.push(variationProblem("relative-clamped", { severity: "warning", phase: "plan", parameter: { id, label: recipe.numeric[id]?.metadata.label ?? id }, numbers: { from: String(requested.min), to: String(requested.max), current: String(values[id]), lo: String(range.min), hi: String(range.max), min: String(requested.clamp[0]), max: String(requested.clamp[1]), jobs: count } }));
-  }
   if (count <= 0) throw Object.assign(problemError(variationProblem("no-work", { phase: "plan", destination: destination?.source ?? target.host, names: kernel.axes.map(axis => recipe.numeric[axis.id]?.metadata.label ?? Object.values(recipe).map(rows => rows[axis.id]?.metadata.label).find(Boolean) ?? axis.id), numbers: { excluded: kernel.excluded } })), { counts, notices });
-  // Sealed admission counts tuples; only execution decides whether a tuple's
-  // final output name is valid. Preview may still collect shortening notices.
   const parameters = catalogue.parameters ?? catalogueParams(catalogue), aliases = parameterAliases(parameters);
   const naming = catalogue.outputNaming;
-  const pendingNames = Object.keys(bound.images).some(id => plan.payload.imageParams[id]?.enabled && plan.payload.imageParams[id].values.some(value => typeof value !== "string"));
-  if (naming) try { validateNamingBase(plan.payload, values, aliases, parameters); }
-  catch (error) {
-    error.problem = problemFrom(error, { phase: "naming", parameter: { id: "root", label: "Prefix/Suffix" }, numbers: { jobs: count } });
-    throw Object.assign(error, { counts: { ...counts, admitted: 0 }, notices });
-  }
+  const namingRequest = { ...plan.payload, ranges };
   const sealSeed = captureSeedBounds && randomSeeds?.mode === "per-run";
   const scaling = inputScalingEnabled(inputScaling) && target.graph && target.schema ? {
     toggles: inputScaling, dims: target.inputDims ?? new Map(), schema: target.schema,
@@ -207,8 +177,43 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   } : null;
   if (scaling && !scaling.roots.length) scaling.roots = outputNodeIndex(target.graph, target.schema.outputClasses);
   const scalingPreview = scaling && resourceIdentities;
-  const permutations = scalingPreview || includeBurn || previewNames && naming && !pendingNames || sealSeed && randomSeeds.varying
+  const pendingNames = Object.keys(bound.images).some(id => plan.payload.imageParams[id]?.enabled && plan.payload.imageParams[id].values.some(value => typeof value !== "string"));
+  let permutations = target.graph && target.schema || includeBurn || previewNames && naming && !pendingNames || sealSeed && randomSeeds.varying
     ? generatePermutations(ranges, values, plan.payload.imageParams, options) : null;
+  let exclusions = [], scalingSkips = {};
+  if (target.graph && target.schema) {
+    const destinationOrigin = destination ?? catalogue.destination?.origin ?? catalogue.context?.origin;
+    const context = { phase: "compile", destination: destinationOrigin?.source ?? target.host };
+    const { project } = jobProjection({ graph: target.graph, schema: target.schema, filename: target.filename, parameters,
+      namingRequest, currentValues: values, labelMap: aliases, sameHost: options.sameHost, randomSeeds, inputScaling: scaling,
+      provenance: target.provenance ?? { recordedGraph: target.graph, origin: target.origin ?? catalogue.context?.origin, destination: destinationOrigin },
+      baseWrites: target.baseWrites, preview: true, previewResources: !!resourceIdentities });
+    const partition = partitionCompatible(permutations, project, parameters, context);
+    ({ exclusions, scalingSkips } = partition);
+    permutations = partition.accepted;
+    counts.admitted = count = permutations.length;
+    if (exclusions.length) {
+      counts.excluded += exclusions.length;
+      counts.compatibilityExcluded = exclusions.length;
+      if (!count) throw Object.assign(problemError(exclusions[0].problem), { counts, notices, exclusions });
+      notices.push(variationProblem("compatibility-exclusions", { ...context, severity: "warning", numbers: { count: exclusions.length }, detail: exclusions[0].problem.statement }));
+    }
+    const recorded = recordedNotice(partition.recorded, { ...context, phase: "plan" });
+    if (recorded) notices.push(recorded);
+    for (let i = 0; i < absent.length; i++) notices[i] = problemFrom(notices[i], { numbers: { jobs: count } });
+  }
+  if (plan.payload.relative) for (const [id, range] of Object.entries(ranges)) {
+    const requested = plan.payload.ranges[id];
+    if (!requested.enabled || requested.absolute || !requested.clamp) continue;
+    if (range.min === range.max && range.min == values[id]) notices.push(variationProblem("relative-clamped", { severity: "warning", phase: "plan", parameter: { id, label: recipe.numeric[id]?.metadata.label ?? id }, numbers: { from: String(requested.min), to: String(requested.max), current: String(values[id]), lo: String(range.min), hi: String(range.max), min: String(requested.clamp[0]), max: String(requested.clamp[1]), jobs: count } }));
+  }
+  // Sealed admission counts tuples; only execution decides whether a tuple's
+  // final output name is valid. Preview may still collect shortening notices.
+  if (naming) try { validateNamingBase(plan.payload, values, aliases, parameters); }
+  catch (error) {
+    error.problem = problemFrom(error, { phase: "naming", parameter: { id: "root", label: "Prefix/Suffix" }, numbers: { jobs: count } });
+    throw Object.assign(error, { counts: { ...counts, admitted: 0 }, notices, exclusions });
+  }
   if (previewNames && naming && !pendingNames) for (const permutation of permutations) {
     try { notices.push(...variationOutputName(naming, { ...plan.payload, ranges }, permutation, values, aliases, parameters, options).notices); }
     catch { /* Per-job naming failures are recorded by dispatch, not admission. */ }
@@ -218,9 +223,9 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   const seedBounds = !sealSeed ? null : randomSeeds.varying
     ? permutations.reduce((bounds, job) => intersectSeedBounds(bounds, randomSeeds.afterEdits(job)?.bounds), null)
     : randomSeeds.afterEdits()?.bounds;
-  return { count, plan, compiled, notices, counts, randomSeeds, seedBounds,
+  return { count, plan, compiled, notices, counts, randomSeeds, seedBounds, exclusions,
     ...(scaling ? { inputScaling: scaling } : {}),
-    ...(scalingPreview ? { scalingPreview: previewInputScaling(target.graph, parameters, permutations, ranges, scaling) } : {}),
+    ...(scalingPreview ? { scalingPreview: { skipped: scalingSkips } } : {}),
     ...(includeBurn ? { burn: burnEvidence(target, bound, permutations, burnGroupLimit, randomSeeds, parameters, ranges, kernel.axes) } : {}) };
 }
 
@@ -232,24 +237,18 @@ export function foldCohortTarget(target, index, { cohortMode, recipe, destinatio
   const seedEvidence = includeBurn && target.catalogue ? { seedOverridden: hasSeedOverride(recipe, target.catalogue) } : {};
   try {
     if (target.problem) throw Object.assign(new Error(target.problem.message), { code: target.problem.code, problem: isVariationProblem(target.problem) ? target.problem : undefined });
-    const missing = target.catalogue.destination?.missing ?? [];
+    const missing = target.graph && target.schema ? [] : target.catalogue.destination?.missing ?? [];
     if (missing.length) throw problemError(variationProblem("missing-class", { phase: "destination", destination: destination?.source ?? "destination", names: missing }));
-    // Unchanged closed-choice conflicts are not repaired by merely selecting a
-    // destination. Ordinary enabled edits must supply a compatible value.
-    const bound = bindCohortRecipe(recipe, target.catalogue);
-    for (const [id, conflict] of Object.entries(target.catalogue.destination?.conflicts ?? {})) {
-      if (conflict.kind === "node") continue; // covered by missing classes
-      const entry = Object.values(bound).map(rows => rows[id]).find(Boolean);
-      if (!entry?.values.enabled) throw problemError(variationProblem("destination-value", { phase: "destination", destination: destination?.source ?? "destination", parameter: { id, label: entry?.metadata.label ?? id }, value: conflict.current, numbers: { options: conflict.choices?.length ?? 0 } }));
-    }
-    const { count, counts, notices, burn, seedBounds, scalingPreview } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit, previewNames, captureSeedBounds: !!captureSeedBounds, inputScaling });
+    const { count, counts, notices, burn, seedBounds, scalingPreview, exclusions } = planTarget({ target, cohortMode, recipe, destination, resourceIdentities: target.resourceIdentities, includeBurn, burnGroupLimit, previewNames, captureSeedBounds: !!captureSeedBounds, inputScaling });
     if (seedBounds) captureSeedBounds(seedBounds);
     return { index, count, problem: null, counts, notices: notices.map(withTarget), ...seedEvidence, ...(burn ? { burn } : {}),
+      ...(exclusions.length ? { exclusions: exclusions.map(item => ({ ...item, problem: withTarget(item.problem) })) } : {}),
       ...(scalingPreview ? { inputScaling: scalingPreview } : {}) };
   } catch (error) {
     const problem = problemFrom(Object.assign(error, { code: error.problem?.code ?? error.code ?? (/work budget/.test(error.message) ? "work-budget" : "invalid-plan") }), {
       phase: "plan", destination: destination?.source ?? target.host, target: identity, ...(error.count !== undefined ? { numbers: { count: error.count } } : {}) });
     return { index, count: error.count ?? 0, problem, ...seedEvidence, ...(error.counts ? { counts: error.counts } : {}),
+      ...(error.exclusions?.length ? { exclusions: error.exclusions.map(item => ({ ...item, problem: withTarget(item.problem) })) } : {}),
       ...(error.notices?.length ? { notices: error.notices.map(withTarget) } : {}) };
   }
 }

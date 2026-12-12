@@ -1,8 +1,10 @@
-import { assertEquals } from "jsr:@std/assert";
+import { assertEquals, assertMatch } from "jsr:@std/assert";
 import { planCohort, countingTarget } from "../src/features/variations/cohort-plan.mjs";
 import { MAX_JOBS_PER_IMAGE } from "../src/features/variations/shared.mjs";
 import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
 import { editorRig } from "./helpers/variation-editor.mjs";
+import { typedRunRig } from "./helpers/typed-run.mjs";
+import { objectInfoView } from "../src/backings/comfy.mjs";
 
 function fixture() {
   const rig = editorRig();
@@ -25,6 +27,59 @@ Deno.test("cohort planner: each target owns its current tuple; mixed zero/valid 
   const zero = { ...target, catalogue: { ...target.catalogue, parameters: target.catalogue.parameters.map(p => p.id === "n.denoise" ? { ...p, current: .9, currentValue: .9 } : p) } };
   assertEquals(planCohort({ targets: [zero, target, target], cohortMode: "bulk", recipe }).map(p => [p.count, p.problem?.code ?? null]),
     [[0, "no-work"], [1, null], [1, null]]);
+});
+
+Deno.test("graph compatibility parity: the plan and final compile admit the same recorded values", async () => {
+  const { recipe } = await fixture();
+  const schema = objectInfoView({ KSampler: { input: { required: { denoise: ["FLOAT", { min: 0, max: 1, step: .01 }] } }, output: ["LATENT"] },
+    CLIPLoader: { input: { optional: { device: [["default", "cpu"], { advanced: true }] } }, output: ["CLIP"] },
+    SaveImage: { input: { required: { filename_prefix: ["STRING", {}] } }, output_node: true } });
+  const graph = { "459:453": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
+    "459:477": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
+    n: { class_type: "KSampler", inputs: { denoise: .5, clip1: ["459:453", 0], clip2: ["459:477", 0] } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["n", 0] } } };
+  const rig = typedRunRig({ graph, schema });
+  const catalogue = await rig.probe(), origin = catalogue.context.origin;
+  const [plan] = planCohort({ targets: [{ host: "fake", filename: "source_00001_.png", graph, catalogue, schema, origin }],
+    cohortMode: "single", recipe, destination: origin });
+  const final = await rig.run(await rig.request({}, { "n.denoise": { enabled: true, min: .9, max: .9, increment: .01 } }));
+  assertEquals([plan.count, final.data.submitted], [1, 1]);
+  assertEquals([plan.problem, final.data.problem ?? null], [null, null]);
+});
+
+Deno.test("graph compatibility parity: valid, mixed, and fully excluded dynamic branches", async () => {
+  const { recipe } = await fixture();
+  const options = ["original", "valid", "invalid"].map(key => ({ key, inputs: { required: {
+    gain: ["FLOAT", { default: 2, max: key === "invalid" ? 1 : 3 }],
+  } } }));
+  const schema = objectInfoView({
+    KSampler: { input: { required: { denoise: ["FLOAT", { min: 0, max: 1, step: .01 }], mode: ["COMFY_DYNAMICCOMBO_V3", { options }] } } },
+    SaveImage: { output_node: true },
+  });
+  const graph = { n: { class_type: "KSampler", inputs: { denoise: .5, mode: "original", "mode.gain": 2 } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["n", 0] } } };
+  for (const [picks, committed, excluded] of [
+    [["valid"], ["valid"], []],
+    [["invalid", "valid"], ["valid"], ["invalid"]],
+    [["invalid"], [], ["invalid"]],
+  ]) {
+    const rig = typedRunRig({ graph, schema }), catalogue = await rig.probe(), origin = catalogue.context.origin;
+    const selector = catalogue.parameters.find(p => p.id === "n.mode");
+    const raw = structuredClone(recipe);
+    raw.enums["n.mode"] = { metadata: { ...selector, label: "Mode" }, values: { enabled: true, picks } };
+    const [plan] = planCohort({ targets: [{ host: "fake", filename: "source_00001_.png", graph, catalogue, schema, origin }],
+      cohortMode: "single", recipe: raw, destination: origin });
+    const final = await rig.run(await rig.request({ "n.mode": { enabled: true, values: picks } },
+      { "n.denoise": { enabled: true, min: .9, max: .9, increment: .01 } }));
+    assertEquals([plan.count, final.data.submitted], [committed.length, committed.length], JSON.stringify({ picks, plan, final }));
+    assertEquals(rig.bytes.map(job => JSON.parse(job).prompt.n.inputs.mode), committed);
+    assertEquals(plan.exclusions?.map(({ permutation }) => permutation["n.mode"]) ?? [], excluded);
+    assertEquals(final.data.exclusions?.map(({ permutation }) => permutation["n.mode"]) ?? [], excluded);
+    assertEquals(plan.exclusions?.map(({ problem }) => problem.code) ?? [], excluded.map(() => "value-bound"));
+    assertEquals(final.data.exclusions?.map(({ problem }) => problem.code) ?? [], excluded.map(() => "value-bound"));
+    if (committed.length && excluded.length) assertMatch(plan.notices[0].message, /excluding 1 combination.*declared maximum/i);
+    if (!committed.length) assertEquals(plan.problem?.code, "value-bound");
+  }
 });
 
 Deno.test("cohort planner: destination alone supplies exactly one job", async () => {

@@ -12,7 +12,7 @@
 import {
   generatePermutations, permutationAxes, permutationPlan, resolveRelativeRanges,
   parameterIndex, parameterCurrent, catalogueParams, parameterAliases, validRunAcknowledgement, runOperationFields, targetRunPlan,
-  composeOutputName, variationOutputName, validateNamingBase, reproducesOriginal, MAX_JOBS_PER_IMAGE,
+  validateNamingBase, reproducesOriginal, MAX_JOBS_PER_IMAGE,
 } from "./shared.mjs";
 import { validEntryName, backingFor as defaultBackingFor } from "../../backings/index.mjs";
 import { sourceOrigin, sameOrigin, validOrigin, validContext, expectedOrigin } from "../../source-origin.mjs";
@@ -21,13 +21,12 @@ import { sha256 } from "../../cache.mjs";
 import { IMAGE_EXTENSIONS, mediaExtension } from "../../backings/mime.mjs";
 import { listImages, readImage, imageByteCount, folderError } from "./folder-images.mjs";
 import { inspectImage } from "./image-inspection.mjs";
-import { writeRandomSeed } from "./seed-mode.mjs";
-import { graphEditImpact, mutateGraph } from "./graph-edits.mjs";
+import { graphEditImpact } from "./graph-edits.mjs";
 import { readJson, mediaHeaders } from "../../routes.mjs";
 import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
-import { compileDiscreteAxes, validateFinalGraph } from "./compile.mjs";
-import { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets,
-  outputPath, stripExtension, inspectSource, projectInspection } from "./inspection.mjs";
+import { compileDiscreteAxes, validateFinalLinks } from "./compile.mjs";
+import { parameterCatalogue, outputNodeIndex, outputPath, inspectSource, projectInspection } from "./inspection.mjs";
+import { compatibilityProblem, jobProjection, partitionCompatible } from "./job-projection.mjs";
 import { registerHistory } from "./history-routes.mjs";
 import { registerPexels } from "./pexels.mjs";
 import { inspectDestination } from "./destination.mjs";
@@ -36,6 +35,7 @@ import { problemRoutes } from "./problem-transport.mjs";
 import { variationProblem, problemFrom, problemError, backendProblem, effectCounts } from "./problems.mjs";
 export { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets } from "./inspection.mjs";
 export { mutateGraph } from "./graph-edits.mjs";
+export { narrowToOneOutputNode, wrapAllOutputPrefixes } from "./job-projection.mjs";
 
 const exactResponse = (value, init = {}) => new Response(stringifyExactJson(value), {
   ...init, headers: { "Content-Type": "application/json", ...init.headers },
@@ -68,7 +68,7 @@ function survivingAxes(graph, writes, inspection, namingProofs = []) {
 // Partition final-graph checks by whether mutation, branch selection or output
 // narrowing can change that fact. A link also depends on its destination node
 // surviving narrowing, even where the input holding it is itself unchanged.
-function jobValidation(graph, parameters, schema, axes, producing, outputClasses, namingTargets, randomSeeds) {
+function jobLinkValidation(graph, parameters, schema, axes, producing, outputClasses, namingTargets) {
   const { changed, dynamic, canChangeEdges } = graphEditImpact(graph, parameters, schema, axes);
   const base = { ...graph }, maybeRemoved = new Set();
   if (producing) {
@@ -81,50 +81,13 @@ function jobValidation(graph, parameters, schema, axes, producing, outputClasses
   const named = new Set(namingTargets.map(target => target.nodeId));
   const input = (id, key) => dynamic.has(id) || changed.get(id)?.has(key) || named.has(id) && key === "filename_prefix" || maybeRemoved.has(id);
   const link = (id, key, edge) => input(id, key) || maybeRemoved.has(String(edge[0]));
-  const stableSeeds = new Set(!randomSeeds?.varying ? randomSeeds?.resolve(graph)?.carriers.map(({ id }) => id) : []);
-  const value = p => input(p.nodeIds[0], p.key) || stableSeeds.has(p.id) || randomSeeds?.varying && (p.key === "seed" || p.key === "noise_seed");
-  validateFinalGraph(base, parameters, schema, { link: (...args) => !link(...args), value: p => !value(p) });
-  return final => validateFinalGraph(final, parameters, schema, { link, value });
+  validateFinalLinks(base, schema, (...args) => !link(...args));
+  return final => validateFinalLinks(final, schema, link);
 }
 
 // --- output nodes ----------------------------------------------------------------
 
-function writeOutputNames(graph, targets, pfx, sfx, { values = {}, proofs = [] } = {}) {
-  const written = [];
-  for (const target of targets) {
-    const node = graph[target.nodeId];
-    if (!node?.inputs) throw problemError(variationProblem("producer-missing", { phase: "naming", node: target.nodeId }));
-    const result = composeOutputName(target, values, pfx, sfx);
-    node.inputs.filename_prefix = result.value;
-    if (result.selected) proofs.push({ ...result, nodeId: target.nodeId });
-    written.push(target.nodeId);
-  }
-  return written;
-}
-
 export { HEADROOM, OUTPUT_NAME_BUDGET as NAME_MAX_WITHOUT_COUNTER } from "./shared.mjs";
-
-// Wrap ONLY the producing node's filename_prefix. Other output nodes stay
-// only when the producer depends on them, including through lazy inputs.
-export function narrowToOneOutputNode(graph, producingId, basename, pfx, sfx, outputClasses, options = {}) {
-  const dependencies = dependencyClosure(graph, producingId);
-  let kept = 0, dropped = 0;
-  for (const nid of outputNodeIndex(graph, outputClasses)) {
-    if (dependencies.has(nid)) { kept++; continue; }
-    delete graph[nid];
-    dropped++;
-  }
-  const target = options.targets?.find(target => target.nodeId === producingId) ?? {
-    nodeId: producingId, directory: outputPath(graph[producingId].inputs.filename_prefix).directory, sourceStem: outputPath(basename).leaf };
-  return { kept, dropped, written: writeOutputNames(graph, [target], pfx, sfx, options) };
-}
-
-// Fallback: wrap every output node's own prefix with the user's pfx/sfx.
-// The same shared writer keeps affixes whole and folds only the source stem.
-export function wrapAllOutputPrefixes(graph, pfx, sfx, outputClasses, options = {}) {
-  const targets = options.targets ?? outputNamingTargets(graph, "", null, outputClasses);
-  return writeOutputNames(graph, targets, pfx, sfx, options);
-}
 
 // The lineage tag: ComfyUI writes every extra_pnginfo key as a JSON-encoded
 // PNG text chunk, so a variation's output PNG carries where it came from —
@@ -242,7 +205,7 @@ export function register(app, historyOptions) {
   });
 
   const invalidRequest = detail => Response.json({ error: detail, problem: variationProblem("run-request", { phase: "submission", detail }) }, { status: 400 });
-  async function executeTarget({ body, inspection, journal }) {
+  async function executeTarget({ body, inspection, journal, provenance, baseWrites }) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalidRequest("JSON object required");
     const { id, host, filename, ranges, relative, imageParams, acknowledgement, context } = body;
     if (!id || !host || !filename || !ranges) {
@@ -299,18 +262,15 @@ export function register(app, historyOptions) {
     console.log(`[variations] run ${host}:${filename} — ${permutations.length} permutations over ${axes.imgEnabled.length} enum/text axes`);
 
     // Output nodes by object_info's output_node flag, indexed once per run.
-    const producing = outputClasses?.size
-      ? findProducingOutputNode(graph, filename, outputClasses)
-      : null;
+    const namingRequest = { ...body, ranges: resolvedRanges, imageParams: selectedValues };
+    const projection = { graph, schema: r, filename, parameters: fullInspection, namingRequest, currentValues, labelMap, sameHost,
+      provenance: provenance ?? { recordedGraph: graph, origin: r.context.origin, destination: context.origin },
+      baseWrites, randomSeeds, inputScaling: journal?.inputScaling, runSeed: journal?.runSeed };
+    const { project, producing, namingTargets, firstNamingTarget } = jobProjection(projection);
     if (filename.includes("/") && !producing) {
       const directory = outputPath(filename).directory;
       return Response.json({ error: "Cannot identify an unambiguous producing output directory for this image", problem: variationProblem("producer-ambiguous", { phase: "naming", target: { name: filename, source: host }, directory, numbers: { outputs: outputNodeIndex(graph, outputClasses).filter(id => outputPath(graph[id].inputs?.filename_prefix ?? "").directory === directory).length } }) }, { status: 400 });
     }
-
-    const namingTargets = outputNamingTargets(graph, filename, producing?.id, outputClasses ?? new Set());
-    const firstNamingTarget = namingTargets.find(target => target.nodeId === producing?.id) ?? namingTargets[0];
-    const namingRequest = { ...body, ranges: resolvedRanges, imageParams: selectedValues };
-    const originalBasename = stripExtension(outputPath(filename).leaf);
 
     const errors = [];
     const accepted = [];
@@ -328,36 +288,33 @@ export function register(app, historyOptions) {
     try {
       if (!firstNamingTarget) throw problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source }));
       validateNamingBase(namingRequest, currentValues, labelMap, fullInspection);
-      validateJob = jobValidation(graph, fullInspection, r, new Set([...rangeIds, ...Object.keys(selectedValues)]), producing,
-        outputClasses, producing ? [firstNamingTarget] : namingTargets, randomSeeds);
+      validateJob = jobLinkValidation(graph, fullInspection, r, new Set([...rangeIds, ...Object.keys(selectedValues)]), producing,
+        outputClasses, producing ? [firstNamingTarget] : namingTargets);
     } catch (error) { return rejectPlan(error); }
 
+    const compatibilityContext = { phase: "compile", target: { id, name: filename, source: host }, destination: context.origin.source };
+    const { accepted: admitted, exclusions } = partitionCompatible(permutations,
+      randomSeeds ? jobProjection({ ...projection, preview: true }).project : project, fullInspection, compatibilityContext);
+    permutations = admitted;
+    const exclusionEvidence = exclusions.length ? { exclusions } : {};
+    if (!permutations.length) {
+      const { problem } = exclusions[0];
+      return exactResponse({ error: problem.message, problem, outcome: "rejected", submitted: 0, total: 0,
+        errors: [], effectCounts: effectCounts([], 0), ...exclusionEvidence }, { status: 400 });
+    }
+
     const prepareJob = perm => {
-      const { graph: mutated, applied, writes } = mutateGraph(graph, perm, fullInspection, r.dynamicCombos, { rangeIds });
+      const { authored: mutated, final, applied, writes, namingProofs, namingWrites, namingError, seed, scaling, facts } = project(perm);
       // Only the kernel's empty identity tuple on another destination needs no
       // graph-axis writes. Naming/final graph/off-selection proofs still follow.
       if (applied.length === 0 && (sameHost || Object.keys(perm).length > 0)) {
         throw problemError(variationProblem("mutation-empty", { phase: "mutation", names: Object.keys(perm), numbers: { planned: permutations.length } }));
       }
 
-      const namingProofs = [];
-      // Validate every explicit output prefix, including retained dependencies,
-      // without giving those dependencies new sidebar-affix writes.
-      for (const target of namingTargets) if (Object.hasOwn(perm, target.parameterId)) {
-        composeOutputName(target, perm, "", "", { preliminary: !producing || target.nodeId === producing.id });
-      }
-      const projection = variationOutputName(firstNamingTarget, namingRequest, perm, currentValues, labelMap, fullInspection, { sameHost });
-      if (!projection.complete) throw problemError(projection.problems[0]);
-      const { prefix: pfx, suffix: sfx } = projection;
-      const options = { targets: namingTargets, values: perm, proofs: namingProofs };
-      const namingWrites = producing
-        ? narrowToOneOutputNode(mutated, producing.id, originalBasename, pfx, sfx, outputClasses, options).written
-        : wrapAllOutputPrefixes(mutated, pfx, sfx, outputClasses, options);
-
-      // Explicit edits may disconnect another branch. Discover the live carriers
-      // in the composed prompt before drawing, writing or recording a job seed.
-      const seed = writeRandomSeed(mutated, randomSeeds, journal?.runSeed, r);
+      if (namingError) throw namingError;
       validateJob(mutated);
+      const conflict = facts.find(fact => fact.status === "conflict");
+      if (conflict) throw problemError(compatibilityProblem(conflict, fullInspection, compatibilityContext));
 
       const surviving = survivingAxes(mutated, writes, fullInspection, namingProofs);
       // Only writer-owned targets certify naming. outputName guarantees whole
@@ -374,12 +331,11 @@ export function register(app, historyOptions) {
       const outputNames = namingWrites.map(nodeId => ({ nodeId, value: mutated[nodeId].inputs.filename_prefix }));
       // The synthetic routing must not erase proof of an explicit connection
       // write. Verify the composed graph above, then scale its surviving inputs.
-      const scaled = journal?.inputScaling && mutateGraph(mutated, {}, [], null, { inputScaling: journal.inputScaling });
-      const inputScaling = scaled && {
-        scaled: scaled.inputScaling.insertions.map(({ consumers, ...fact }) => fact),
-        skips: scaled.inputScaling.skips.map(({ image, ...skip }) => ({ ...skip, image: typeof image === "string" ? image : null })),
+      const inputScaling = scaling && {
+        scaled: scaling.insertions.map(({ consumers, ...fact }) => fact),
+        skips: scaling.skips.map(({ image, ...skip }) => ({ ...skip, image: typeof image === "string" ? image : null })),
       };
-      return { mutated: scaled?.graph ?? mutated, applied: appliedPlan, selections, naming, outputNames, inputScaling,
+      return { mutated: final, applied: appliedPlan, selections, naming, outputNames, inputScaling,
         randomSeed: seed !== undefined && randomSeeds.mode === "per-job" ? String(seed) : undefined };
     };
     const responses = [];
@@ -440,7 +396,7 @@ export function register(app, historyOptions) {
     errors.sort((a, b) => a.index - b.index);
     if (errors.length) console.error(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}, ${errors.length} failed`);
     else console.log(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}`);
-    const result = { submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations,
+    const result = { submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations, ...exclusionEvidence,
       outcome: retired ? "retired" : uncertain ? "uncertain-effects" : errors.length ? submitted ? "partial-effects" : "rejected" : "accepted-plan",
       acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context, accepted },
     };

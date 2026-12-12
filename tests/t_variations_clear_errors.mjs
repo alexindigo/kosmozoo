@@ -138,6 +138,28 @@ Deno.test("silent rows 179,249,263: failed timing, retired photo choice and reti
   assertEquals(notices.at(-1).code, "run-retired");
 });
 
+Deno.test("Closing before History finishes publishes durable sent count and refusal without publishing an editor result", async () => {
+  let finish, entered, id;
+  const finishing = new Promise(resolve => { finish = resolve; });
+  const began = new Promise(resolve => { entered = resolve; });
+  const notices = [], problem = variationProblem("enqueue-rejected", { target: { name: "long-filename.png" },
+    detail: "Controlled refusal", destination: "fake", numbers: { index: 1, total: 1, status: 400 } });
+  const rig = editorRig({ history: {
+    capture: async ticket => { id = ticket.runId; return { admittedTotal: 1 }; },
+    stream: async () => [{ problem }],
+    finish: () => { entered(); return finishing; },
+    notice: (runId, problem) => notices.push({ runId, problem }),
+  } });
+  const run = rig.editor.run(); await began;
+  rig.editor.dispose();
+  const effects = { sent: 1, confirmed: 0, partial: 0, unknown: 0, unsent: 0 };
+  finish({ outcome: "rejected", submitted: 0, total: 1, effects, problems: [problem], leftovers: [{ index: 0, problem }] });
+  assertEquals((await run).status, "stale");
+  assertEquals(rig.editor.result(), null);
+  assertEquals(notices.map(({ runId, problem }) => [runId, problem.code, problem.message]),
+    [[id, "run-settled", "Run rejected: 1 of 1 jobs sent. Controlled refusal"]]);
+});
+
 Deno.test("problem contract retains identities, phase, numbers, effects and recovery across catches", () => {
   const problem = variationProblem("relative-absent", { target: { index: 1, source: "fake", name: "b.png" }, parameter: { id: "n.steps", label: "Steps" }, numbers: { jobs: 2, applied: 1, selected: 2 } });
   assertEquals(problem.message, "b.png: Steps is absent, so its relative sweep is not applied. 2 jobs use 1 of 2 selected parameters.");

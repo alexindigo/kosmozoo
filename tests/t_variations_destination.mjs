@@ -7,6 +7,7 @@ import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mj
 import { parameterCurrent, parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
 import { closestChoices, destinationConflicts, destinationUnchecked } from "../src/features/variations/destination.mjs";
 import { sourceOrigin } from "../src/source-origin.mjs";
+import { graphCompatibility } from "../src/features/variations/graph-compatibility.mjs";
 
 Deno.test("destination: closest choices rank similar model names and omit weak matches", () => {
   assertEquals(closestChoices("models/flux1-dev.safetensors", ["flux1-dev-fp8.safetensors", "sdxl.safetensors", "flux1-schnell.safetensors"]),
@@ -17,14 +18,16 @@ Deno.test("destination: closest choices rank similar model names and omit weak m
 });
 
 Deno.test("destination: conflicts are only missing classes and values outside a declared closed list", () => {
-  const graph = { a: { class_type: "Ckpt" }, b: { class_type: "Fancy" }, c: { class_type: "Free" } };
+  const graph = { a: { class_type: "Ckpt", inputs: { ckpt: "x.safetensors", ok: "y.safetensors" } },
+    b: { class_type: "Fancy", inputs: { value: 1 } }, c: { class_type: "Free", inputs: { text: "anything" } } };
   const parameters = [
-    { id: "a.ckpt", nodeIds: ["a"], valueKind: "string", currentValue: "x.safetensors", schema: { status: "known", type: "COMBO", options: ["y.safetensors"] } },
-    { id: "a.ok", nodeIds: ["a"], valueKind: "string", currentValue: "y.safetensors", schema: { status: "known", type: "COMBO", options: ["y.safetensors"] } },
+    { id: "a.ckpt", key: "ckpt", nodeIds: ["a"], valueKind: "string", schema: { status: "known", type: "COMBO", options: ["y.safetensors"] } },
+    { id: "a.ok", key: "ok", nodeIds: ["a"], valueKind: "string", schema: { status: "known", type: "COMBO", options: ["y.safetensors"] } },
     { id: "b.value", nodeIds: ["b"], valueKind: "number", currentValue: 1, schema: { status: "unavailable" } },
     { id: "c.text", nodeIds: ["c"], valueKind: "string", currentValue: "anything", schema: { status: "unavailable" } },
   ];
-  const conflicts = destinationConflicts(parameters, graph, ["Fancy"]);
+  const conflicts = destinationConflicts(parameters, graphCompatibility(graph, { missing: ["Fancy"],
+    declarations: new Map(parameters.slice(0, 2).map(p => [`Ckpt.${p.key}`, p.schema])) }));
   assertEquals(Object.keys(conflicts).sort(), ["a.ckpt", "b.value"]);
   assertEquals(conflicts["a.ckpt"].kind, "value");
   assertEquals(conflicts["a.ckpt"].model, true);
@@ -46,9 +49,11 @@ Deno.test("destination: model counterpart evidence outranks similarity without c
     ["mixed", current, [turbo, counterpart, "automatic"]],
     ["mode", "automatic-old", ["automatic", "manual"]],
     ["weak", "x-e4m3fn-fp8-convrot-int8.safetensors", ["x.pt", "unrelated.ckpt"]],
-  ].map(([id, currentValue, options]) => ({ id, nodeIds: ["a"], valueKind: "string", currentValue, schema: { status: "known", type: "COMBO", options } }));
+  ].map(([id, currentValue, options]) => ({ id, key: id, nodeIds: ["a"], valueKind: "string", currentValue, schema: { status: "known", type: "COMBO", options } }));
   assertEquals(closestChoices(current, choices)[0], turbo, "would have picked Turbo by similarity alone");
-  const conflicts = destinationConflicts(parameters, { a: { class_type: "SyntheticLoader" } }, []);
+  const graph = { a: { class_type: "SyntheticLoader", inputs: Object.fromEntries(parameters.map(p => [p.key, p.currentValue])) } };
+  const conflicts = destinationConflicts(parameters, graphCompatibility(graph, {
+    declarations: new Map(parameters.map(p => [`SyntheticLoader.${p.key}`, p.schema])) }));
   assertEquals(conflicts.model.suggestions, [
     { value: counterpart, counterpart: true }, { value: turbo, counterpart: false }, { value: otherwise, counterpart: false },
   ]);
@@ -72,6 +77,75 @@ function recipeFor(catalogue) {
   }
   return r;
 }
+
+Deno.test("recorded values: saved HTTP Run enqueues unchanged cuda only at the recorded origin", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-recorded-values-" });
+  const filename = "source_00001_.png", id = `a:${filename}`;
+  const graph = { "459:453": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
+    "459:477": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
+    n: { class_type: "Sampler", inputs: { cfg: 3, clip1: ["459:453", 0], clip2: ["459:477", 0] } },
+    save: { class_type: "SaveImage", inputs: { images: ["n", 0], filename_prefix: "source" } } };
+  const bytes = testPng(8, 9, undefined, graph);
+  const info = { SaveImage: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
+    Sampler: { input: { required: { cfg: ["FLOAT", { min: 0, max: 10, step: 1 }] } } },
+    CLIPLoader: { input: { optional: { device: [["default", "cpu"], { advanced: true }] } } } };
+  const jobs = { a: [], b: [] };
+  const servers = Object.keys(jobs).map(source => Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/object_info") return Response.json(info);
+    if (source === "a" && url.pathname === "/api/view" && url.searchParams.get("filename") === filename) {
+      return new Response(req.method === "HEAD" ? null : bytes, { headers: { ETag: '"recorded"', "Content-Length": String(bytes.length) } });
+    }
+    if (url.pathname === "/api/prompt") {
+      jobs[source].push(await req.json());
+      return Response.json({ prompt_id: `${source}-${jobs[source].length}`, node_errors: {} });
+    }
+    return new Response(null, { status: 404 });
+  }));
+  let engine;
+  try {
+    engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`,
+      KOZMOZOO_PLUGINS: `${dir}/no-plugins`, KOZMOZOO_HOSTS: servers.map((server, i) => `${i ? "b" : "a"}=127.0.0.1:${server.addr.port}`).join(",") } });
+    const call = async (path, body) => {
+      const response = await engine.router.handle(new Request(`http://localhost/api/features/variations${path}`, body === undefined ? {} : {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body),
+      }));
+      return { status: response.status, data: parseExactJson(await response.text()) };
+    };
+    await engine.ctx.ingest.ensure("a", filename);
+    const { data: probe } = await call(`/probe/${encodeURIComponent(id)}`);
+    const collections = await (await engine.router.handle(new Request("http://localhost/api/collections"))).json();
+    const a = probe.context.origin, b = sourceOrigin("b", collections.b);
+    const target = { id, host: "a", filename, origin: a, context: probe.context };
+    const reviewed = await call(`/probe/${encodeURIComponent(id)}?destination=${encodeURIComponent(JSON.stringify(a))}`);
+    assertEquals(reviewed.data.destination.recorded.numbers.count, 2);
+    const raw = recipeFor(probe);
+    for (const [field, value] of Object.entries({ enabled: true, mode: "range", min: "4", max: "5", rawIncrement: "1" })) raw.write("numeric", "n.cfg", field, value);
+    const prepare = async destination => {
+      const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(raw.capture(), runId);
+      const capture = await call("/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources, destination });
+      assertEquals(capture.status, 200, stringifyExactJson(capture));
+      const prepared = await call(`/history/${runId}/prepare`, {});
+      assertEquals(prepared.status, 200, stringifyExactJson(prepared));
+      return { runId, ...prepared.data };
+    };
+    const run = (plan, destination) => call(`/history/${plan.runId}/targets/0/run`, { destination, manifestDigest: plan.manifestDigest });
+    const local = await prepare(a);
+    assertEquals(local.admittedTotal, 2, stringifyExactJson(local));
+    const submitted = await run(local, a);
+    assertEquals(submitted.data.effectCounts?.confirmed, 2, stringifyExactJson(submitted));
+    assertEquals(jobs.a.map(({ prompt }) => [prompt.n.inputs.cfg, prompt["459:453"].inputs.device, prompt["459:477"].inputs.device]),
+      [[4, "cuda", "cuda"], [5, "cuda", "cuda"]]);
+    const cross = await prepare(b);
+    assertEquals(cross.admittedTotal, 0, stringifyExactJson(cross));
+    assertEquals((await run(cross, b)).status, 409);
+    assertEquals(jobs.b, []);
+  } finally {
+    if (engine) { await engine.ctx.jobs.stop(); await engine.ctx.inventory.stop(); engine.ctx.store.close(); }
+    await Promise.all(servers.map(server => server.shutdown()));
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test("destination: a saved Run materializes and queues only on the chosen ComfyUI", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-destination-" });

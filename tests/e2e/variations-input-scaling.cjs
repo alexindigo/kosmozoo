@@ -47,18 +47,28 @@ module.exports = async ({ ENGINE, KZ, check }) => {
   const output = workPath('evidence', 'input-scaling-capture');
   const capture = fs.existsSync(output);
   const baseDir = workPath('evidence', 'red-base', 'evidence', 'input-scaling-capture');
+  const fake = new URL(process.env.E2E_FAKE);
+  const activity = new URL('/__test/activity', fake);
+  let catalogueInstalled = false;
   const publishNoticeFixture = async () => {
+    // This scenario models a host accepting both fixture workflows. Keep the
+    // default input declarations and register their omitted node classes.
+    const current = await fetch(new URL('/api/object_info', fake));
+    assert(current.ok, `read fake catalogue: ${current.status}`);
+    const objectInfo = { BasicGuider: {}, CLIPTextEncode: {}, ControlNetApplyAdvanced: {},
+      ControlNetLoader: {}, SamplerCustomAdvanced: {}, VAEDecode: {}, ...await current.json() };
     // Give the stock workflow real history timing, so its ordinary timing warning
     // does not occupy the three-line status clamp ahead of the scaling warning.
     const id = 'input-scaling-timed', start = 1700000000000, duration = 10000;
-    const response = await fetch(`${process.env.E2E_FAKE}/__test/activity`, {
+    const response = await fetch(activity, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ finish: [{ id, output: noticeFixture, fixture: 'flux-controlnet.png', messages: [
+      body: JSON.stringify({ objectInfoByHost: { [fake.hostname]: objectInfo }, finish: [{ id, output: noticeFixture, fixture: 'flux-controlnet.png', messages: [
         ['execution_start', { prompt_id: id, timestamp: start }],
         ['execution_success', { prompt_id: id, timestamp: start + duration }],
       ] }] }),
     });
     assert(response.ok, `publish timed controlnet fixture: ${response.status}`);
+    catalogueInstalled = true;
     await page.poll(`(async () => {
       const response = await fetch('/api/collections/fake/entries/${noticeFixture}/meta');
       return response.ok && (await response.json()).generationTimeMs === ${duration};
@@ -280,6 +290,13 @@ module.exports = async ({ ENGINE, KZ, check }) => {
     check('toggles stay fixed and actionable while the spinner is visible; edits persist', true);
   } finally {
     await page.close();
+    if (catalogueInstalled) {
+      const response = await fetch(activity, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ objectInfoByHost: {} }),
+      });
+      assert(response.ok, `restore fake catalogue: ${response.status}`);
+    }
   }
 };
 

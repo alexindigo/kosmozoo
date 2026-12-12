@@ -38,6 +38,7 @@
     "/shared/features/variations/recipe-compile.mjs": "./src/features/variations/recipe-compile.mjs",
     "/shared/features/variations/burn-graph.mjs": "./src/features/variations/burn-graph.mjs",
     "/shared/features/variations/model-identity.mjs": "./src/features/variations/model-identity.mjs",
+    "/shared/features/variations/graph-compatibility.mjs": "./src/features/variations/graph-compatibility.mjs",
     "/shared/features/variations/history-codec.mjs": "./src/features/variations/history-codec.mjs",
     "/shared/features/variations/problems.mjs": "./src/features/variations/problems.mjs"
   },
