@@ -70,15 +70,20 @@ export async function list(addr, kind = "output", options = {}) {
 // is rewritten under the same name — the revalidation signal. ComfyUI's
 // ETag (aiohttp derives it from mtime_ns+size; fallback Last-Modified|CL).
 // Compare for equality only — stamps are never ordered.
-export async function stat(addr, name, kind = "output", { fetcher = fetch } = {}) {
+export async function stat(addr, name, kind = "output", { fetcher = fetch, signal } = {}) {
   if (!validName(name)) return null;
+  const timeout = AbortSignal.timeout(HOST_TIMEOUT_MS);
+  let r;
   try {
-    const r = await fetcher(viewUrl(addr, name, kind), { method: "HEAD", signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
+    r = await fetcher(viewUrl(addr, name, kind), { method: "HEAD",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!r.ok) return null;
     const { stamp, size } = interpretHeaders(r);
     return stamp == null && size == null ? null : { stamp, size: Number.isNaN(size) ? null : size };
   } catch {
     return null;
+  } finally {
+    await r?.body?.cancel().catch(() => {});
   }
 }
 
@@ -793,7 +798,7 @@ export function createDriver(fetcher) {
     validName,
     probe: (addr, options) => probe(addr, { ...options, fetcher }),
     list: (addr, kind, options) => list(addr, kind, { ...options, fetcher }),
-    stat: (addr, name, kind) => stat(addr, name, kind, { fetcher }),
+    stat: (addr, name, kind, options) => stat(addr, name, kind, { ...options, fetcher }),
     read: (addr, name, kind, options) => read(addr, name, kind, { ...options, fetcher }),
     write: (addr, name, bytes) => write(addr, name, bytes, { fetcher }),
     remove: (addr, name) => remove(addr, name, { fetcher }),

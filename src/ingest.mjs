@@ -25,6 +25,7 @@ const DIMS_HEAD_BYTES = 65_536;
 // per-host cap on concurrent backing reads (the read gate below)
 const MAX_INFLIGHT_PER_HOST = 4;
 const MAX_BACKGROUND_PER_HOST = MAX_INFLIGHT_PER_HOST - 1;
+const MAX_REVALIDATE_QUEUE_PER_HOST = 64;
 const OUTPUT_VERIFY_MS = 10_000;
 const verifiedBytes = (r, stamp, size) => r.stamp === stamp &&
   (size == null || r.bytes.length === size) && (r.size == null || r.bytes.length === r.size);
@@ -38,12 +39,15 @@ export class Ingest {
   #extractions = new Map(); // content hash -> pending extractor result (aliases share work)
   #outputChecks = new Map(); // incarnation/name/stamp -> verified body flight
   #lastCheck = new Map(); // [incarnation, source, root, name] -> { token, expires }, in deadline order
+  #scheduledRevalidations = new Map(); // same key, retained through revalidation settlement
+  #revalidationHosts = new Map(); // addr -> { queued, active }
+  #maxRevalidateQueuePerHost;
   #cooldownTimer;
   #clock;
   // the read gate: one lane per backing address, two classes. "high" is a
   // human waiting on this exact image (the bytes route); "low" is
   // background work (prefetch, revalidation). The next free slot always
-  // goes to a high-class waiter; low bodies cannot occupy the fourth slot.
+  // goes to a high-class waiter; low operations cannot occupy the fourth slot.
   // "the engine is busy" becomes latency on
   // background work, never an error on a user-visible image.
   #lanes = new Map(); // addr -> { high: [], low: [], inflight: 0 }
@@ -54,11 +58,13 @@ export class Ingest {
   #lifetime;
 
   constructor(store, hosts, { cache, revalidateMs = DEFAULT_REVALIDATE_MS, revalidationClock = REVALIDATION_CLOCK,
+    maxRevalidateQueuePerHost = MAX_REVALIDATE_QUEUE_PER_HOST,
     capture, isCurrent, backingFor = defaultBackingFor, lifetime, observedInventory = () => null }) {
     this.#store = store;
     this.#hosts = hosts;
     this.#cache = cache;
     this.#revalidateMs = revalidateMs;
+    this.#maxRevalidateQueuePerHost = maxRevalidateQueuePerHost;
     this.#clock = revalidationClock;
     const lifecycle = capture && isCurrent ? null : makeCollectionLifecycle(hosts, token => this.retireRevalidation(token),
       { incarnationOf: (id, address) => store.collectionIncarnation?.(id, address) });
@@ -71,6 +77,7 @@ export class Ingest {
     lifetime?.signal.addEventListener("abort", () => {
       this.#lastCheck.clear();
       this.#clearCooldownTimer();
+      this.#cancelScheduledRevalidations();
     }, { once: true });
   }
 
@@ -105,21 +112,26 @@ export class Ingest {
     }
   }
 
-  // A backing read through the gate. `flight` (when given) lets a
-  // high-priority caller joining an existing single-flight upgrade the
-  // queued read from the low lane to the high lane.
-  #readGated(addr, name, kind, opts, priority, flight = null, token = null) {
+  // A high-priority caller joining an existing flight can promote its queued
+  // operation. An aborted waiter releases its queue entry, never a running slot.
+  #runGated(addr, priority, run, flight, signal) {
+    if (signal?.aborted) return Promise.resolve(this.#cancelled());
     const l = this.#lane(addr);
     return new Promise((resolve, reject) => {
-      const job = { priority, resolve, reject, fn: async () => {
-        if (opts?.signal?.aborted || token && !this.#isCurrent(token)) return this.#cancelled();
-        const reply = await this.#backingFor(addr).read(addr, name, kind, opts);
-        // The slot owns the body too: response headers do not complete a
-        // backing read. All read paths consume through this same gate.
-        const bytes = new Uint8Array(await new Response(reply.body).arrayBuffer());
-        return { ...reply, bytes };
-      } };
+      const cancelQueued = () => {
+        const queue = l[job.priority];
+        const i = queue.indexOf(job);
+        if (i < 0) return;
+        queue.splice(i, 1);
+        resolve(this.#cancelled());
+      };
+      const fn = () => {
+        signal?.removeEventListener("abort", cancelQueued);
+        return signal?.aborted ? this.#cancelled() : run();
+      };
+      const job = { priority, resolve, reject, fn };
       l[priority].push(job);
+      signal?.addEventListener("abort", cancelQueued, { once: true });
       if (flight) {
         flight.upgrade = () => {
           const i = l.low.indexOf(job);
@@ -133,6 +145,22 @@ export class Ingest {
       }
       this.#pump(addr);
     });
+  }
+
+  #readGated(addr, name, kind, opts, priority, flight = null, token = null) {
+    const read = async () => {
+      if (token && !this.#isCurrent(token)) return this.#cancelled();
+      const reply = await this.#backingFor(addr).read(addr, name, kind, opts);
+      // The slot owns the body too: response headers do not complete a read.
+      const bytes = new Uint8Array(await new Response(reply.body).arrayBuffer());
+      return { ...reply, bytes };
+    };
+    return this.#runGated(addr, priority, read, flight, opts?.signal);
+  }
+
+  #statGated(addr, name, kind, priority, token, { signal = this.#lifetime?.signal, flight } = {}) {
+    const stat = () => this.#isCurrent(token) ? this.#backingFor(addr).stat(addr, name, kind, { signal }) : null;
+    return this.#runGated(addr, priority, stat, flight, signal);
   }
 
   // bytes → hash → cache → content (+extract when stale) → entry. Returns
@@ -293,7 +321,7 @@ export class Ingest {
     const current = () => kind !== "output" || this.#observedInventory(collection) === observed;
     const expected = kind === "output" ? this.#store.outputVersion(collection, name) : undefined;
     if (expected?.hash) {
-      const stat = await this.#backingFor(addr).stat(addr, name, kind);
+      const stat = await this.#statGated(addr, name, kind, flight.priority, token, { flight });
       const stamp = stat?.stamp;
       if (!this.#isCurrent(token) || !current()) return this.#cancelled();
       if (!stamp) return { status: 404 };
@@ -309,7 +337,8 @@ export class Ingest {
     const bytes = r.bytes;
     if (!this.#isCurrent(token)) return this.#cancelled();
     if (verifyStamp && !verifiedBytes(r, verifyStamp, item.size)) return { status: 409 };
-    const stamp = kind === "output" && r.stamp || (await this.#backingFor(addr).stat(addr, name, kind))?.stamp || null;
+    const stamp = kind === "output" && r.stamp ||
+      (await this.#statGated(addr, name, kind, flight.priority, token, { flight }))?.stamp || null;
     if (!this.#isCurrent(token)) return this.#cancelled();
     const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current });
     if (!this.#isCurrent(token)) return this.#cancelled();
@@ -423,6 +452,40 @@ export class Ingest {
       this.#clearCooldownTimer();
       this.#armCooldownTimer();
     }
+    this.#cancelScheduledRevalidations(token);
+  }
+
+  #cancelScheduledRevalidations(token) {
+    for (const [key, job] of this.#scheduledRevalidations) {
+      if (token && job.token !== token) continue;
+      const host = this.#revalidationHosts.get(job.token.address);
+      if (host.queued.delete(key)) this.#scheduledRevalidations.delete(key);
+      else job.controller.abort();
+    }
+  }
+
+  // A started check owns its scheduler slot through a possible replacement
+  // read. Each backing operation separately acquires the shared transport lane.
+  #pumpScheduledRevalidations(host) {
+    while (!this.#lifetime?.signal.aborted && host.active < MAX_BACKGROUND_PER_HOST && host.queued.size) {
+      const [key, job] = host.queued.entries().next().value;
+      host.queued.delete(key);
+      host.active++;
+      this.#runScheduledRevalidation(key, job, host);
+    }
+  }
+
+  async #runScheduledRevalidation(key, { token, name, kind, controller }, host) {
+    try {
+      await this.revalidateNow(token.id, name, { kind, token, signal: controller.signal });
+    } catch {
+      // A failed opportunistic check leaves the cached entry available.
+    } finally {
+      this.#scheduledRevalidations.delete(key);
+      host.active--;
+      this.#pumpScheduledRevalidations(host);
+      if (!host.active && !host.queued.size) this.#revalidationHosts.delete(token.address);
+    }
   }
 
   // `kind` names the root; the `input` boolean remains a compatibility facade.
@@ -431,16 +494,24 @@ export class Ingest {
     if (!this.#hosts[collection]) return;
     if (!validEntryName(this.#hosts[collection], name)) return;
     const token = this.#capture(collection);
-    if (!this.#isCurrent(token) || this.#revalidateMs === Infinity) return;
+    if (!token || !this.#isCurrent(token) || this.#revalidateMs === Infinity) return;
+    const key = JSON.stringify([token.incarnation, collection, kind, name]);
+    if (this.#scheduledRevalidations.has(key)) return;
+    const addr = token.address;
+    const host = this.#revalidationHosts.get(addr) ?? { queued: new Map(), active: 0 };
+    if (host.active >= MAX_BACKGROUND_PER_HOST && host.queued.size >= this.#maxRevalidateQueuePerHost) return;
     if (this.#revalidateMs > 0) {
-      const key = JSON.stringify([token.incarnation, collection, kind, name]);
       const now = this.#clock.now();
       this.#expireCooldowns(now);
       if (this.#lastCheck.has(key)) return;
       this.#lastCheck.set(key, { token, expires: now + this.#revalidateMs });
       this.#armCooldownTimer();
     }
-    this.revalidateNow(collection, name, { kind, token }).catch(() => {});
+    const job = { token, name, kind, controller: new AbortController() };
+    this.#scheduledRevalidations.set(key, job);
+    this.#revalidationHosts.set(addr, host);
+    host.queued.set(key, job);
+    this.#pumpScheduledRevalidations(host);
   }
 
   // The recorded hash/stamp for one resource root (output: the inventory entry).
@@ -456,17 +527,18 @@ export class Ingest {
     return this.#lifetime ? this.#lifetime.run(`revalidate ${collection}/${name}`, run) : run();
   }
 
-  async #revalidateNow(collection, name, { input = false, kind = input ? "input" : "output", token = this.#capture(collection) } = {}) {
+  async #revalidateNow(collection, name, { input = false, kind = input ? "input" : "output",
+    token = this.#capture(collection), signal = this.#lifetime?.signal } = {}) {
     if (!isResourceRoot(kind)) throw new TypeError(`unknown resource root: ${kind}`);
-    if (!this.#isCurrent(token)) return this.#cancelled();
+    if (signal?.aborted || !this.#isCurrent(token)) return this.#cancelled();
     const addr = token?.address;
     if (!addr) return;
     if (!validEntryName(addr, name)) return;
     const observed = kind === "output" ? this.#observedInventory(collection) : null;
     const current = () => this.#observedInventory(collection) === observed;
-    const stat = await this.#backingFor(addr).stat(addr, name, kind);
+    const stat = await this.#statGated(addr, name, kind, "low", token, { signal });
     const stamp = stat?.stamp ?? null;
-    if (!this.#isCurrent(token)) return this.#cancelled();
+    if (signal?.aborted || !this.#isCurrent(token)) return this.#cancelled();
     if (stamp == null) return; // gone/unreachable — keep what we have
 
     const info = this.#recorded(collection, name, kind);
@@ -475,13 +547,14 @@ export class Ingest {
 
     if (kind === "output") {
       if (!info.hash || !current()) return;
-      const result = await this.#verifyOutput(token, name, stamp, this.#store.outputVersion(collection, name), current, "low", { size: stat.size });
+      const result = await this.#verifyOutput(token, name, stamp, this.#store.outputVersion(collection, name),
+        current, "low", { budget: signal, size: stat.size });
       if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
       return;
     }
 
-    const r = await this.#readGated(addr, name, kind, undefined, "low", null, token);
-    if (!this.#isCurrent(token)) return this.#cancelled();
+    const r = await this.#readGated(addr, name, kind, { signal }, "low", null, token);
+    if (signal?.aborted || !this.#isCurrent(token)) return this.#cancelled();
     if (r.status !== 200) return; // unreadable right now — keep what we have
     const bytes = r.bytes;
     await this.ingest(collection, name, kind, { bytes, stamp, token });

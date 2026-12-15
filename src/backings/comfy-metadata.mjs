@@ -32,8 +32,8 @@ export function makeMetadataCollector({ urlFor, fetcher = fetch, signal: ownerSi
         if (stopped || job.signal?.aborted || ownerSignal?.aborted) throw cancelled();
         return fetcher(urlFor(job.name, job.kind), { method: "HEAD", headers: { "Accept-Encoding": "identity", "Cache-Control": "no-cache" },
           cache: "no-store", signal: job.controller.signal });
-      }).then((response) => {
-        response?.body?.cancel().catch(() => {});
+      }).then(async function settleHead(response) {
+        await response?.body?.cancel().catch(() => {});
         if (job.done) return;
         if (!response || !Number.isInteger(response.status)) throw fail("malformed-response", job.name, "Invalid HEAD response");
         if (response.status === 404) { job.finish(null, { kind: "not-found", name: job.name, status: 404, reason: "source-not-found" }); return; }
