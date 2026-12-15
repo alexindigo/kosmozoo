@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
+const { workPath } = require('./paths.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { waitForInputPicker } = require('./image-picker-helpers.cjs');
 
@@ -14,6 +15,7 @@ const pngOption = '.vz-input-option[data-input-name="canny.png"]';
 const view = mode => `button[data-candidates-view="${mode}"]`;
 const card = name => `.card[data-name="${name}"]`;
 const tile = name => `.feed-grid-tile[data-entry-id="fake:${name}"]`;
+const tick = name => `#feedRail .fr-tick[data-entry-id="fake:${name}"]`;
 const quoted = JSON.stringify;
 const js = (fn, ...args) => `(${fn})(${args.map(quoted).join(',')})`;
 const current = name => `(async()=>${store}.state.currentEntry()?.entry.filename===${quoted(name)})()`;
@@ -35,6 +37,183 @@ async function capture(page, size, name) {
   await page.evaluate(settledFrame);
   const { data } = await page.send('Page.captureScreenshot', { format: 'png' });
   await fs.writeFile(path.join(evidence, `${size}-${name}.png`), Buffer.from(data, 'base64'));
+  return data;
+}
+
+function railGeometry(selector) {
+  const active = document.querySelector(selector);
+  const rect = el => {
+    const { x, y, width, height, right } = el.getBoundingClientRect();
+    return { x, y, width, height, right };
+  };
+  const segment = className => {
+    const element = active.querySelector(className);
+    if (!element || getComputedStyle(element).display === 'none') return null;
+    return { ...rect(element), color: getComputedStyle(element).backgroundColor };
+  };
+  const normal = [...document.querySelectorAll('#feedRail .fr-tick')].filter(element =>
+    !element.dataset.entryId.endsWith('.zip')).map(element => {
+    const notch = element.querySelector('.fr-notch');
+      return {
+        id: element.dataset.entryId, ...rect(element), wave: element.classList.contains('wave'),
+        current: element.classList.contains('current'),
+        notchVisible: !!notch && getComputedStyle(notch).display !== 'none',
+      bodyColor: getComputedStyle(element.querySelector('.fr-body')).backgroundColor,
+    };
+  });
+  return {
+    ...rect(active), normal, kind: active.dataset.kind, treatment: active.dataset.treatment,
+    classes: [...active.classList], notch: segment('.fr-notch'), body: segment('.fr-body'),
+    tip: segment('.fr-unseen'),
+  };
+}
+
+async function railPixels(data, geometry) {
+  const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0));
+  const png = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+  const context = new OffscreenCanvas(png.width, png.height).getContext('2d');
+  context.drawImage(png, 0, 0);
+  const read = (x, y, width = 1, height = 1) =>
+    Array.from(context.getImageData(x, y, width, height).data);
+  const center = box => box && read(Math.floor(box.x + box.width / 2), Math.floor(box.y + box.height / 2));
+  return {
+    normal: geometry.normal.map(({ id, x, y, width, height }) =>
+      ({ id, pixels: read(Math.round(x), Math.round(y), width, height) })),
+    notch: center(geometry.notch),
+    body: center(geometry.body),
+    tip: center(geometry.tip),
+    rightmost: read(Math.round(geometry.right) - 1, Math.floor(geometry.y + geometry.height / 2)),
+  };
+}
+
+async function railFrame(page, size, label, selector) {
+  await page.evaluate('document.fonts.ready.then(() => true)');
+  const geometry = await page.evaluate(js(railGeometry, selector));
+  const screenshot = await capture(page, size, label);
+  const pixels = await page.evaluate(js(railPixels, screenshot, geometry));
+  return { ...geometry, pixels };
+}
+
+function assertArchiveTick(frame, { width, current = false, unseen = false, hovered = false }) {
+  const { x, y, height, notch, body, tip, classes, normal, pixels } = frame;
+  assert(notch, 'ZIP tick must paint a 3px left notch');
+  assert.equal(frame.kind, 'archive');
+  assert.equal(frame.treatment, 'archive');
+  assert.equal(frame.width, width);
+  assert.equal(height, 2);
+  assert.equal(classes.includes('wave'), width === 18);
+  assert.equal(classes.includes('current'), current);
+  assert.equal(classes.includes('unseen'), unseen);
+  assert.equal(classes.includes('hovered'), hovered);
+  assert(!classes.includes('unseen-only'), 'unseen warning must not replace the white body');
+  assert.deepEqual([notch.x, notch.y, notch.width, notch.height], [x, y, 3, height]);
+  assert.deepEqual([body.x, body.y, body.height], [notch.right, y, height]);
+  assert.equal(body.color, 'rgb(255, 255, 255)');
+  assert(pixels.notch[0] >= 76 && pixels.notch[0] <= 77 &&
+    pixels.notch[0] === pixels.notch[1] && pixels.notch[1] === pixels.notch[2] &&
+    pixels.notch[3] === 255, `dark gray notch pixels: ${pixels.notch}`);
+  assert.deepEqual(pixels.body, [255, 255, 255, 255]);
+  if (unseen) {
+    assert.deepEqual([tip.x, tip.y, tip.height], [body.right, y, height]);
+    assert(Math.abs(tip.right - (x + width)) <= 1 / 64, 'fractional grid tracks reach the right edge');
+    assert(Math.abs(tip.width - (width - notch.width) / 3) < 0.03);
+    assert.equal(tip.color, 'rgb(245, 197, 66)');
+    assert.deepEqual(pixels.tip, [245, 197, 66, 255]);
+    assert.deepEqual(pixels.rightmost, pixels.tip);
+  } else {
+    assert.equal(tip, null);
+    assert.equal(body.right, x + width);
+  }
+  assert(normal.length > 0);
+  for (const [index, neighbor] of normal.entries()) {
+    assert(!neighbor.notchVisible && neighbor.height === 2 && neighbor.width === (neighbor.wave ? 18 : 10));
+    assert(neighbor.y + neighbor.height <= y || y + height <= neighbor.y, 'tick rows must not overlap');
+    const shade = neighbor.current ? 255 : 102;
+    assert.equal(neighbor.bodyColor, `rgb(${shade}, ${shade}, ${shade})`);
+    const rgba = [shade, shade, shade, 255];
+    assert(pixels.normal[index].pixels.every((value, i) => value === rgba[i % 4]),
+      `ordinary tick ${neighbor.id} retains its ${shade} RGB body`);
+  }
+}
+
+async function enterRailTick(page, selector) {
+  const point = await page.evaluate(js(selector => {
+    const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+    return { x: x + width / 2, y: y + height / 2 };
+  }, selector));
+  await page.mouse('mouseMoved', point.x, point.y, { buttons: 0 });
+  await page.poll(`document.querySelector(${quoted(selector)})?.classList.contains('hovered')`);
+}
+
+async function navigateRailTarget(page, name) {
+  await page.clickAt(tick(name));
+  await page.poll(`(async()=>!!document.querySelector(${quoted(`${tick(name)}.wave`)}) &&
+    ${store}.state.feedActivity()==='settled')()`);
+  // A scrub reveals a position. Select after the scroll settles so the
+  // stopped-scroll current marker cannot replace the explicit selection.
+  await page.evaluate(`(async()=>${store}.handles.invoke('entry.select',{source:'fake',file:${quoted(name)}}))()`);
+  await page.poll(current(name));
+}
+
+async function unseenArchiveFrame(page, size, zip) {
+  const name = `rail-arrival-${size}.zip`;
+  const file = workPath(`tests/.tmp-comfy/${name}`);
+  const selector = tick(name);
+  const refresh = () => page.evaluate(`(async()=>${store}.actions.ui.refresh())()`);
+  await fs.writeFile(file, zip);
+  await fs.utimes(file, 1600000000, 1600000000);
+  try {
+    await request(fake, '/__test/activity', { listingRecords: { root: [`${name} [${zip.length}]`] } });
+    await refresh();
+    await page.poll(`document.querySelector(${quoted(selector)})?.classList.contains('unseen')`);
+    await enterRailTick(page, selector);
+    await page.poll(`document.querySelector('.fr-preview-name')?.textContent === ${quoted(name)}`);
+    // The existing arrival glow extends past the body while it plays.
+    // Measure the persistent unseen treatment after the glow has retired.
+    await page.poll(js(selector => document.querySelector(selector)?.querySelector('.fr-body')
+      .getAnimations().every(animation => animation.playState === 'finished'), selector));
+    return await railFrame(page, size, 'rail-unseen-hover', selector);
+  } finally {
+    await request(fake, '/__test/activity', { listingRecords: { root: [] } });
+    await fs.unlink(file);
+    await refresh();
+    await page.poll(`!document.querySelector(${quoted(selector)})`);
+  }
+}
+
+async function exerciseRail(page, size, { name, zip }) {
+  const archive = tick(name);
+  await page.poll(`!!document.querySelector(${quoted(archive)})`);
+  await navigateRailTarget(page, name);
+  await page.poll(`!!document.querySelector(${quoted(`${archive}.wave.current`)})`);
+  await page.poll(`!!document.querySelector(${quoted(`${card(name)} .archive-label-summary`)})`);
+  await page.mouse('mouseMoved', 0, 0, { buttons: 0 });
+  await page.poll(`!document.querySelector(${quoted(`${archive}.hovered`)})`);
+  const inWave = await railFrame(page, size, 'rail-in-wave', archive);
+
+  const last = await page.evaluate(js(selector => [...document.querySelectorAll(selector)]
+    .filter(element => !element.dataset.entryId.endsWith('.zip') && !element.dataset.entryId.endsWith('missing-404.png'))
+    .at(-1)?.dataset.entryId, '#feedRail .fr-tick'));
+  assert(last, 'an ordinary tick can be selected to move the wave away from the ZIP');
+  const far = last.slice('fake:'.length);
+  await navigateRailTarget(page, far);
+  await page.poll(`!!document.querySelector(${quoted(`${archive}:not(.wave):not(.current)`)})`);
+  await page.poll(js(selector => document.querySelector(`${selector} .media-box img`)?.naturalWidth > 0, card(far)));
+  await page.mouse('mouseMoved', 0, 0, { buttons: 0 });
+  await page.poll(`!document.querySelector('.fr-tick.hovered')`);
+  const outOfWave = await railFrame(page, size, 'rail-out-of-wave', archive);
+
+  await navigateRailTarget(page, name);
+  await page.poll(`!!document.querySelector(${quoted(`${archive}.wave.current`)})`);
+  const unseenHover = await unseenArchiveFrame(page, size, zip);
+  const frames = { inWave, outOfWave, unseenHover };
+  await fs.writeFile(path.join(evidence, `${size}-rail.json`), JSON.stringify(frames));
+  assertArchiveTick(inWave, { width: 18, current: true });
+  report(size, 'current ZIP tick has a 3px dark gray left notch and white body inside the 18px wave');
+  assertArchiveTick(outOfWave, { width: 10 });
+  report(size, 'out-of-wave ZIP tick preserves the notch, white body, and 10px footprint');
+  assertArchiveTick(unseenHover, { width: 10, unseen: true, hovered: true });
+  report(size, 'hover preview, dark notch, white body and unseen warning tip coexist');
 }
 
 async function captureVariations(page, size) {
@@ -354,6 +533,13 @@ async function main() {
       const errors = await collectPageErrors(page);
       await setupPage(page, width, height);
       if (process.env.E2E_ARCHIVE_COMPARE === '1') await comparisonFrames(page, size);
+      try {
+        await exerciseRail(page, size, { name, zip });
+      } catch (error) {
+        console.error(`not ok ${size} ${error.message}`);
+        failure ??= error;
+      }
+      await navigateRailTarget(page, peer);
       await exercise(page, size, { name, members, zip });
       assert.deepEqual(errors, [], 'uncaught Chromium page errors');
     } catch (error) {

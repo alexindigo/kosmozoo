@@ -18,6 +18,7 @@ import { tapeWindow, scrollTapeOffset } from "/js/rail.mjs";
 import { RailPreview } from "./RailPreview.js";
 import { iconSvg } from "/js/icons.mjs";
 import { GRID_TILE_MIN, GRID_TILE_MAX } from "../store/candidates-view.js";
+import { entryKind } from "../store/media-geometry.js";
 
 const BAND_TICKS = 20;
 const HOVER_DELAY_MS = 120;
@@ -225,12 +226,13 @@ export function FeedRail() {
               <div class="fr-tick"
               ref={el}
               classList={{ wave: inWave(idx), current: state().current, hovered: preview()?.idx === idx, unseen: state().unseen,
-                'unseen-only': state().unseen && state().treatment==='none' }}
+                archive: state().archive, 'unseen-only': state().unseen && state().treatment==='none' }}
               style={state().style}
               aria-label={state().unseen ? 'New image' : undefined}
               data-entry-id={entry()?.id}
+              data-kind={entryKind(entry())}
               data-treatment={state().treatment}
-              ><span class="fr-body" data-entry-id={entry()?.id} ref={body}/><span class="fr-unseen"/></div>
+              ><span class="fr-notch"/><span class="fr-body" data-entry-id={entry()?.id} ref={body}/><span class="fr-unseen"/></div>
             </div>;
           }}
         </For>

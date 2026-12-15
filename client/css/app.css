@@ -144,6 +144,7 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
   --fr-label-top: 14px; --fr-label-bottom: 28px;
   --fr-tick-inset: 8px;
   --fr-band-alt: color-mix(in srgb, var(--background) 94%, var(--foreground));
+  --fr-archive-notch: color-mix(in srgb, var(--foreground-dim) 70%, var(--background));
   cursor: pointer; user-select: none; touch-action: none; }
 #feedRail.fr-hidden { visibility: hidden; }
 #feedRail .fr-tape { position: absolute; inset-inline: 0; top: var(--fr-label-top); bottom: var(--fr-label-bottom); }
@@ -163,6 +164,12 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 #feedRail .fr-tick.unseen .fr-unseen { display: block; background: var(--warning); }
 #feedRail .fr-tick.unseen-only .fr-body { background: var(--warning); }
 #feedRail .fr-tick.hovered .fr-body { background: var(--foreground-bright); }
+#feedRail .fr-notch { display: none; }
+#feedRail .fr-tick.archive { background: transparent; grid-template-columns: 3px 1fr; }
+#feedRail .fr-tick.archive.unseen { grid-template-columns: 3px 2fr 1fr; }
+#feedRail .fr-tick.archive .fr-notch { display: block; grid-column: 1; background: var(--fr-archive-notch); }
+#feedRail .fr-tick.archive .fr-body { grid-column: 2; }
+#feedRail .fr-tick.archive.unseen .fr-unseen { grid-column: 3; }
 #feedRail .fr-num { position: absolute; left: var(--fr-tick-inset); font-size: 8px;
   color: var(--foreground-dim); font-family: ui-monospace, monospace; }
 #feedRail .fr-top { top: 2px; }

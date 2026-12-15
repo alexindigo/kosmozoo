@@ -3135,7 +3135,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     get drafts() { return st.drafts; },
     cardState(id, { current: override, surface = "card" } = {}) {
       const img = st.images[imageIdxById().get(id)];
-      return cardState(img?.judgment, !!img && (override ?? currentEntry()?.entry.id === id), { surface, unseen: surface==='rail' && entryHasNew(id) });
+      return cardState(img?.judgment, !!img && (override ?? currentEntry()?.entry.id === id), {
+        surface, unseen: surface === "rail" && entryHasNew(id), kind: entryKind(img),
+      });
     },
     get views() { return st.views; },
     // derived
