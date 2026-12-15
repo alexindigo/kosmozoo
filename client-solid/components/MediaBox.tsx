@@ -7,8 +7,9 @@ import { makeZoomable } from "/js/zoomable.mjs";
 import { zoomViewTransform, readZoomView, readyViewGeometry } from "/js/zoom-view.mjs";
 import { MediaControls, MediaControlBoundary, mediaTime } from "./MediaControls.js";
 import { IconButton } from "./IconButton.js";
+import { ArchiveLabel } from "./ArchiveLabel.js";
 import { mediaFailure } from "../store/media-failure.js";
-import { mediaGeometry, AUDIO_SIZE } from "../store/media-geometry.js";
+import { mediaGeometry, fixedMediaSize } from "../store/media-geometry.js";
 import { iconSvg } from "/js/icons.mjs";
 import { nativeResourceDeadline } from "../lib/img-measure.js";
 import { singleLineText } from "../lib/single-line-text.js";
@@ -23,6 +24,7 @@ export function MediaBox(props) {
   const [natural, setNatural] = createSignal(null);
   const [stillAttempt, setStillAttempt] = createSignal({ state: "idle" });
   let block, box, registration, cancelStillDeadline;
+  const archive = () => props.kind === "archive";
   const nativeMedia = () => props.kind === "video" || props.kind === "audio";
   const playable = () => nativeMedia() && !props.still;
   const stillVideo = () => props.still && props.kind === "video";
@@ -50,7 +52,7 @@ export function MediaBox(props) {
   // The native lifetime follows source VALUE, not every invalidation of a
   // window/size getter that happens to return that same URL.
   const source = createMemo(() => props.failed ? null : props.src);
-  const size = () => props.size ?? (props.kind === "audio" ? AUDIO_SIZE : natural()?.src === source() ? natural() : null);
+  const size = () => props.size ?? fixedMediaSize(props.kind) ?? (natural()?.src === source() ? natural() : null);
   const geometry = createMemo(() => mediaGeometry({ ...allocation(), size: size(), surface: props.workbench ? "viewer" : "card" }));
   const viewGeometry = () => size()?.w > 0 && size()?.h > 0 && readyViewGeometry(geometry()) ? geometry() : null;
   const measureNatural = el => setNatural({ src: source(), w: el.videoWidth || el.naturalWidth, h: el.videoHeight || el.naturalHeight });
@@ -144,11 +146,7 @@ export function MediaBox(props) {
     onToggle={toggle} onSeek={n => { surface().currentTime = n; }} onMute={() => setMuted(v => !v)}
     onLoop={() => setLoop(v => !v)} onOpen={props.workbench ? undefined : props.onOpen} />;
   const feedControls = () => <Show when={props.src != null && phase() !== "error"}>{controls()}</Show>;
-  return <div ref={block} class={`media-block ${props.workbench ? "media-block-stage" : ""}`}>
-    <div ref={box} tabIndex={playable() ? 0 : undefined}
-    class={`media-box ${props.workbench ? "media-stage" : "imgwrap"} ic-${phase()}`}
-    data-kind={props.kind ?? "image"} style={!props.workbench ? { height: `${geometry().height}px` } : undefined} onClick={props.still ? undefined : click}>
-    <Show when={nativeMedia()} fallback={<img ref={setSurface} class={props.workbench ? "dz-img" : undefined}
+  const nativeDisplay = () => <Show when={nativeMedia()} fallback={<img ref={setSurface} class={props.workbench ? "dz-img" : undefined}
       alt={props.alt} style={style()} decoding={props.workbench ? undefined : "async"}
       fetchpriority={props.fetchPriority === "background" ? "low" : "auto"}
       onLoad={e => { measureNatural(e.currentTarget); setLoaded(true); }}
@@ -186,6 +184,15 @@ export function MediaBox(props) {
         </div></Show>
         <Show when={props.workbench}>{controls()}</Show>
       </Show>
+    </Show>;
+  return <div ref={block} class={`media-block ${props.workbench ? "media-block-stage" : ""}`}>
+    <div ref={box} tabIndex={playable() ? 0 : undefined}
+    class={`media-box ${props.workbench ? "media-stage" : "imgwrap"} ic-${phase()}`}
+    data-kind={props.kind ?? "image"} style={!props.workbench ? { height: `${geometry().height}px` } : undefined} onClick={props.still || archive() ? undefined : click}>
+    <Show when={archive()} fallback={nativeDisplay()}>
+      <div class="media-archive-face" onClick={props.onSelect}>
+        <ArchiveLabel name={props.alt} summary={props.archiveSummary} />
+      </div>
     </Show>
     <Show when={phase() === "error"}><div class="media-failure" role="status">
       <span class="media-failure-name" title={props.alt}>{singleLineText(props.alt)}</span><span>{mediaFailure(props.kind ?? "image", props.failed ? props.failureCode : displayError())}</span>

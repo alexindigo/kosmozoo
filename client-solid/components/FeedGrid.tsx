@@ -2,6 +2,8 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show }
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { useAppStore } from "../store/app-store.js";
 import { judgmentMarkers } from "../store/card-state.js";
+import { entryKind } from "../store/media-geometry.js";
+import { ArchiveLabel } from "./ArchiveLabel.js";
 import { Thumbnail, ThumbnailJudgments } from "../features/variations/Thumbnail.js";
 
 const GAP = 4;
@@ -83,17 +85,22 @@ export function FeedGrid() {
             <For each={rowIds(rowIndex)}>{id => {
               const entry = () => state.feedEntryAt(state.feedPositionOf(id));
               const name = () => entry()?.filename ?? "";
+              const archive = () => entryKind(entry()) === "archive";
               const markers = createMemo(() => judgmentMarkers(entry()?.judgment));
               const current = () => state.currentEntry()?.entry.id === id;
               const priority = () => {
                 const visible = range();
                 return visible && rowIndex >= visible.startIndex && rowIndex <= visible.endIndex ? "foreground" : "background";
               };
-              return <button type="button" class="vz-input-option feed-grid-tile" classList={{ on: current() }}
+              return <button type="button" class="vz-input-option feed-grid-tile" classList={{ on: current(), "feed-grid-archive": archive() }}
                 data-entry-id={id} aria-current={current() ? "true" : undefined}
                 aria-label={[name(), ...markers().map(marker => marker.label)].join(", ")} title={name()}
                 onClick={() => handles.invoke("feed.selectTile", { id })}>
-                <Thumbnail name={name()} src={state.gridThumbnail(id)} register={actions.images.surface} priority={priority} decorative />
+                <Show when={archive()} fallback={
+                  <Thumbnail name={name()} src={state.gridThumbnail(id)} register={actions.images.surface} priority={priority} decorative />
+                }>
+                  <ArchiveLabel name={name()} />
+                </Show>
                 <ThumbnailJudgments markers={markers()} />
               </button>;
             }}</For>

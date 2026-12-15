@@ -145,7 +145,7 @@ Deno.test("picker feeds: cached judgment projection follows live prefs and optim
 });
 
 Deno.test("picker feeds: only PNG, JPEG and GIF are candidates; input collision evidence stays complete", async () => {
-  const listing = ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.avif", "g.bmp", "h.svg"];
+  const listing = ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.avif", "g.bmp", "h.svg", "icons.zip"];
   const rig = editorRig({ inputList: async (_host, origin, root) => ({ origin, root,
     files: root === "output" ? [...listing.map(name => ({ name, judgment: null })), { name: "down.png", judgment: { vote: "down" } }] : listing }) });
   const { editor, context } = rig;

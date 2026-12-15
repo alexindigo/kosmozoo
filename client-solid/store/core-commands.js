@@ -1,5 +1,6 @@
 // Semantic catalog over private model operations. No input/UI dependencies.
 import { copyText } from "../lib/clipboard.js";
+import { entryKind } from "./media-geometry.js";
 import { RESOURCE_ROOTS } from "/shared/parameters.mjs";
 const string = (v) => typeof v === "string" && v.length > 0;
 const text = (v) => typeof v === "string";
@@ -41,6 +42,7 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   const identity = { id: optional(string), ids: optional(ids), target: optional(target) };
   const hasIdentity = (args) => shape(identity)(args) && ["id", "ids", "target"].filter((key) => Object.hasOwn(args, key)).length === 1;
   const entry = (id) => state.images[state.imageIdxById().get(id)];
+  const canJudge = (id) => entryKind(entry(id)) !== "archive";
   add("workbench.mode", { mode: oneOf("full", "two-up", "one-up", "split", "difference") }, ({ mode }) => ops.diff.setMode(mode), "comparator view");
   add("workbench.alignment", { mode: string }, ({ mode }) => ops.diff.setAlignment(mode), "comparison alignment");
   add("workbench.column", (a) => shape({ column: optional(oneOf("feed", "right")), toggle: optional(bool) })(a) &&
@@ -53,7 +55,7 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   add("workbench.hide", {}, () => ops.diff.hide());
   add("workbench.openEntry", { id: string }, ({ id }) => {
     const index = state.imageIdxById().get(id);
-    return index === undefined ? false : ops.diff.openFromFeed(index);
+    return index === undefined || entryKind(state.images[index]) === "archive" ? false : ops.diff.openFromFeed(index);
   });
   add("workbench.pickInput", { source: string, file: string, fromOutput: optional(bool), root: optional(oneOf(...RESOURCE_ROOTS)) },
     (a) => ops.diff.openInput(a.source, a.file, a.fromOutput, a.root ?? (a.fromOutput ? "output" : "input")));
@@ -73,7 +75,7 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   handles.register({ id: "judgment.apply", validate: (a) => shape({ ...identity, intent: judgmentIntent })(a) &&
     ["id", "ids", "target"].filter((key) => Object.hasOwn(a, key)).length === 1,
     execute(a) {
-      const snapshot = resolveIds(a);
+      const snapshot = resolveIds(a).filter(canJudge);
       if (a.id || a.target === "current") return snapshot.length ? ops.judgments.dispatch(snapshot[0], a.intent) : false;
       return ops.judgments.dispatchMany(snapshot, a.intent).then((results) => {
         if (a.target === "selected") {

@@ -94,6 +94,29 @@ Deno.test("judgment intent: one normalized multi-field patch, immutable note sna
   });
 });
 
+Deno.test("archive feed: grid supplies no thumbnail and workbench navigation skips archives", async () => {
+  await withStore(async ({ store, list }) => {
+    list(["a.png", "icons.zip", "b.png"]);
+    await store.actions.ui.refresh();
+    const invoke = store.handles.invoke;
+    const image = { source: "h", file: "a.png" };
+    const archive = { source: "h", file: "icons.zip" };
+    invoke("entry.select", archive);
+    assertEquals(store.state.currentEntry().entry.filename, archive.file);
+    assertEquals(store.state.gridThumbnail("h:icons.zip"), null);
+    assert(store.state.gridThumbnail("h:a.png"));
+    assertEquals(invoke("workbench.open"), false);
+    assertEquals(invoke("workbench.openPair", { left: image, right: archive }), false);
+    assertEquals(store.state.diff.open, false);
+    invoke("workbench.openEntry", { id: "h:a.png" });
+    assertEquals(store.state.diff.open, true);
+    invoke("workbench.step", { direction: 1 });
+    assertEquals(store.state.currentEntry().entry.filename, "b.png");
+    invoke("workbench.step", { direction: -1 });
+    assertEquals(store.state.currentEntry().entry.filename, "a.png");
+  }, {});
+});
+
 for (const field of Object.keys(initial)) {
   Deno.test(`judgment ${field}: older failure preserves intent, latest failure restores last success`, async () => {
     await withStore(async ({ store, requests, holdWrites }) => {

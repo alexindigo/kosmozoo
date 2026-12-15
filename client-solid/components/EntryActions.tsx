@@ -28,10 +28,13 @@ export function EntryActions(props) {
     ...store.state.featureEntryActions(props.target),
     ...actions.filter(action => !action.deletion || props.deleteCapability).map(action => {
       const copy = action.deletion ? deleteCopy(props.deleteCapability) : null;
+      const title = copy ? (props.target.target === "selected" ? copy.bulkTitle : copy.cardTitle) : action.title(subject());
+      const disabled = !!(props.votingDisabled && action.field);
       return {
         variant: action.variant,
         icon: iconSvg(copy?.icon ?? action.icon, action.deletion ? 16 : 14),
-        title: copy ? (props.target.target === "selected" ? copy.bulkTitle : copy.cardTitle) : action.title(subject()),
+        title: disabled ? `${title} (unavailable for archives)` : title,
+        disabled,
         command: action.command,
         args: { ...props.target, ...(action.field ? { intent: intents[props.judgmentType](action) } : {}) },
       };
@@ -39,7 +42,7 @@ export function EntryActions(props) {
   ];
   return <For each={catalogue()}>{action =>
     <IconButton viewer={props.viewer} class="entry-action" icon={action.icon} variant={action.variant} title={action.title}
-      active={props.active?.[action.variant]}
+      active={props.active?.[action.variant]} disabled={action.disabled}
       onAction={() => store.handles.invoke(action.command, action.args)} />
   }</For>;
 }

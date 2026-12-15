@@ -347,6 +347,17 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 .media-box[data-kind="audio"] > .media-audio-face { position: static; grid-area: 1 / 1; min-height: 0; min-width: 0;
   display: flex; justify-content: center; align-items: center; gap: 12px; padding: 4px 12px; }
 .media-stage[data-kind="audio"] .media-audio-face { background: var(--background-stage); }
+.media-archive-face { grid-area: 1 / 1; align-self: stretch; justify-self: stretch; min-width: 0;
+  display: grid; place-items: center; border: 0; border-radius: inherit; padding: 2px 12px;
+  background: transparent; color: var(--foreground); font: inherit; }
+.media-archive-face:focus-visible { outline: 2px solid var(--secondary); outline-offset: -2px; }
+.archive-label { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.archive-label-icon { flex: none; }
+.archive-label-icon svg { display: block; }
+.archive-label-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: start; }
+.archive-label-name, .archive-label-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.archive-label-name { font-size: 13px; line-height: 1.1; font-weight: 600; }
+.archive-label-summary { font-size: 11px; line-height: 1.1; color: var(--foreground-mid); }
 /* the shared title row under the image: title left, actions right */
 .ctitle { display: flex; justify-content: space-between; align-items: flex-start;
   gap: 8px; margin: 8px 0 2px; font-weight: 600; color: var(--foreground-mid); }
@@ -396,6 +407,7 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 .entry-action { --viewer-idle-ink: var(--btn-idle); --viewer-hover-ink: var(--btn-c);
   --viewer-active-ink: var(--btn-c); --viewer-active-backdrop: transparent; }
 .votebtn:hover { border-color: var(--btn-c); }
+.votebtn.entry-action:disabled { color: var(--foreground-dim); border-color: var(--border); opacity: .5; cursor: default; }
 :is(.votebtn, .entry-action).on svg path:not([stroke="none"]) { fill: currentColor; }
 /* Shared playback variants: hierarchy belongs to the button library, not to
    any one player surface. Secondary media controls use the default variant. */
@@ -872,6 +884,12 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .infogroup.collapsed .infogroup-body { display: none; }
 .infogroup-body .props div { padding: 1px 0; }
 .infogroup-body .infosec { margin-top: 8px; }
+.archive-contents { margin-bottom: 10px; padding: 6px 10px 8px; border: 1px solid var(--lifted); border-radius: 6px; }
+.archive-contents h3 { margin: 0 0 4px; font-size: inherit; }
+.archive-contents ul { list-style: none; padding: 0; margin: 0; }
+.archive-contents li { display: flex; justify-content: space-between; gap: 8px; padding-block: 2px; }
+.archive-contents li > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.archive-contents li > :last-child { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* details split: source images and node metadata arranged by the
  header's layout switcher (state.infoLayout). The separator lane (13px,
@@ -1181,6 +1199,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .feed-grid-tile { aspect-ratio: 1; height: auto; }
 .feed-grid-tile.on { border-color: var(--secondary); }
 .feed-grid-tile:focus-visible { outline: 2px solid var(--foreground); }
+.feed-grid-archive { place-items: center; padding: 4px; }
+.feed-grid-archive .archive-label { flex-direction: column; gap: 4px; }
+.feed-grid-archive .archive-label-name { font-size: 11px; }
 .vz-thumbnail-pending { grid-area: 1 / 1; align-self: center; justify-self: center;
   padding: 4px; text-align: center; font: 11px/14px system-ui; color: var(--foreground-mid); }
 .vz-thumbnail-pending:not(.vz-thumbnail-acquiring) { place-self: stretch; padding: 0; border-radius: inherit; }

@@ -1,7 +1,7 @@
 // One engine owner for captured configurations, archive membership and durable
 // outbound-effect claims. SQL and byte storage remain injected capabilities.
 import { sha256 } from "../../cache.mjs";
-import { imageDims, metaFromBytes } from "../../extractor.mjs";
+import { imageDims } from "../../extractor.mjs";
 import { validEntryName } from "../../backings/index.mjs";
 import { validOrigin, sameOrigin, sourceOrigin, validContext } from "../../source-origin.mjs";
 import { cloneJsonValue, parseExactJson, stringifyExactJson, resourceReference, parameterCurrent } from "../../parameters.mjs";
@@ -170,7 +170,8 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
     }
     const id = row.run_id, saved = logReference(target), ref = store.variationResource(id, target.resource_id);
     if (!ref?.hash || ref.hash !== saved.hash) throw reject("history-resource", { runId: id, resource: saved.filename, detail: "Saved target bytes unavailable" }, 410);
-    const bytes = await app.archive.read(ref.hash), graph = (await metaFromBytes(bytes, saved.filename))[2];
+    const bytes = await app.archive.read(ref.hash);
+    const graph = await app.ingest.graph(ref.hash, { bytes, name: saved.filename });
     if (!graph || await digest(graph) !== target.graph_hash) throw reject("history-integrity", { runId: id, target: targetContext(saved) }, 409);
     return { ...saved, graph, bytes, bindings: new Map((data(target.bindings_json) ?? []).map(binding => [binding.parameterId, binding])) };
   };
@@ -515,7 +516,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
             if (read.status !== 200) throw reject("history-read", { runId: id, target: targetContext(target), numbers: { status: read.status }, detail: "original target unavailable" }, read.status);
             ({ bytes, hash } = read);
             if (target.context?.graphHash && target.context.graphHash !== hash) throw reject("history-target-changed", { runId: id, target: targetContext(target) }, 412);
-            graph = (await metaFromBytes(bytes, target.filename))[2];
+            graph = await app.ingest.graph(hash, { bytes, name: target.filename });
           }
           current(target);
           if (!graph) throw reject("workflow-unavailable", { target: targetContext(target) }, 409);

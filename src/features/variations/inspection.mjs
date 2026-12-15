@@ -6,6 +6,7 @@ import { parameterIndex, catalogueParams, paramId } from "./shared.mjs";
 import { variationProblem } from "./problems.mjs";
 import { editorDomain } from "./recipe-model.mjs";
 import { samplerSeedParameters } from "./burn-graph.mjs";
+import { isGraphLink } from "../../graph.mjs";
 
 const PARAMETER_CHANNELS = { numeric: "params", image: "stringParams", enum: "enumParams", text: "textParams" };
 export function parameterCatalogue(graph, schema = {}, seedOutputs = null) {
@@ -23,13 +24,47 @@ export const outputPath = value => {
   const name = String(value), slash = name.lastIndexOf("/");
   return { directory: slash < 0 ? "" : name.slice(0, slash + 1), leaf: name.slice(slash + 1) };
 };
+
+function traceOutputPrefix(graph, nodeId) {
+  const chain = [];
+  let id = nodeId, key = "filename_prefix", value = graph[id]?.inputs?.[key];
+  const seen = new Set([String(id)]);
+  while (isGraphLink(value)) {
+    id = String(value[0]);
+    if (seen.has(id)) return null;
+    seen.add(id);
+    chain.push(id);
+    const keys = Object.keys(graph[id]?.inputs ?? {});
+    if (keys.length !== 1 || !["value", "text", "string"].includes(keys[0])) return null;
+    key = keys[0];
+    value = graph[id].inputs[key];
+  }
+  return typeof value === "string" ? { target: { value, nodeId: id, key, linked: chain.length > 0 }, chain } : null;
+}
+
+export function resolveOutputPrefix(graph, nodeId) {
+  return traceOutputPrefix(graph, nodeId)?.target ?? null;
+}
+
+function graphLinkUseCounts(graph) {
+  const counts = new Map();
+  for (const node of Object.values(graph)) {
+    for (const value of Object.values(node.inputs ?? {})) {
+      if (!isGraphLink(value)) continue;
+      const nodeId = String(value[0]);
+      counts.set(nodeId, (counts.get(nodeId) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 export function findProducingOutputNode(graph, originalFilename, outputClasses) {
   const base = stripExtension(originalFilename), directory = outputPath(originalFilename).directory;
   let best = null, ambiguous = false;
   for (const [nid, n] of Object.entries(graph)) {
     if (!outputClasses.has(String(n.class_type ?? ""))) continue;
-    const pfx = n.inputs?.filename_prefix;
-    if (typeof pfx !== "string" || !pfx || outputPath(pfx).directory !== directory) continue;
+    const pfx = resolveOutputPrefix(graph, nid)?.value;
+    if (!pfx || outputPath(pfx).directory !== directory) continue;
     if (base === pfx || base.startsWith(pfx + "_")) {
       if (!best || pfx.length > best.prefix.length) { best = { id: nid, node: n, prefix: pfx }; ambiguous = false; }
       else if (directory && pfx.length === best.prefix.length) ambiguous = true;
@@ -41,9 +76,16 @@ export function outputNodeIndex(graph, outputClasses) {
   return Object.entries(graph).filter(([, n]) => outputClasses.has(String(n.class_type ?? ""))).map(([id]) => id);
 }
 export function outputNamingTargets(graph, filename, producingId, outputClasses) {
+  const counts = graphLinkUseCounts(graph);
   return outputNodeIndex(graph, outputClasses).map(nodeId => {
-    const path = outputPath(graph[nodeId].inputs?.filename_prefix ?? "");
-    return { nodeId, parameterId: paramId(nodeId, "filename_prefix"), directory: path.directory,
+    const resolved = traceOutputPrefix(graph, nodeId);
+    const shared = resolved?.chain.some(id => counts.get(id) > 1);
+    const writeTarget = shared ? null : resolved?.target;
+    const writeNodeId = writeTarget?.nodeId ?? nodeId;
+    const writeKey = writeTarget?.key ?? "filename_prefix";
+    const raw = graph[nodeId].inputs?.filename_prefix;
+    const path = outputPath(resolved?.target.value ?? (isGraphLink(raw) ? "" : raw ?? ""));
+    return { nodeId, writeNodeId, writeKey, parameterId: paramId(writeNodeId, writeKey), directory: path.directory,
       sourceStem: nodeId === producingId ? stripExtension(outputPath(filename).leaf) : path.leaf,
       leafOnly: filename.includes("/") };
   });

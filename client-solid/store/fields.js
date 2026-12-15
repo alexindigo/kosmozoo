@@ -20,6 +20,13 @@ export function fmtBytes(n) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+export function archiveSummary(size, archive) {
+  const bytes = fmtBytes(size);
+  if (archive?.count == null) return bytes ?? "";
+  const files = `${archive.count} ${archive.count === 1 ? "file" : "files"}`;
+  return bytes ? `${files} - ${bytes}` : files;
+}
+
 export function fmtGenerationTime(ms, { compact = false } = {}) {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "--";
   if (ms < 1000) return `${Number((ms / 1000).toFixed(2))}s`;

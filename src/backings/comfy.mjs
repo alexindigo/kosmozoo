@@ -9,6 +9,7 @@ import { makeGenerationTimes } from "./comfy-generation.mjs";
 import { InventoryError, bounded, cancelled } from "./inventory.mjs";
 import { cloneJsonValue, parseExactJson, stringifyExactJson } from "../parameters.mjs";
 import { makePromptLane, promptRequest } from "./comfy-submission.mjs";
+import { isArchivePrompt } from "../extractor.mjs";
 
 const HOST_TIMEOUT_MS = 10_000;
 
@@ -227,6 +228,33 @@ export async function remove(addr, name, { fetcher = fetch } = {}) {
   }
   if (d.removed.includes(name)) return { ok: true, mode: "trash" };
   return { ok: false, mode: null, detail: d.failed.includes(name) ? "not found on host" : "delete failed on host" };
+}
+
+function outputInHistory(entry, { filename, subfolder }) {
+  return Object.values(entry?.outputs ?? {}).some(node => Object.values(node ?? {}).some(items =>
+    Array.isArray(items) && items.some(item => item?.type === "output" &&
+      item.filename === filename && (item.subfolder ?? "") === subfolder)));
+}
+
+// History is optional provenance; the archive remains usable if ComfyUI has
+// cleared it or the history request fails.
+export async function historyPromptForOutput(addr, name, { fetcher = fetch } = {}) {
+  if (!validName(name)) return null;
+  try {
+    const response = await fetcher(`http://${addr}/api/history`, { signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
+    if (!response.ok) { await response.body?.cancel(); return null; }
+    const path = splitEntryPath(name);
+    const history = parseExactJson(await response.text());
+    // ComfyUI appends UUID-keyed entries on completion. Queue numbers can
+    // go backwards (submit to front) and are not history order.
+    for (const entry of Object.values(history ?? {}).reverse()) {
+      const candidate = entry?.prompt?.[2];
+      if (outputInHistory(entry, path) && isArchivePrompt(candidate)) return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 // Best-effort history cleanup for the hide path: find the prompt that
@@ -770,6 +798,7 @@ export function createDriver(fetcher) {
     write: (addr, name, bytes) => write(addr, name, bytes, { fetcher }),
     remove: (addr, name) => remove(addr, name, { fetcher }),
     historyDelete: (addr, name) => historyDelete(addr, name, { fetcher }),
+    historyPromptForOutput: (addr, name) => historyPromptForOutput(addr, name, { fetcher }),
     createBinding: (addr, options) => comfyClient(addr, { ...options, fetcher }),
   };
 }

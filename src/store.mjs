@@ -1,4 +1,4 @@
-// src/store.mjs - the engine store: content / collection / entry (schema v13)
+// src/store.mjs - the engine store: content / collection / entry (schema v14)
 // + the discovered-node registry.
 //
 // content — what the bytes ARE: hash → meta, dims, workflow flag
@@ -16,14 +16,14 @@ import { copyFile, readFile, rename } from "node:fs/promises";
 import { CorruptStateError } from "./state.mjs";
 import { splitHostKey } from "./collections.mjs";
 import { SourceArrivals } from "./source-arrivals.mjs";
-import { isResourceRoot, sameJsonValue, stringifyExactJson } from "./parameters.mjs";
+import { isResourceRoot, sameJsonValue, parseExactJson, stringifyExactJson } from "./parameters.mjs";
 import { RUN_LOG_LAYOUT, runLogRecipeHash, runLogTargetDigest, runLogTargetMatches,
   runLogCaptureDigest, runLogManifestDigest } from "./features/variations/run-log-digest.mjs";
 import { decodeLegacySnapshot, legacyAdmission, LegacyConversionError, legacyCheckProvenance, legacyEffectAddress,
   legacyJson, legacyObject, legacySealedTarget, legacyTargetRef, legacyTargetResource, requireLegacy,
   validLegacyOrigin } from "./features/variations/legacy-snapshot.mjs";
 
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 const CORE_JUDGMENT_FIELDS = new Set(["vote", "favorite", "bookmark", "notes"]);
 
 // @db/sqlite int64 reads already return Number for safe INTEGERs. Keep the
@@ -310,6 +310,13 @@ MIGRATIONS.push(db => db.transaction(() => {
   CREATE INDEX IF NOT EXISTS variation_stream_pins ON variation_lease(run_id,target_index) WHERE target_index IS NOT NULL;`);
 })());
 
+// v13 -> v14: retain history-derived graphs independently of backend history.
+MIGRATIONS.push(db => {
+  if (!prepare(db, "PRAGMA table_info(content)").all().some(column => column.name === "graph")) {
+    db.exec("ALTER TABLE content ADD COLUMN graph TEXT");
+  }
+});
+
 const LOG_TARGET_COLUMNS = `run_id,target_index,target_id,source,filename,origin_json,content_hash,resource_id,context_json,
   bindings_json,admitted_count,evidence_json,graph_hash,contract_json,target_digest`;
 const LOG_EFFECT_COLUMNS = `run_id,target_index,effect_id,kind,request_json,request_hash,state,result_json,created_at,updated_at`;
@@ -532,6 +539,7 @@ const STATEMENTS = {
   hiddenNames: "SELECT name FROM entry WHERE collection = ? AND kind = 'output' AND hidden = 1",
   votedNames: "SELECT name, vote FROM entry WHERE collection = ? AND kind = 'output' AND vote IN ('up', 'down')",
   contentGet: "SELECT hash, width, height, meta, has_workflow, ext, bytes, updated_at FROM content WHERE hash = ?",
+  contentGraph: "SELECT graph FROM content WHERE hash = ?",
   contentIngest: `INSERT INTO content (hash, bytes, width, height, updated_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(hash) DO UPDATE SET bytes = COALESCE(excluded.bytes, content.bytes),
          width = COALESCE(excluded.width, content.width),
@@ -558,10 +566,10 @@ const STATEMENTS = {
         ) WHERE collection = ?4 AND name = ?5 AND kind = 'output'`,
   metaStateJoin: `SELECT c.meta FROM entry e JOIN content c ON c.hash = e.hash
        WHERE e.collection = ? AND e.name = ? AND e.kind = 'output'`,
-  metaPut: `INSERT INTO content (hash, meta, has_workflow, ext, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+  metaPut: `INSERT INTO content (hash, meta, has_workflow, ext, updated_at, graph)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(hash) DO UPDATE SET meta = excluded.meta, has_workflow = excluded.has_workflow,
-         ext = excluded.ext, updated_at = excluded.updated_at`,
+         ext = excluded.ext, updated_at = excluded.updated_at, graph = excluded.graph`,
   metaForHost: `SELECT e.name, c.meta FROM entry e JOIN content c ON c.hash = e.hash
        WHERE e.collection = ? AND e.kind = 'output' AND c.meta IS NOT NULL`,
   metaFresh: `SELECT e.name FROM entry e JOIN content c ON c.hash = e.hash
@@ -1667,6 +1675,12 @@ export class Store {
     return { ...row, meta };
   }
 
+  contentGraph(hash) {
+    const encoded = this.#q.contentGraph.get(hash)?.graph;
+    try { return encoded ? parseExactJson(encoded) : null; }
+    catch { return null; }
+  }
+
   entryGet(collection, name, kind = "output") {
     return this.#q.entryGet.get(collection, name, kind) ?? null;
   }
@@ -1698,11 +1712,12 @@ export class Store {
 
   // Writes extractor output for an already-ingested file. The walk ingests
   // first (D2), so there is always a hash — meta is content state.
-  async metaPut(host, filename, meta, { hasWorkflow = false, ext = 1 } = {}) {
+  async metaPut(host, filename, meta, { hasWorkflow = false, ext = 1, graph = null } = {}) {
     const hash = this.hashFor(host, filename);
     if (!hash) return;
     if (meta) this.#mergeNodeRegistry(meta.nodes);
-    this.#q.metaPut.run(hash, meta ? JSON.stringify(meta) : null, hasWorkflow ? 1 : 0, ext, Date.now());
+    this.#q.metaPut.run(hash, meta ? JSON.stringify(meta) : null, hasWorkflow ? 1 : 0, ext, Date.now(),
+      graph ? stringifyExactJson(graph) : null);
     this.#bumpMeta(host, filename, hash, { meta: true, dims: false });
   }
 

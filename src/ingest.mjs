@@ -8,7 +8,7 @@
 import { sha256 } from "./cache.mjs";
 import { backingFor as defaultBackingFor, validEntryName, makeCollectionLifecycle } from "./backings/index.mjs";
 import { bounded, cancelled } from "./backings/inventory.mjs";
-import { metaFromBytes, imageDims, EXTRACTOR_VERSION } from "./extractor.mjs";
+import { archiveWorkflowMeta, metaFromBytes, imageDims, EXTRACTOR_VERSION } from "./extractor.mjs";
 import { isResourceRoot } from "./parameters.mjs";
 
 const DEFAULT_REVALIDATE_MS = 60_000;
@@ -185,8 +185,21 @@ export class Ingest {
     finally { if (this.#extractions.get(hash) === extraction) this.#extractions.delete(hash); }
     this.#assertCurrent(token);
     if (this.#store.hashFor(collection, name) !== hash || this.#metadataFresh(hash)) return;
-    const [meta, hasWorkflow] = result;
-    await this.#store.metaPut(collection, name, meta, { hasWorkflow, ext: EXTRACTOR_VERSION });
+    let [meta, hasWorkflow, embeddedGraph] = result;
+    let graph = null;
+    if (meta?.archive && !embeddedGraph) {
+      // Unlike parsing, this lookup belongs to the source and output path.
+      const backing = this.#backingFor(token.address);
+      graph = await backing.historyPromptForOutput?.(token.address, name);
+      this.#assertCurrent(token);
+      if (this.#store.hashFor(collection, name) !== hash || this.#metadataFresh(hash) && !graph) return;
+      if (graph) {
+        if (this.#store.contentGet(hash)?.has_workflow) return;
+        meta = archiveWorkflowMeta(meta.archive, graph);
+        hasWorkflow = true;
+      }
+    }
+    await this.#store.metaPut(collection, name, meta, { hasWorkflow, ext: EXTRACTOR_VERSION, graph });
   }
 
   // Dims without full ingestion (pass 1): hash-bound facts short-circuit or
@@ -308,13 +321,12 @@ export class Ingest {
     return this.ingest(collection, name, kind, { bytes, stamp });
   }
 
-  // The parsed embedded ComfyUI graph for cached bytes (null when absent or
-  // invalid) — engine-side only (the variations feature's probe/run, plugins).
-  async graph(hash) {
-    const bytes = await this.#cache.get(hash);
-    if (!bytes) return null;
-    const [, , graph] = await metaFromBytes(bytes);
-    return graph;
+  // Callers that have already verified bytes for this hash can skip the cache.
+  // Embedded graph first; only ingestion recovers the stored fallback upstream.
+  async graph(hash, { bytes, name } = {}) {
+    bytes ??= await this.#cache.get(hash);
+    const [, , graph] = bytes ? await metaFromBytes(bytes, name) : [];
+    return graph ?? this.#store.contentGraph(hash);
   }
 
   // --- revalidation (stale-while-revalidate over every backing kind) ---------

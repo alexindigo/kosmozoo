@@ -117,6 +117,9 @@ const PATHS = {
   <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" />
   <path d="M7 11l5 5l5 -5" />
   <path d="M12 4l0 12" />`,
+  "archive": `<path d="M5 3h10l4 4v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z" />
+  <path d="M15 3v4h4M10 4v1m2 1v1m-2 1v1m2 1v1m-2 1v1" />
+  <rect x="9" y="15" width="4" height="3" rx="1" />`,
   "rotate-clockwise-2": `<path d="M9 4.55a8 8 0 0 1 6 14.9m0 -4.45v5h5" />
   <path d="M5.63 7.16l0 .01" />
   <path d="M4.06 11l0 .01" />

@@ -14,7 +14,8 @@ import { singleLineText } from "../lib/single-line-text.js";
 import { Zoomable } from "./Zoomable.js";
 import { EntryActions } from "./EntryActions.js";
 import { NoteBox } from "./NoteBox.js";
-import { mediaKind } from "/shared/backings/mime.mjs";
+import { entryKind } from "../store/media-geometry.js";
+import { archiveSummary } from "../store/fields.js";
 
 export function Card(props) {
   const store = useAppStore();
@@ -23,8 +24,10 @@ export function Card(props) {
   const image = () => store.state.images[imgIdx()];
   const meta = () => image()?.meta ?? null;
   const state = () => store.state.cardState(props.entryId);
-  const word = () => mediaKind(image()?.filename) === "audio" ? "audio file" : mediaKind(image()?.filename) ?? "image";
-  const playable = () => ["video", "audio"].includes(mediaKind(image()?.filename));
+  const kind = () => entryKind(image());
+  const archive = () => kind() === "archive";
+  const word = () => kind() === "audio" ? "audio file" : kind();
+  const playable = () => ["video", "audio"].includes(kind());
   const [controlsMount, setControlsMount] = createSignal(null);
 
   // the box's aspect is DATA — the store's resolved size (meta, else the
@@ -34,7 +37,7 @@ export function Card(props) {
   const sizeInfo = () => store.state.cardSize(imgIdx());
   const src = () => {
     const img = image();
-    if (!img || store.state.sizeFailed(props.entryId)) return null;
+    if (!img || archive() || store.state.sizeFailed(props.entryId)) return null;
     // the card is only MOUNTED at known size — the img's src follows the
     // window's range membership, in FEED POSITIONS (the one index space the
     // window knows); broken bytes take the in-card error path
@@ -70,6 +73,11 @@ export function Card(props) {
   };
 
   const del = () => store.state.hosts[image()?.host]?.capabilities?.delete ?? null;
+  function selectArchive() {
+    const entry = image();
+    if (entry) store.handles.invoke("entry.select", { source: entry.host, file: entry.filename });
+  }
+  const openEntry = () => store.handles.invoke("workbench.openEntry", { id: props.entryId });
 
   return (
     <>
@@ -84,7 +92,9 @@ export function Card(props) {
         focused={props.focused}
         controlsMount={controlsMount()}
         registerExposure={input => store.actions.feed.expose(props.entryId, input)}
-        onOpen={() => store.handles.invoke("workbench.openEntry", { id: props.entryId })}
+        archiveSummary={archive() ? archiveSummary(image()?.size, meta()?.archive) : undefined}
+        onSelect={archive() ? selectArchive : undefined}
+        onOpen={archive() ? undefined : openEntry}
         onErrorClick={() => store.state.window.retry(props.entryId)}
         onPhase={(p) => {
           if (p === "loading") store.state.window.markStarted(props.entryId);
@@ -114,7 +124,7 @@ export function Card(props) {
           </span>
           <span class="btnwrap">
             <EntryActions target={{ id: props.entryId }} judgmentType="toggle"
-              active={state().active} word={word()} deleteCapability={del()} />
+              active={state().active} word={word()} deleteCapability={del()} votingDisabled={archive()} />
           </span>
         </div>
         <Show when={(image()?.outputRevision ?? 0) + 1} keyed>{revision => <div class="pair">

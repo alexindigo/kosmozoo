@@ -6,14 +6,13 @@
 //
 // Sources, in order: the listing's content dims (free, engine-resolved) →
 // the extractor meta's dims → off-DOM per-kind measurement (zero layout
-// effect) → a terminal 1024×1024 failure box. Audio needs no measurement,
-// using its fixed 1024×160 strategy. The virtualizer's estimateSize
+// effect) → a terminal 1024×1024 failure box. Audio and archives need no
+// measurement, using the fixed 1024×160 strategy. The virtualizer's estimateSize
 // is cardHeight — exact for every mounted row, so the virtualizer never
 // compensates and no timer coordinates geometry.
 
 import { createSignal } from "solid-js";
-import { mediaKind } from "/shared/backings/mime.mjs";
-import { mediaGeometry, AUDIO_SIZE } from "./media-geometry.js";
+import { entryKind, fixedMediaSize, mediaGeometry } from "./media-geometry.js";
 import { makeAcquisition } from "./acquisition.js";
 import { makeImageMeasurements, validDims } from "../lib/img-measure.js";
 export { scheduleRetry, ERROR_RETRY_MS, MEASURE_TIMEOUT_MS } from "../lib/img-measure.js";
@@ -127,7 +126,6 @@ export function feedEntryAtOffset(order, offsets, top) {
   return found;
 }
 
-const entryKind = (entry) => mediaKind(entry?.filename ?? entry?.name) ?? "image";
 const entryDims = (entry) => !entry ? null
   : validDims(entry.width, entry.height) ? { w: entry.width, h: entry.height }
   : validDims(entry.meta?.width, entry.meta?.height) ? { w: entry.meta.width, h: entry.meta.height }
@@ -155,7 +153,8 @@ export function makeSizes({ acquisition, srcFor, imageAt, entryFor = () => null,
   function sizeFor(entry) {
     if (!entry) return null;
     const kind = entryKind(entry);
-    if (kind === "audio") return AUDIO_SIZE;
+    const fixed = fixedMediaSize(kind);
+    if (fixed) return fixed;
     const failed = loadFailed(entry.id);
     const size = failed ? sizeOf(entry.id) : entryDims(entry) ?? sizeOf(entry.id);
     return size ? { ...size, ...(kind === "video" ? { kind } : {}), ...(failed ? { failed: true } : {}) } : null;

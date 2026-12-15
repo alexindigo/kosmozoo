@@ -23,9 +23,9 @@ import { listImages, readImage, imageByteCount, folderError } from "./folder-ima
 import { inspectImage } from "./image-inspection.mjs";
 import { graphEditImpact } from "./graph-edits.mjs";
 import { readJson, mediaHeaders } from "../../routes.mjs";
-import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
+import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringifyExactJson, paramId } from "../../parameters.mjs";
 import { compileDiscreteAxes, validateFinalLinks } from "./compile.mjs";
-import { parameterCatalogue, outputNodeIndex, outputPath, inspectSource, projectInspection } from "./inspection.mjs";
+import { parameterCatalogue, outputNodeIndex, outputPath, resolveOutputPrefix, inspectSource, projectInspection } from "./inspection.mjs";
 import { compatibilityProblem, jobProjection, partitionCompatible } from "./job-projection.mjs";
 import { registerHistory } from "./history-routes.mjs";
 import { registerPexels } from "./pexels.mjs";
@@ -60,7 +60,7 @@ function survivingAxes(graph, writes, inspection, namingProofs = []) {
     const carriers = descriptors[0].nodeIds;
     return carriers.length > 0 && carriers.every(nodeId => writes.some(write => write.id === id && write.nodeId === nodeId &&
       Object.hasOwn(graph[nodeId]?.inputs ?? {}, write.key) && (sameJsonValue(graph[nodeId].inputs[write.key], write.value) ||
-        namingProofs.some(proof => proof.nodeId === nodeId && proof.parameterId === id && write.key === "filename_prefix" &&
+        namingProofs.some(proof => proof.nodeId === nodeId && proof.parameterId === id && write.key === proof.key &&
           sameJsonValue(proof.candidate, write.value) && sameJsonValue(graph[nodeId].inputs[write.key], proof.value)))));
   });
 }
@@ -78,8 +78,8 @@ function jobLinkValidation(graph, parameters, schema, axes, producing, outputCla
       else if (keep && !keep.has(id)) delete base[id];
     }
   }
-  const named = new Set(namingTargets.map(target => target.nodeId));
-  const input = (id, key) => dynamic.has(id) || changed.get(id)?.has(key) || named.has(id) && key === "filename_prefix" || maybeRemoved.has(id);
+  const named = new Set(namingTargets.map(target => target.parameterId));
+  const input = (id, key) => dynamic.has(id) || changed.get(id)?.has(key) || named.has(paramId(id, key)) || maybeRemoved.has(id);
   const link = (id, key, edge) => input(id, key) || maybeRemoved.has(String(edge[0]));
   validateFinalLinks(base, schema, (...args) => !link(...args));
   return final => validateFinalLinks(final, schema, link);
@@ -269,7 +269,7 @@ export function register(app, historyOptions) {
     const { project, producing, namingTargets, firstNamingTarget } = jobProjection(projection);
     if (filename.includes("/") && !producing) {
       const directory = outputPath(filename).directory;
-      return Response.json({ error: "Cannot identify an unambiguous producing output directory for this image", problem: variationProblem("producer-ambiguous", { phase: "naming", target: { name: filename, source: host }, directory, numbers: { outputs: outputNodeIndex(graph, outputClasses).filter(id => outputPath(graph[id].inputs?.filename_prefix ?? "").directory === directory).length } }) }, { status: 400 });
+      return Response.json({ error: "Cannot identify an unambiguous producing output directory for this image", problem: variationProblem("producer-ambiguous", { phase: "naming", target: { name: filename, source: host }, directory, numbers: { outputs: outputNodeIndex(graph, outputClasses).filter(id => outputPath(resolveOutputPrefix(graph, id)?.value ?? "").directory === directory).length } }) }, { status: 400 });
     }
 
     const errors = [];
@@ -328,7 +328,7 @@ export function register(app, historyOptions) {
       };
       const selections = Object.fromEntries(["ranges", "imageParams"].map(channel => [channel,
         [...appliedPlan[channel], ...axes.excluded[channel].filter(id => !Object.hasOwn(perm, id))]]));
-      const outputNames = namingWrites.map(nodeId => ({ nodeId, value: mutated[nodeId].inputs.filename_prefix }));
+      const outputNames = namingWrites.map(({ nodeId, writeNodeId, writeKey }) => ({ nodeId, value: mutated[writeNodeId].inputs[writeKey] }));
       // The synthetic routing must not erase proof of an explicit connection
       // write. Verify the composed graph above, then scale its surviving inputs.
       const inputScaling = scaling && {

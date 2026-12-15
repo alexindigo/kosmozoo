@@ -11,11 +11,13 @@ import { problemError, variationProblem } from "./problems.mjs";
 
 function writeOutputNames(graph, targets, pfx, sfx, { values = {}, proofs = [] } = {}) {
   return targets.map(target => {
-    const node = graph[target.nodeId];
+    const nodeId = target.writeNodeId ?? target.nodeId;
+    const key = target.writeKey ?? "filename_prefix";
+    const node = graph[nodeId];
     if (!node?.inputs) throw problemError(variationProblem("producer-missing", { phase: "naming", node: target.nodeId }));
     const result = composeOutputName(target, values, pfx, sfx);
-    node.inputs.filename_prefix = result.value;
-    if (result.selected) proofs.push({ ...result, nodeId: target.nodeId });
+    node.inputs[key] = result.value;
+    if (result.selected) proofs.push({ ...result, nodeId, key });
     return target.nodeId;
   });
 }
@@ -33,10 +35,12 @@ function pruneOutputs(graph, producingId, outputClasses) {
 
 // Only the producer's name changes when narrowing; dependency outputs are kept.
 export function narrowToOneOutputNode(graph, producingId, basename, pfx, sfx, outputClasses, options = {}) {
+  const target = options.targets?.find(target => target.nodeId === producingId) ??
+    outputNamingTargets(graph, "", null, outputClasses).find(target => target.nodeId === producingId);
   const pruned = pruneOutputs(graph, producingId, outputClasses);
-  const target = options.targets?.find(target => target.nodeId === producingId) ?? {
-    nodeId: producingId, directory: outputPath(graph[producingId].inputs.filename_prefix).directory, sourceStem: outputPath(basename).leaf };
-  return { ...pruned, written: writeOutputNames(graph, [target], pfx, sfx, options) };
+  if (!target) return { ...pruned, written: [] };
+  const naming = options.targets ? target : { ...target, sourceStem: outputPath(basename).leaf };
+  return { ...pruned, written: writeOutputNames(graph, [naming], pfx, sfx, options) };
 }
 
 export function wrapAllOutputPrefixes(graph, pfx, sfx, outputClasses, options = {}) {
@@ -85,12 +89,15 @@ export function jobProjection({ graph, schema, filename, parameters, namingReque
       if (!projection.complete) throw problemError(projection.problems[0]);
       const { prefix, suffix } = projection;
       const options = { targets: namingTargets, values: permutation, proofs: namingProofs };
-      namingWrites = producing ? narrowToOneOutputNode(authored, producing.id, basename, prefix, suffix, outputClasses, options).written
-        : wrapAllOutputPrefixes(authored, prefix, suffix, outputClasses, options);
+      if (producing) narrowToOneOutputNode(authored, producing.id, basename, prefix, suffix, outputClasses, options);
+      else wrapAllOutputPrefixes(authored, prefix, suffix, outputClasses, options);
+      namingWrites = writtenTargets;
     } catch (error) { namingError = error; }
     if (pendingName || namingError) {
       if (producing) pruneOutputs(authored, producing.id, outputClasses);
-      for (const { nodeId } of writtenTargets) unknown.set(paramId(nodeId, "filename_prefix"), { nodeId, key: "filename_prefix" });
+      for (const { parameterId, writeNodeId, writeKey } of writtenTargets) {
+        unknown.set(parameterId, { nodeId: writeNodeId, key: writeKey });
+      }
     }
 
     const seedWrites = randomSeeds?.resolve(authored)?.carriers ?? [];
@@ -103,7 +110,7 @@ export function jobProjection({ graph, schema, filename, parameters, namingReque
     const scalingWrites = scaled?.inputScaling.insertions.flatMap(({ consumers }) => consumers) ?? [];
     const checked = unknown.size ? withoutPendingInputs(final, unknown) : final;
     const facts = graphCompatibility(checked, schema, provenance, [...baseWrites, ...writes, ...seedWrites, ...scalingWrites,
-      ...namingWrites.map(nodeId => ({ nodeId, key: "filename_prefix" }))]);
+      ...namingWrites.map(({ writeNodeId, writeKey }) => ({ nodeId: writeNodeId, key: writeKey }))]);
     return { authored, final, applied, writes, namingProofs, namingWrites, namingError, seed, scaling: scaled?.inputScaling, facts };
   };
   return { producing, firstNamingTarget, namingTargets, project };

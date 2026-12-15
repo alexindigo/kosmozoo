@@ -359,7 +359,9 @@ Deno.test("variations: explicit cross-source and retained IDs resolve without cu
 Deno.test("judgment current target: resolves once and returns the original singular writer Promise", () => {
   const handles = makeCommandHandles(), promise = Promise.resolve({ ok: true });
   let reads = 0, calls = [];
-  const state = { currentEntry: () => { reads++; return { entry: { id: "original:a.png" } }; } };
+  const entry = { id: "original:a.png", filename: "a.png" };
+  const state = { images: [entry], imageIdxById: () => new Map([[entry.id, 0]]),
+    currentEntry: () => { reads++; return { entry }; } };
   registerCoreCommands(handles, { state, ops: { diff: {}, judgments: { dispatch: (id, intent) => { calls.push({ id, intent }); return promise; } } } });
   const intent = { type: "toggle", field: "bookmark" };
   assertStrictEquals(handles.invoke("judgment.apply", { target: "current", intent }), promise);
@@ -369,7 +371,8 @@ Deno.test("judgment current target: resolves once and returns the original singu
 
 Deno.test("selected judgment status names bookmarks independently of favorites and votes", async () => {
   const handles = makeCommandHandles(), messages = [];
-  const state = { images: [{ id: "h:a.png" }, { id: "h:b.png" }], selected: { "h:a.png": true, "h:b.png": true } };
+  const state = { images: [{ id: "h:a.png" }, { id: "h:b.png" }], selected: { "h:a.png": true, "h:b.png": true },
+    imageIdxById: () => new Map([["h:a.png", 0], ["h:b.png", 1]]) };
   const batches = [];
   registerCoreCommands(handles, { state, ops: { diff: {}, judgments: { dispatchMany: (ids, intent) => {
     batches.push({ ids, intent }); return Promise.resolve(ids.map(() => ({ ok: true })));

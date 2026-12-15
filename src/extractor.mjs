@@ -9,8 +9,8 @@ import { parseExactJson } from "./parameters.mjs";
 // Bump when the extraction shape changes; content rows with an older ext
 // are stale and re-extract on their next ingest (decided in src/ingest.mjs,
 // the one place staleness lives).
-// Version 6 restores complete string inputs in previously truncated metadata.
-export const EXTRACTOR_VERSION = 6;
+// Version 7 adds ZIP metadata and archive workflows.
+export const EXTRACTOR_VERSION = 7;
 
 // --- graph walking helpers -------------------------------------------------
 
@@ -395,6 +395,67 @@ const jsonValue = (value, parse = parseExactJson) => {
 const metadataValue = value => typeof value === "string" ? jsonValue(value, JSON.parse)
   : value == null ? value : JSON.parse(JSON.stringify(value, (_key, value) => typeof value === "bigint" ? Number(value) : value));
 
+const ZIP_EOCD = 0x06054b50, ZIP_CENTRAL = 0x02014b50, ZIP_LOCAL = 0x04034b50;
+const ZIP_END_SIZE = 22, ZIP_CENTRAL_SIZE = 46, ZIP_LOCAL_SIZE = 30;
+const ZIP_COMMENT_MAX = 0xffff, ZIP_ENTRY_MAX = 2_000;
+
+// Read only headers and directory records; compressed payloads are never decoded.
+export function parseZipArchive(buf) {
+  const zip = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const u16 = offset => zip.getUint16(offset, true);
+  const u32 = offset => zip.getUint32(offset, true);
+  const last = buf.length - ZIP_END_SIZE;
+  const first = Math.max(0, last - ZIP_COMMENT_MAX);
+  let end = last;
+  for (; end >= first; end--) {
+    if (u32(end) === ZIP_EOCD && u16(end + 20) === last - end) break;
+  }
+  if (end < first) return null;
+  const count = u16(end + 10), directory = u32(end + 16);
+  if (u16(end + 4) || u16(end + 6) || u16(end + 8) !== count ||
+      count > ZIP_ENTRY_MAX || directory + u32(end + 12) !== end) return null;
+
+  const decoder = new TextDecoder(), files = [];
+  let at = directory;
+  for (let i = 0; i < count; i++) {
+    if (at + ZIP_CENTRAL_SIZE > end || u32(at) !== ZIP_CENTRAL) return null;
+    const nameSize = u16(at + 28), nameStart = at + ZIP_CENTRAL_SIZE;
+    const next = nameStart + nameSize + u16(at + 30) + u16(at + 32);
+    const compressedSize = u32(at + 20), size = u32(at + 24), local = u32(at + 42);
+    if (!nameSize || next > end || u16(at + 34) || size === 0xffffffff ||
+        local + ZIP_LOCAL_SIZE > directory || u32(local) !== ZIP_LOCAL) return null;
+    const payload = local + ZIP_LOCAL_SIZE + u16(local + 26) + u16(local + 28);
+    if (payload + compressedSize > directory) return null;
+    files.push({ name: decoder.decode(buf.subarray(nameStart, nameStart + nameSize)), size, compressedSize });
+    at = next;
+  }
+  if (at !== end) return null;
+  return { archive: { count, files }, comment: decoder.decode(buf.subarray(end + ZIP_END_SIZE)) };
+}
+
+export function isArchivePrompt(graph) {
+  if (graph == null || typeof graph !== "object" || Array.isArray(graph)) return false;
+  const nodes = Object.values(graph);
+  return nodes.length > 0 && nodes.every(node => typeof node?.class_type === "string" &&
+    node.inputs != null && typeof node.inputs === "object" && !Array.isArray(node.inputs));
+}
+
+export function archiveWorkflowMeta(archive, graph, kz) {
+  const meta = { ...extractMetaFromGraph(metadataValue(graph)), archive };
+  const lineage = metadataValue(kz);
+  if (lineage && typeof lineage.source === "string") meta.lineage = lineage;
+  return meta;
+}
+
+function metaFromZipBytes(buf) {
+  const result = parseZipArchive(buf);
+  if (!result) return [null, false, null];
+  const { archive, comment } = result;
+  const tags = jsonValue(comment), graph = jsonValue(tags?.prompt);
+  if (!isArchivePrompt(graph)) return [{ archive }, false, null];
+  return [archiveWorkflowMeta(archive, graph, tags.kz), true, graph];
+}
+
 // One dispatcher for ingestion, raw graph reads and plugins. The third result
 // is the executed graph, not the editor workflow. Hash-only cache readers have
 // no filename, so use the same readers selected by the container signature.
@@ -402,7 +463,8 @@ export async function metaFromBytes(buf, name) {
   const mime = sniffMime(buf);
   const ext = name == null ? ({ "image/png": "png", "image/webp": "webp",
     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
-    "audio/flac": "flac", "audio/ogg": "opus", "audio/mpeg": "mp3", "audio/wav": "wav" })[mime] : mediaExtension(name);
+    "audio/flac": "flac", "audio/ogg": "opus", "audio/mpeg": "mp3", "audio/wav": "wav",
+    "application/zip": "zip" })[mime] : mediaExtension(name);
   const kind = mediaKind(`media.${ext}`);
   let tags = null;
   if (kind === "image" && ext === "png") tags = await parsePngTextChunks(buf, { allChunks: true, keys: PNG_META_KEYS });
@@ -413,6 +475,7 @@ export async function metaFromBytes(buf, name) {
   else if (kind === "audio" && ext === "opus") tags = opusTags(buf);
   else if (kind === "audio" && ext === "mp3") tags = id3Tags(buf);
   else if (kind === "audio" && ext === "wav") tags = waveTags(buf);
+  else if (kind === "archive") return metaFromZipBytes(buf);
   const hasWorkflow = tags != null && Object.hasOwn(tags, "workflow");
   const graph = jsonValue(tags?.prompt);
   const displayGraph = metadataValue(tags?.prompt);
@@ -448,6 +511,8 @@ export function sniffMime(buf) {
   if (ascii(buf, 0, 4) === "OggS") return "audio/ogg";
   if (ascii(buf, 0, 3) === "ID3" || (buf[0] === 0xff && (buf[1] & 0xe6) === 0xe2)) return "audio/mpeg";
   if (ascii(buf, 0, 4) === "RIFF" && ascii(buf, 8, 4) === "WAVE") return "audio/wav";
+  if (buf[0] === 0x50 && buf[1] === 0x4b &&
+      (buf[2] === 3 && buf[3] === 4 || buf[2] === 5 && buf[3] === 6)) return "application/zip";
   const head = new TextDecoder().decode(buf.subarray(0, 256));
   if (head.includes("<svg")) return "image/svg+xml";
   return null;

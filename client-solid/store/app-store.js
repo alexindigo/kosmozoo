@@ -40,6 +40,7 @@ import { pairSides } from "../features/diff/pair.mjs";
 import { workbenchViews, defaultWorkbenchView, workbenchPresentation, columnForSide, sideForColumn } from "../features/diff/views.mjs";
 import { makeImageWindow } from "./image-window.js";
 import { makeSizes } from "./sizes.js";
+import { entryKind } from "./media-geometry.js";
 import { makeMediaPlayers } from "./media-players.js";
 import { mediaKind } from "/shared/backings/mime.mjs";
 import { makeAcquisition } from "./acquisition.js";
@@ -516,6 +517,19 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       };
     }
     return null;
+  }
+
+  function canCompareSide(side) {
+    return mediaKind(side?.file ?? side?.image) !== "archive";
+  }
+
+  function nextWorkbenchFeedIndex(dir) {
+    const index = findByFile(current()?.image);
+    if (index < 0) return null;
+    const order = view();
+    let position = order.indexOf(index) + dir;
+    while (order[position] != null && entryKind(st.images[order[position]]) === "archive") position += dir;
+    return order[position];
   }
 
   // --- feed seams (the Grid registers its handles here) -------------------------
@@ -2516,6 +2530,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // All openers supply a subject and pair to this single session owner.
       // An omitted B retains the right pane's ordinary current/default.
       open({ subject = "a", pair = { a: diffPair().a } } = {}) {
+        if (!canCompareSide(pair.a) || !canCompareSide(pair.b)) return false;
         if (!pair.a || !resolveSide(pair.a) || (subject === "b" && (!pair.b || !resolveSide(pair.b)))) return false;
         batch(() => {
           retireFeedScroll();
@@ -2569,9 +2584,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // node images)
       step(dir) {
         if (st.diff.col === "feed") {
-          const v = view();
-          const idx = findByFile(current()?.image);
-          const next = idx >= 0 ? v[v.indexOf(idx) + dir] : null;
+          const next = nextWorkbenchFeedIndex(dir);
           if (next == null) return;
           lastFeedDirection = dir;
           batch(() => { retireFeedScroll(); assignCurrent({ remote: host(), image: st.images[next].filename }); });
@@ -2650,7 +2663,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // resolution). A push entry keeps the /diff URL so browser
       // back/forward close/re-open via the route.
       openDiff(left, right, { push, subject = "a" } = {}) {
-        if (!left || !resolveSide(left)) return false;
+        if (!left || !canCompareSide(left) || !canCompareSide(right) || !resolveSide(left)) return false;
         const remote = left.source ?? left.remote, image = left.file ?? left.image;
         if (Object.hasOwn(hostsView(), remote) && remote !== host()) {
           const context = typeof location === "undefined" ? { folder: "", filter: "" } : parseUrl();
