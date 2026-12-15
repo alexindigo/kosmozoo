@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { workPath } = require('./paths.cjs');
 const { addParameter } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 module.exports = async ({ cdp, ENGINE, FAKE, KZ, check }) => {
   const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
   const http = async (base,path,method='GET',body) => {
@@ -96,9 +97,10 @@ module.exports = async ({ cdp, ENGINE, FAKE, KZ, check }) => {
     assert(await cdp.evaluate("document.querySelector('.vz-messages').textContent.includes('token')"),await cdp.evaluate("document.querySelector('.vz-messages').textContent"));
     await fixedSummary();await capture('recipe-preflight');
     await type('.vz-suffix','');
-    await cdp.evaluate(`(()=>{const original=window.fetch;window.__recipeLongRestore=()=>window.fetch=original;window.fetch=(url,options)=>String(url).includes('/features/variations/run')?Promise.resolve(new Response(JSON.stringify({error:'Long preflight reason: '+('This operation cannot be applied. '.repeat(200))}),{status:400})):original(url,options)})()`);
-    try{count=(await jobs()).length;await invoke('variations.run');assert.equal((await jobs()).length,count);await fixedSummary(true);await capture('recipe-long-error');}
-    finally{await cdp.evaluate('window.__recipeLongRestore()')}
+    const transport=await installRunTransport(cdp,[{id:'long-error',kind:'target',action:'fail',status:400,
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({error:'Long preflight reason: '+('This operation cannot be applied. '.repeat(200))})}]);
+    try{count=(await jobs()).length;await invoke('variations.run');assert.equal((await jobs()).length,count);await fixedSummary(true);await capture('recipe-long-error');assert.deepEqual((await transport.snapshot()).rules,[{id:'long-error',matches:1}]);}
+    finally{await transport.restore();}
     check('recipe layout: normal, preflight and long-error states keep intrinsic content reachable through the sidebar body, bounded messages directly above pinned Run',true);
     await type('.vz-suffix','_{470.image}');
     await addParameter(cdp,'470.image');

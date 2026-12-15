@@ -8,6 +8,8 @@
 // labels — never the slider library's internals (I3/I7).
 
 const { CDP } = require("./cdp.cjs");
+const assert = require('node:assert/strict');
+const { installRunTransport } = require('./run-transport.cjs');
 const { addParameter, toggleParameter, settledCount } = require('./variation-add-helpers.cjs');
 
 const ENGINE = process.env.E2E_ENGINE ?? "http://127.0.0.1:18260";
@@ -829,16 +831,10 @@ async function main() {
       `);
       await addParameter(cdp, '9.denoise'); await addParameter(cdp, '2.text');
       await cdp.poll(`!!document.querySelector('.vz-textrow[data-text-id="2.text"] .vz-text-values')`, 5000);
-      // spy on the run payload — the expansion is client-side, the POST body
-      // is the honest record of what would be enqueued
-      await cdp.evaluate(`(() => {
-        const orig = window.fetch;
-        window.__runBodies = [];
-        window.fetch = (...a) => {
-          if (String(a[0]).includes('/features/variations/run')) window.__runBodies.push(a[1]?.body);
-          return orig(...a);
-        };
-      })()`);
+      const transport = await installRunTransport(cdp, [{ id: 'capture', kind: 'capture' }, { id: 'target', kind: 'target' }]);
+      try {
+      await fakeActivity({ captureEnqueue: true });
+      const before = (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
       // a two-label template spawns two substitution inputs, in order
       await cdp.evaluate(`(() => {
         const t = document.querySelector('.vz-textrow[data-text-id="2.text"] .vz-text-values');
@@ -874,20 +870,32 @@ async function main() {
       const expected6 = (c0 + 1) * 6;
       await settledCount(cdp, { test: `parseInt(count,10)===${expected6}` }, { timeout: 5000 });
       check("empty value counts as a value", true, `count=${expected6}`);
-      // Run: the captured payload carries the fully expanded texts
+      // The history recipe captures raw inputs; the engine expands actual jobs.
       await cdp.evaluate(`document.querySelector('.vz-run').click()`);
       await cdp.poll(`(document.querySelector('.vz-error')?.textContent ?? '').length > 0`, 10000);
-      const values = await cdp.evaluate(`(() => {
-        const body = JSON.parse(window.__runBodies[0] ?? "{}");
-        return body.imageParams?.["2.text"]?.values ?? null;
-      })()`);
-      check("run payload carries the expanded texts (empty value included)",
+      await transport.waitForMatch('target');
+      const observed = await transport.snapshot();
+      assert.deepEqual(observed.rules.map(rule => rule.matches), [1, 1]);
+      const capture = observed.events.find(event => event.kind === 'capture');
+      const target = observed.events.find(event => event.kind === 'target');
+      const body = JSON.parse(capture.requestText);
+      assert.equal(target.runId, body.runId); assert.equal(target.targetIndex, 0);
+      assert.equal(JSON.parse(target.responseText).id, body.runId);
+      assert.equal(body.recipe.texts['2.text'].values.text, 'a {{animal}}, {{style}} style');
+      assert.deepEqual(body.recipe.texts['2.text'].values.tpl, { animal: 'cat; dog', style: 'oil; ; ink' });
+      const jobs = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(before);
+      assert.equal(jobs.length, 24);
+      const values = [...new Set(jobs.map(job => job.prompt['2'].inputs.text))];
+      assert.deepEqual([...new Set(jobs.map(job => job.prompt['9'].inputs.denoise))], [0.85, 0.9, 0.95, 1]);
+      for (const text of values) assert.equal(jobs.filter(job => job.prompt['2'].inputs.text === text).length, 4);
+      check("actual jobs carry the ordered expanded texts (empty value included)",
         JSON.stringify(values) === JSON.stringify([
           "a cat, oil style", "a cat,  style", "a cat, ink style",
           "a dog, oil style", "a dog,  style", "a dog, ink style",
         ]),
         JSON.stringify(values));
       await closeAndDiscard();
+      } finally { await transport.restore(); await fakeActivity({ captureEnqueue: false }); }
     });
 
     // --- sweep-to-empty: a blank text row is ONE empty value ----------------------
@@ -899,13 +907,11 @@ async function main() {
       `);
       await addParameter(cdp, '9.denoise'); await addParameter(cdp, '2.text');
       await cdp.poll(`!!document.querySelector('.vz-textrow[data-text-id="2.text"] .vz-text-values')`, 5000);
+      const transport = await installRunTransport(cdp, [{ id: 'capture', kind: 'capture' }, { id: 'target', kind: 'target' }]);
+      try {
+      await fakeActivity({ captureEnqueue: true });
+      const before = (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
       await cdp.evaluate(`(() => {
-        const orig = window.fetch;
-        window.__runBodies = [];
-        window.fetch = (...a) => {
-          if (String(a[0]).includes('/features/variations/run')) window.__runBodies.push(a[1]?.body);
-          return orig(...a);
-        };
         const t = document.querySelector('.vz-textrow[data-text-id="2.text"] .vz-text-values');
         t.value = "";
         t.dispatchEvent(new Event('input', { bubbles: true }));
@@ -915,14 +921,20 @@ async function main() {
       check("cleared text row counts as one (empty) value", true, `count=${c0 + 1}`);
       await cdp.evaluate(`document.querySelector('.vz-run').click()`);
       await cdp.poll(`(document.querySelector('.vz-error')?.textContent ?? '').length > 0`, 10000);
-      const body = await cdp.evaluate(`(() => {
-        const b = JSON.parse(window.__runBodies[0] ?? "{}");
-        return { values: b.imageParams?.["2.text"]?.values ?? null };
-      })()`);
-      check("run payload carries the empty string",
-        JSON.stringify(body.values) === JSON.stringify([""]),
-        JSON.stringify(body));
+      await transport.waitForMatch('target');
+      const observed = await transport.snapshot();
+      assert.deepEqual(observed.rules.map(rule => rule.matches), [1, 1]);
+      const body = JSON.parse(observed.events.find(event => event.kind === 'capture').requestText);
+      const target = observed.events.find(event => event.kind === 'target');
+      assert.equal(target.runId, body.runId); assert.equal(target.targetIndex, 0);
+      assert.equal(JSON.parse(target.responseText).id, body.runId);
+      assert.equal(body.recipe.texts['2.text'].values.text, '');
+      const jobs = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(before);
+      assert.equal(jobs.length, 4);
+      assert.deepEqual(jobs.map(job => job.prompt['9'].inputs.denoise), [0.85, 0.9, 0.95, 1]);
+      check("all four actual jobs carry the exact empty string", jobs.every(job => job.prompt['2'].inputs.text === ''));
       await closeAndDiscard();
+      } finally { await transport.restore(); await fakeActivity({ captureEnqueue: false }); }
     });
 
     await require('./variations-multiline.cjs')({ cdp, check, FAKE, KZ, closeAndDiscard });

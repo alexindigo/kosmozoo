@@ -26,6 +26,12 @@ COPY src/ src/
 COPY client/ client/
 COPY client-solid/ client-solid/
 COPY dev/vendor-browser.mjs dev/vendor-browser.mjs
+COPY dev/check-release-version.sh dev/qualify-image.sh dev/qualification-result.cjs dev/
+COPY Dockerfile .dockerignore VERSION LICENSE LICENSE.GPL ./
+COPY .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/
+COPY packaging/linux/render-resources.mjs packaging/linux/PUBLICATION.md packaging/linux/LICENSING.md packaging/linux/
+COPY packaging/linux/resources/kosmozoo-engine.service.in packaging/linux/resources/kosmozoo.desktop.in packaging/linux/resources/THIRD_PARTY_NOTICES.txt packaging/linux/resources/NOTICE-SOURCES.json packaging/linux/resources/
+COPY docs/executable.md docs/executable.md
 COPY tests/ tests/
 COPY plugins/ plugins/
 COPY plugins/hello/*.mjs /opt/kosmozoo/plugins/hello/
@@ -34,6 +40,8 @@ COPY plugins/detector/*.mjs /opt/kosmozoo/plugins/detector/
 COPY plugins/critic/*.mjs /opt/kosmozoo/plugins/critic/
 RUN deno task deps \
     && deno run --frozen --cached-only --allow-all build.mjs \
+    && mkdir -p /app/test-tmp \
+    && TMPDIR=/app/test-tmp deno test --frozen --cached-only --allow-all tests/t_*.mjs \
     && deno task setup
 
 FROM system AS runtime

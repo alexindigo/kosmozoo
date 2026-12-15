@@ -40,13 +40,19 @@ async function stableScreenshot(page) {
   throw new Error('consecutive decoded screenshot frames did not stabilize');
 }
 
+function inputScalingPaths(env = process.env) {
+  return {
+    output: env.E2E_INPUT_SCALING_OUTPUT ?? workPath('evidence', 'input-scaling-capture'),
+    baseDir: env.E2E_INPUT_SCALING_BASELINE ?? workPath('evidence', 'red-base', 'evidence', 'input-scaling-capture'),
+  };
+}
+
 module.exports = async ({ ENGINE, KZ, check }) => {
   // Own browser profile: the ordinary Variations scenario keeps its original origin state.
   const page = await CDP.launch(19455, { windowSize: '1440,900' });
   const invoke = variationInvoker(page, KZ);
-  const output = workPath('evidence', 'input-scaling-capture');
+  const { output, baseDir } = inputScalingPaths();
   const capture = fs.existsSync(output);
-  const baseDir = workPath('evidence', 'red-base', 'evidence', 'input-scaling-capture');
   const fake = new URL(process.env.E2E_FAKE);
   const activity = new URL('/__test/activity', fake);
   let catalogueInstalled = false;
@@ -299,6 +305,8 @@ module.exports = async ({ ENGINE, KZ, check }) => {
     }
   }
 };
+
+module.exports.inputScalingPaths = inputScalingPaths;
 
 if (require.main === module) {
   let passes = 0;

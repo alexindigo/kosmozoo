@@ -8,9 +8,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: { node-version: '22' }
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v7
+      - name: Qualify runtime image
+        run: |
+          guest_address=$(hostname -I | tr ' ' '\n' | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+          bash dev/qualify-image.sh kosmozoo:qualification "$GITHUB_SHA" "$RUNNER_TEMP/qualification" "$guest_address"
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          context: .
-          platforms: linux/amd64        # match the Dockerfile
-          push: false
+          name: image-qualification
+          path: ${{ runner.temp }}/qualification/
+          if-no-files-found: error

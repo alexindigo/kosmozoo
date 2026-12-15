@@ -2,6 +2,9 @@
 .devcontainer
 dev/*
 !dev/vendor-browser.mjs
+!dev/check-release-version.sh
+!dev/qualify-image.sh
+!dev/qualification-result.cjs
 docs
 tests/.tmp*
 client-solid-dist
@@ -12,6 +15,11 @@ cache
 **/__pycache__
 **/*.pyc
 *.md
+!docs/
+docs/*
+!docs/executable.md
+!packaging/linux/PUBLICATION.md
+!packaging/linux/LICENSING.md
 plugins/export
 plugins/variations
 plugins/**/*.py

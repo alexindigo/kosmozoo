@@ -1,30 +1,84 @@
-import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
+import { assertEquals, assertRejects } from "jsr:@std/assert";
 import { createRequire } from "node:module";
-const { CDP } = createRequire(import.meta.url)("./e2e/cdp.cjs");
+const require = createRequire(import.meta.url);
+const { CDP } = require("./e2e/cdp.cjs");
 
-Deno.test("browser navigation waits for the requested document loader before reading readiness", async () => {
+function scriptedPage(steps) {
   const page = Object.create(CDP.prototype);
-  let frameReads = 0, evaluations = 0;
-  page.send = async method => {
-    if (method === "Page.navigate") return { frameId: "main", loaderId: "new" };
-    if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main", loaderId: ++frameReads < 2 ? "old" : "new" } } };
-    return {};
+  let position = 0;
+  page.send = async (method, params = {}) => {
+    const step = steps[position++];
+    assertEquals(method, step?.method, `protocol step ${position}`);
+    if (step.params) assertEquals(params, step.params);
+    if (step.error) throw new Error(step.error);
+    return step.result ?? {};
   };
-  page.evaluate = () => {
-    assert(frameReads >= 2, "the old document can already report complete while navigation is pending");
-    if (++evaluations === 1) throw new Error("Execution context was destroyed.");
-    return Promise.resolve(true);
-  };
-  await page.goto("http://fixture/new");
-  assertEquals(evaluations, 2);
+  return { page, verify() { assertEquals(position, steps.length); } };
+}
+
+function frame(loaderId, id = "main") {
+  return { method: "Page.getFrameTree", result: { frameTree: { frame: { id, loaderId } } } };
+}
+
+function ready(value) {
+  return { method: "Runtime.evaluate", params: {
+    expression: "document.readyState !== 'loading'", awaitPromise: true, returnByValue: true,
+  }, result: { result: { value } } };
+}
+
+function reloadSteps(...steps) {
+  return [{ method: "Page.enable" }, frame("old"), { method: "Page.reload", params: {} }, ...steps];
+}
+
+Deno.test("CDP reload ignores old-complete and other frames until the new document is ready", async () => {
+  const script = scriptedPage(reloadSteps(
+    frame("old"), frame("new", "other"), frame("new"), ready(false), frame("new"), ready(true),
+  ));
+  await script.page.reload();
+  script.verify();
 });
 
-Deno.test("browser navigation keeps same-document readiness and reports actual navigation errors", async () => {
-  const page = Object.create(CDP.prototype), calls = [];
-  page.send = async method => { calls.push(method); return {}; };
-  page.evaluate = () => Promise.resolve(true);
-  await page.goto("http://fixture/#next");
-  assertEquals(calls, ["Page.enable", "Page.navigate"]);
-  page.send = async method => method === "Page.navigate" ? { errorText: "net::ERR_CONNECTION_REFUSED" } : {};
-  await assertRejects(() => page.goto("http://fixture/offline"), Error, "net::ERR_CONNECTION_REFUSED");
+for (const message of ["Execution context was destroyed.", "Cannot find context with specified id"]) {
+  Deno.test(`CDP reload retries transient commit error: ${message}`, async () => {
+    const script = scriptedPage(reloadSteps(
+      frame("new"), { method: "Runtime.evaluate", error: message }, frame("new"), ready(true),
+    ));
+    await script.page.reload();
+    script.verify();
+  });
+}
+
+Deno.test("CDP document readiness propagates non-transient errors", async () => {
+  const script = scriptedPage(reloadSteps(frame("new"), { method: "Runtime.evaluate", error: "unexpected failure" }));
+  await assertRejects(() => script.page.reload(), Error, "unexpected failure");
+  script.verify();
+});
+
+Deno.test("CDP goto waits for its requested loader", async () => {
+  const script = scriptedPage([
+    { method: "Page.enable" },
+    { method: "Page.navigate", params: { url: "https://example.test/" }, result: { frameId: "main", loaderId: "new" } },
+    frame("old"), frame("new"), ready(false), frame("new"), ready(true),
+  ]);
+  await script.page.goto("https://example.test/");
+  script.verify();
+});
+
+Deno.test("CDP goto preserves same-document navigation without requiring a new loader", async () => {
+  const script = scriptedPage([
+    { method: "Page.enable" },
+    { method: "Page.navigate", params: { url: "https://example.test/#same" }, result: { frameId: "main" } },
+    ready(true),
+  ]);
+  await script.page.goto("https://example.test/#same");
+  script.verify();
+});
+
+Deno.test("CDP goto propagates navigation errors before readiness", async () => {
+  const script = scriptedPage([
+    { method: "Page.enable" },
+    { method: "Page.navigate", result: { errorText: "net::ERR_FAILED" } },
+  ]);
+  await assertRejects(() => script.page.goto("https://example.test/"), Error, "navigation failed: net::ERR_FAILED");
+  script.verify();
 });

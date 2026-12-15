@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 
 // Selectable consumer scenario: new raw leaves use the existing ticket/decision
 // protections, with genuine held acknowledgements and no replay of typed Run.
@@ -32,17 +33,26 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
     await cdp.evaluate(`(async()=>{const input=document.querySelector('.vz-imgfilespick'),data=new DataTransfer(),bytes=await(await fetch('/api/collections/fake/entries/flux-lora.png/bytes')).arrayBuffer();data.items.add(new File([bytes],${JSON.stringify('kept-' + caseName + '.png')},{type:'image/png'}));input.files=data.files;input.dispatchEvent(new Event('change',{bubbles:true}));window.__rawFileInput=input;window.__rawFiles=[...input.files]})()`);
     await write('.vz-prefix', 'raw_'); await write('.vz-suffix', '_manual_{92:105.flag}');
   };
+  let transport = null;
   const hold = async () => {
     await settledCount(cdp, { test: 'Number(count)>0' });
-    await cdp.evaluate(`(async()=>{window.__rawFetch=window.fetch;window.__rawRelease=null;window.fetch=(url,options)=>{const task=window.__rawFetch(url,options);return String(url).includes('/features/variations/run')?task.then(response=>new Promise(resolve=>window.__rawRelease=()=>resolve(response))):task};window.__rawRun=${KZ}.handles.invoke('variations.run')})()`);
-    try { await cdp.poll('typeof window.__rawRelease==="function"'); }
+    transport = await installRunTransport(cdp, [{ id: 'held', kind: 'target', action: 'hold' }]);
+    await cdp.evaluate(`(async()=>{window.__rawRun=${KZ}.handles.invoke('variations.run');return true})()`);
+    try { await transport.waitForMatch('held'); }
     catch (error) { await shot('held-run-failure'); error.message += ' ' + JSON.stringify(await cdp.evaluate('({message:document.querySelector(".vz-messages").textContent,fields:[...document.querySelectorAll(".vz-candidate-row textarea")].map(el=>el.value)})')); throw error; }
   };
   const release = async () => {
-    await cdp.evaluate('window.__rawRelease();window.fetch=window.__rawFetch');
-    return cdp.evaluate('window.__rawRun');
+    try {
+      await transport.release('held');
+      const result = await cdp.evaluate('window.__rawRun');
+      const record = await transport.snapshot();
+      assert.deepEqual(record.rules, [{ id: 'held', matches: 1 }]);
+      assert.equal(JSON.parse(record.events[0].responseText).state, 'confirmed');
+      return result;
+    } finally { await transport.restore(); transport = null; }
   };
   const stays = async () => { await new Promise(resolve => setTimeout(resolve, 3200)); assert(await cdp.evaluate('!!document.querySelector(".vz-panel")')); };
+  try {
   await cdp.evaluate("fetch('/api/collections/fake/entries/allparams_00001_.png/bytes').then(()=>true)");
   await open();
   const alignment = await cdp.evaluate(`(()=>{const box=el=>el.getBoundingClientRect();return [...document.querySelectorAll('.vz-catalogue-row')].map(row=>{const button=box(row.querySelector('.vz-catalogue-add')),icon=box(row.querySelector('.vz-catalogue-add svg')),context=box(row.querySelector('.vz-catalogue-context'));return {id:row.dataset.catalogueId,gaps:[icon.left-button.left,button.right-icon.right,icon.top-button.top,button.bottom-icon.bottom],center:Math.abs((context.top+context.bottom-button.top-button.bottom)/2)}})})()`);
@@ -156,11 +166,29 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   await cdp.clickAt('.vz-close'); await cdp.poll('!document.querySelector(".vz-panel")');
   for (const mode of ['partial','uncertain']) {
     await open(); await setup(mode); const before=await snapshot(),count=await jobs();
-    await cdp.evaluate(`(()=>{window.__rawFetch=window.fetch;window.__rawCalls=0;window.fetch=(url,options)=>{if(!String(url).includes('/features/variations/run'))return window.__rawFetch(url,options);window.__rawCalls++;return ${mode==='partial'?"Promise.resolve(new Response(JSON.stringify({submitted:1,total:2,errors:[{error:'partial result'}]}),{status:200}))":"Promise.reject(new Error('lost raw response'))"}}})()`);
-    assert.equal((await invoke('variations.run')).adopted,false); await stays(); assert.deepEqual(await snapshot(),before);
-    assert.equal(await cdp.evaluate('window.__rawCalls'),1); assert.equal(await jobs(),count);
-    assert(await cdp.evaluate('document.querySelector(".vz-error").textContent.length>0')); await shot(mode+'-kept');
-    await cdp.evaluate('window.fetch=window.__rawFetch'); await close();
+    const planned = Number(await settledCount(cdp, { test: 'Number(count)>0' }));
+    const orderedBefore = (await (await fetch(FAKE + '/__ordered')).json()).requests.length;
+    transport = await installRunTransport(cdp, [{ id: 'target', kind: 'target' }]);
+    try {
+      assert((await fetch(FAKE + '/__fixture/acceptance', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) })).ok);
+      assert.equal((await invoke('variations.run')).adopted,false); await stays(); assert.deepEqual(await snapshot(),before);
+      assert.equal(before.files,true); assert.equal(await jobs(),count + planned);
+      const record = await transport.snapshot(), receipt = JSON.parse(record.events[0].responseText);
+      assert.deepEqual(record.rules, [{ id: 'target', matches: 1 }]);
+      assert.equal(receipt.state,mode); assert.equal(receipt.effectCounts.confirmed,0);
+      assert.equal(receipt.effectCounts.sent,planned); assert.equal(receipt.effectCounts.unsent,0);
+      assert.equal(receipt.effectCounts[mode === 'partial' ? 'partial' : 'unknown'],planned);
+      const requests = (await (await fetch(FAKE + '/__ordered')).json()).requests.slice(orderedBefore);
+      assert.equal(requests.length,planned); assert(requests.every(request => request.mode === mode && request.forwarded && request.upstreamStatus === 200));
+      assert(await cdp.evaluate('document.querySelector(".vz-error").textContent.length>0')); await shot(mode+'-kept');
+      await close();
+      assert.equal(await jobs(),count + planned);
+      assert.equal((await (await fetch(FAKE + '/__ordered')).json()).requests.length,orderedBefore + planned);
+      assert.deepEqual((await transport.snapshot()).rules,[{ id: 'target', matches: 1 }]);
+    } finally {
+      try { assert((await fetch(FAKE + '/__fixture/acceptance', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'confirmed' }) })).ok); }
+      finally { await transport.restore(); transport = null; }
+    }
   }
   await invoke('variations.open', { id: 'fake:flux-basic.png' }); await addParameter(cdp,'9.steps');
   const step = '[data-param-key="9.steps"] .vz-row-inc-input';
@@ -174,4 +202,5 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   assert.deepEqual(errors,[]);
   fs.writeFileSync(`${E}/protections.json`,JSON.stringify({alignment:alignment.length,focusProbes:geometry.length,scrolling,actualJobs:await jobs(),errors},null,2));
   console.log('PASS ordered JSON/connection actions, empty controls, icon gaps, 18 focus probes, independent scrolling, newer raw edit, Keep editing, partial/uncertain raw+File retention and no retries');
+  } finally { if (transport) await transport.restore(); }
 };

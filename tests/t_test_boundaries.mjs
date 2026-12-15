@@ -1,12 +1,32 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Agent, get } from "node:http";
 import process from "node:process";
+import { createRequire } from "node:module";
 
-Deno.test("browser runner confines every filesystem-capable engine to loopback", async () => {
-  const runner = await Deno.readTextFile(new URL("./e2e/run.sh", import.meta.url));
-  const launches = runner.split(/\n(?=(?:timeout \S+ )?docker run)/).filter(block => /src\/main\.mjs/.test(block));
-  assert(launches.length >= 4);
-  for (const launch of launches) assert(launch.includes("KOZMOZOO_BIND=127.0.0.1"), launch);
+const require = createRequire(import.meta.url);
+const { scenarioModes } = require("./e2e/registry.cjs");
+const { compileProfile } = require("./e2e/qualification-profile.cjs");
+
+Deno.test("browser profiles confine engines to loopback except verified guest clipboard coverage", () => {
+  const inputs = { "input.face-service": "http://approved-model:8000", "input.momentum-baseline": "/work/inputs/momentum.json",
+    "input.scaling-baseline": "/work/inputs/scaling", insecureEngine: "http://192.0.2.10:18260" };
+  let engines = 0, insecure = 0;
+  for (const scenario of scenarioModes()) {
+    const plan = compileProfile(scenario, inputs);
+    for (const service of plan.services.filter(service => service.role === "engine")) {
+      engines++;
+      if (scenario.id === "clipboard-insecure") {
+        insecure++;
+        assertEquals(plan.requirements.verifiedGuestAddress, true);
+        assertEquals(service.env.KOZMOZOO_BIND, "0.0.0.0");
+        assertEquals(plan.browserLegs[0].spec.env.E2E_INSECURE_ENGINE, inputs.insecureEngine);
+      } else {
+        assertEquals(service.env.KOZMOZOO_BIND, "127.0.0.1", scenario.id);
+      }
+    }
+  }
+  assert(engines > 0);
+  assertEquals(insecure, 1);
 });
 
 Deno.test("fake Comfy listener is loopback-only even without a caller bind override", async () => {

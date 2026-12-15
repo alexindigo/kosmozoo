@@ -43,12 +43,9 @@ jobs:
     permissions: { contents: read, packages: write }
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: { node-version: '22' }
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/metadata-action@v6
         id: meta
         with:
@@ -60,14 +57,39 @@ jobs:
             type=semver,pattern={{major}},enable=${{ needs.order.outputs.major_latest }}
             type=raw,value=latest,enable=${{ needs.order.outputs.latest }}
             type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
-      - uses: docker/build-push-action@v7
+      - name: Qualify runtime image
+        env:
+          IMAGE_LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          guest_address=$(hostname -I | tr ' ' '\n' | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+          bash dev/qualify-image.sh kosmozoo:qualification "$GITHUB_SHA" "$RUNNER_TEMP/qualification" "$guest_address"
+      - uses: docker/login-action@v4
         with:
-          context: .
-          platforms: linux/amd64        # match the Dockerfile
-          push: true
-          build-args: KOZMOZOO_REVISION=${{ github.sha }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish qualified image
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          image_id=$(cat "$RUNNER_TEMP/qualification/image-id")
+          docker image inspect "$image_id" > "$RUNNER_TEMP/qualification/publish-inspect.json"
+          node dev/qualification-result.cjs inspect "$RUNNER_TEMP/qualification/publish-inspect.json" "$image_id" "$GITHUB_SHA"
+          mapfile -t tags <<< "$IMAGE_TAGS"
+          for tag in "${tags[@]}"; do
+            [[ "$tag" =~ ^ghcr\.io/alexindigo/kosmozoo:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || exit 1
+          done
+          for tag in "${tags[@]}"; do
+            docker tag "$image_id" "$tag"
+            docker push "$tag" 2>&1 | tee -a "$RUNNER_TEMP/qualification/push.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-qualification
+          path: ${{ runner.temp }}/qualification/
+          if-no-files-found: error
 
   release:
     needs: [order, image]

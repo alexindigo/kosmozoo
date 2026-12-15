@@ -6,6 +6,7 @@ const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
 const { openImageFolder } = require('./image-picker-helpers.cjs');
 const { addParameter, toggleParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18780';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:18781';
 const KZ = '(await import("/store/instance.js")).appStore';
@@ -91,15 +92,24 @@ const KZ = '(await import("/store/instance.js")).appStore';
     await check('halve step at its floor is absent', "!document.querySelector('.vz-row-inc [title=\"Halve step\"]')");
     await page.evaluate("(()=>{const e=document.querySelector('.vz-row-inc-input');e.value='0.02';e.dispatchEvent(new Event('input',{bubbles:true}))})()");
     await check('halve step above its floor is available', "!!document.querySelector('.vz-row-inc [title=\"Halve step\"]')");
-    await page.evaluate(`(()=>{const original=window.fetch;window.__availableRestore=()=>window.fetch=original;window.fetch=(url,options)=>String(url).includes('/features/variations/run')?new Promise(resolve=>window.__availableRun=()=>resolve(new Response(JSON.stringify({error:'Availability test rejection'}),{status:400}))):original(url,options)})()`);
     // Remove the image axis and wait for the real count-admission boundary.
     await toggleParameter(page, '43.image');
     await settledCount(page, { test: 'Number(count)>0' });
-    await page.evaluate(`(async()=>{window.__availablePending=${KZ}.handles.invoke('variations.run');return true})()`);
-    await page.poll('!!window.__availableRun');
-    await check('submission status replaces Run in the final sidebar slot', `!document.querySelector('button.vz-run')&&document.querySelector('.vz-run-slot [role=status]')?.textContent.startsWith('Submitting ')&&!!document.querySelector('.vz-run-slot .vz-submit-spinner')&&${clean('.vz-panel *')}`);
-    await page.evaluate('__availableRun()'); await page.poll("!!document.querySelector('button.vz-run')");
-    await page.evaluate('__availableRestore()');
+    const beforeRejected = (await http(FAKE, '/__test/enqueues')).length;
+    const transport = await installRunTransport(page, [{ id: 'rejection', kind: 'target', action: 'fail', hold: true, phase: 'request', status: 400,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: 'Availability test rejection' }) }]);
+    try {
+      await page.evaluate(`(async()=>{window.__availablePending=${KZ}.handles.invoke('variations.run');return true})()`);
+      await transport.waitForMatch('rejection');
+      await check('submission status replaces Run in the final sidebar slot', `!document.querySelector('button.vz-run')&&document.querySelector('.vz-run-slot [role=status]')?.textContent.startsWith('Submitting ')&&!!document.querySelector('.vz-run-slot .vz-submit-spinner')&&${clean('.vz-panel *')}`);
+      assert.equal((await http(FAKE, '/__test/enqueues')).length,beforeRejected);
+      await transport.release('rejection');
+      assert.equal((await page.evaluate('window.__availablePending')).adopted,false);
+      await page.poll("!!document.querySelector('button.vz-run')");
+      await check('rejected Run restores available action and reports its reason', `!!document.querySelector('button.vz-run')&&!document.querySelector('.vz-run-slot .vz-submit-spinner')&&document.querySelector('.vz-messages').textContent.includes('Availability test rejection')&&${clean('.vz-panel *')}`);
+      assert.equal((await http(FAKE, '/__test/enqueues')).length,beforeRejected);
+      assert.deepEqual((await transport.snapshot()).rules,[{ id: 'rejection', matches: 1 }]);
+    } finally { await transport.restore(); }
     await page.evaluate(`(async()=>{${KZ}.handles.invoke('variations.close');return true})()`);
     if (await page.evaluate("!!document.querySelector('.vz-discard')")) await page.clickAt('.vz-discard-confirm');
     await page.poll("!document.querySelector('.vz-panel')");

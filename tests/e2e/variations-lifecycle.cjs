@@ -2,21 +2,30 @@
 const assert=require('node:assert/strict');
 const { freshRecipe } = require('./recipe-helpers.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
+async function waitForUploadGate(base,{read=fetch,pause=require('node:timers/promises').setTimeout,signal=AbortSignal.timeout(20000)}={}) {
+  while(true){
+    const response=await read(base+'/__fixture/upload-gate',{signal});assert(response.ok);
+    const gate=await response.json();if(gate?.reached)return gate;
+    await pause(25,undefined,{signal});
+  }
+}
 module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
   const invoke=require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
   const http=async(base,path,method='GET',body)=>{const r=await fetch(base+path,{method,headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});assert(r.ok,`${path}: ${r.status}`);return r.json()};
   const type=async(selector,text)=>{await cdp.clickAt(selector);await cdp.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.focus();e.select()})()`);await cdp.send('Input.insertText',{text});await cdp.poll(`document.querySelector(${JSON.stringify(selector)}).value===${JSON.stringify(text)}`)};
   const dismiss=async()=>{if(!await cdp.evaluate("!!document.querySelector('.vz-panel')"))return;await cdp.evaluate(`(async()=>{window.__lifecycleLeave=${KZ}.handles.invoke('variations.close');return true})()`);if(await cdp.evaluate("!!document.querySelector('.vz-discard')"))await cdp.clickAt('.vz-discard-confirm');await cdp.poll("!document.querySelector('.vz-panel')")};
   const OTHER='http://'+await cdp.evaluate(`(async()=>${KZ}.state.hosts.another.address)()`);
-  let alias=false;
+  let alias=false,transport=null,uploadGate=false;
   await http(FAKE,'/__test/activity','POST',{captureEnqueue:true});
   try{
     await cdp.evaluate("(async()=>{await fetch('/api/collections/fake/entries/flux-controlnet.png/bytes')})()");
     await invoke('variations.open',{id:'fake:flux-controlnet.png'});await cdp.poll("document.querySelectorAll('.vz-catalogue-row').length>0");
     await freshRecipe(cdp);await invoke('variations.close');await cdp.poll("!document.querySelector('.vz-panel')");
-    await cdp.evaluate(`(()=>{window.__lifecycleFetch=window.fetch;window.__inputs=null;window.__finish=null;window.fetch=async(url,options)=>{
+    await cdp.evaluate(`(()=>{window.__lifecycleFetch=window.fetch;window.__inputs=null;window.fetch=async(url,options)=>{
       if(String(url).includes('/entries?kind=input'))return new Promise(resolve=>window.__inputs=()=>window.__lifecycleFetch(url,options).then(resolve));
-      const response=await window.__lifecycleFetch(url,options);if(String(url).includes('/features/variations/run'))return new Promise(resolve=>window.__finish=()=>resolve(response));return response}})()`);
+      return window.__lifecycleFetch(url,options)}})()`);
+    transport=await installRunTransport(cdp,[{id:'completion',kind:'target',action:'hold'}]);
     await invoke('variations.open',{id:'fake:flux-controlnet.png'});
     await cdp.poll("document.querySelectorAll('.vz-catalogue-row').length>0&&typeof window.__inputs==='function'");
     await addParameter(cdp,'9.denoise');
@@ -24,10 +33,12 @@ module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
     const before=(await http(FAKE,'/__test/enqueues')).length;
     await settledCount(cdp);
     await cdp.evaluate(`(async()=>{window.__lifecycleRun=${KZ}.handles.invoke('variations.run');return true})()`);
-    await cdp.poll("typeof window.__finish==='function'");await cdp.evaluate('window.__inputs()');
+    await transport.waitForMatch('completion');await cdp.evaluate('window.__inputs();window.__inputs=null');
     await cdp.poll("!!document.querySelector('[data-catalogue-id=\"43.image\"]')");
-    await cdp.evaluate('window.__finish();window.fetch=window.__lifecycleFetch');
+    await transport.release('completion');
     assert.equal((await cdp.evaluate('window.__lifecycleRun')).status,'submitted');
+    assert.deepEqual((await transport.snapshot()).rules,[{id:'completion',matches:1}]);
+    await transport.restore();transport=null;await cdp.evaluate('window.fetch=window.__lifecycleFetch;window.__lifecycleFetch=null');
     await cdp.poll("!document.querySelector('.vz-panel')",6000);assert((await http(FAKE,'/__test/enqueues')).length>before);
     check('lifecycle: actual submitted work closes after clean late input defaults, without a synthetic edit or discard',true);
 
@@ -76,23 +87,32 @@ module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
     const otherBytes=await(await fetch(OTHER+'/api/view?type=output&filename=flux-lora.png')).arrayBuffer();
     const form=new FormData();form.append('image',new Blob([otherBytes]),'lifecycle-handoff.png');assert((await fetch(OTHER+'/api/upload/image',{method:'POST',body:form})).ok);
     await http(OTHER,'/__test/activity','POST',{captureEnqueue:true});const replacementStart=(await http(OTHER,'/__test/enqueues')).length;
-    await cdp.evaluate(`(()=>{window.__lifecycleFetch=window.fetch;window.__uploaded=null;window.fetch=async(url,options)=>{const response=await window.__lifecycleFetch(url,options);
-      if(String(url).includes('/uploads/')&&response.ok){const receipt=await response.clone().json();if(receipt.name==='lifecycle-handoff.png'&&!receipt.reused)return new Promise(resolve=>window.__uploaded=()=>resolve(response));}return response}})()`);
+    await http(FAKE,'/__fixture/upload-gate','POST',{action:'arm',name:'lifecycle-handoff.png'});uploadGate=true;
     await cdp.poll("document.querySelectorAll('[data-image-kind=upload]').length===1&&!document.querySelector('.vz-image-check')");
     await settledCount(cdp);
-    await cdp.evaluate(`(async()=>{window.__lifecycleRun=${KZ}.handles.invoke('variations.run');return true})()`);await cdp.poll("typeof window.__uploaded==='function'");
+    await cdp.evaluate(`(async()=>{window.__lifecycleRun=${KZ}.handles.invoke('variations.run');return true})()`);
+    const gate=await waitForUploadGate(FAKE);
+    assert.equal(gate.name,'lifecycle-handoff.png');assert.equal(gate.released,false);
+    assert.equal(gate.receipt.name,'lifecycle-handoff.png');assert.equal(gate.receipt.status,200);
+    const uploadedName=gate.receipt.response.name;
+    const oldBytes=Buffer.from(await(await fetch(FAKE+'/api/view?type=input&filename='+encodeURIComponent(uploadedName))).arrayBuffer());
+    const selectedBytes=await cdp.evaluate('(async()=>Array.from(new Uint8Array(await window.__lifecycleFiles[0].arrayBuffer())))()');
+    assert.equal(gate.receipt.size,selectedBytes.length);assert.deepEqual(oldBytes,Buffer.from(selectedBytes));
     await http(ENGINE,'/api/collections/lifecycle-owner','DELETE');alias=false;
     await http(ENGINE,'/api/collections','POST',{name:'lifecycle-owner',address:otherAddress});alias=true;
     await cdp.poll(`(async()=>${KZ}.state.hosts['lifecycle-owner']?.address===${JSON.stringify(otherAddress)})()`);
-    await cdp.evaluate('window.__uploaded();window.fetch=window.__lifecycleFetch');assert.equal((await cdp.evaluate('window.__lifecycleRun')).status,'failed');
+    await http(FAKE,'/__fixture/upload-gate','POST',{action:'release'});assert.equal((await cdp.evaluate('window.__lifecycleRun')).status,'failed');
     assert.equal((await http(OTHER,'/__test/enqueues')).length,replacementStart);
     assert.deepEqual(Buffer.from(await(await fetch(OTHER+'/api/view?type=input&filename=lifecycle-handoff.png')).arrayBuffer()),Buffer.from(otherBytes));
     assert(await cdp.evaluate("!!document.querySelector('.vz-panel')&&document.querySelector('.vz-imgfilespick')===window.__lifecycleInput&&[...window.__lifecycleInput.files].every((file,index)=>file===window.__lifecycleFiles[index])"));
     assert(await cdp.evaluate("document.querySelector('.vz-messages').textContent.includes('changed')"));
     await dismiss();check('lifecycle: source replacement after actual upload cannot dispatch on the replacement and preserves exact File/widget identity',true);
   }finally{
-    await cdp.evaluate('if(window.__lifecycleFetch)window.fetch=window.__lifecycleFetch');await dismiss();
+    if(uploadGate)await http(FAKE,'/__fixture/upload-gate','DELETE');
+    if(transport)await transport.restore();
+    await cdp.evaluate('window.__inputs?.();if(window.__lifecycleFetch)window.fetch=window.__lifecycleFetch');await dismiss();
     if(alias)await http(ENGINE,'/api/collections/lifecycle-owner','DELETE');
     await http(FAKE,'/__test/activity','POST',{captureEnqueue:false});await http(OTHER,'/__test/activity','POST',{captureEnqueue:false});
   }
 };
+module.exports.waitForUploadGate=waitForUploadGate;

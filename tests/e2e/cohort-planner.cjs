@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict'), fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 const B = process.env.E2E_ENGINE, F = process.env.E2E_FAKE, F2 = process.env.E2E_FAKE2, D = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const request = async (base, path, body) => {
@@ -89,21 +90,36 @@ const graph = (name, choice) => ({
     await addParameter(c, 'n.choice');
     await field('.vz-prefix', 'captured-');
     await settledCount(c, '2', { and: `!document.querySelector('.vz-run').disabled`, timeout: 20000 });
-    await c.evaluate(`(()=>{const original=window.fetch;let release;const gate=new Promise(resolve=>{release=resolve});window.cohortEntered=0;window.cohortRelease=()=>{window.fetch=original;release()};window.fetch=(url,options)=>{if(String(url).endsWith('/features/variations/run')){window.cohortEntered++;return gate.then(()=>original(url,options));}return original(url,options)};})()`);
-    await c.evaluate(`(async()=>{window.cohortRunning=${KZ}.handles.invoke('variations.run');return true})()`);
-    await c.poll(`window.cohortEntered===1`, 20000);
-    await field('.vz-prefix', 'newer-');
-    await c.evaluate(`window.cohortRelease()`);
-    const newer = await c.evaluate(`window.cohortRunning`);
+    const transport = await installRunTransport(c, [{ id: 'capture', kind: 'capture' },
+      ...[0,1,2].map(targetIndex => ({ id: `target-${targetIndex}`, kind: 'target', targetIndex, action: 'hold', phase: 'request' }))]);
+    let newer;
+    try {
+      await c.evaluate(`(async()=>{window.cohortRunning=${KZ}.handles.invoke('variations.run');return true})()`);
+      for (const index of [0,1,2]) await transport.waitForMatch(`target-${index}`,1,20000);
+      const held = await transport.snapshot(), captured = JSON.parse(held.events.find(event => event.kind === 'capture').requestText);
+      assert.deepEqual(captured.targets.map(target => target.id),['a','leftover','b'].map(name => `fake:cohort/${name}.png`));
+      assert.equal(captured.recipe.naming.root.values.prefix,'captured-');
+      assert.equal(captured.destination.source,'another');
+      const targets = held.events.filter(event => event.kind === 'target');
+      assert.deepEqual(targets.map(event => event.targetIndex).sort(),[0,1,2]);
+      assert(targets.every(event => event.held && event.responseText === undefined && event.runId === captured.runId && JSON.parse(event.requestText).destination.source === 'another'));
+      assert.equal((await request(F2, '/__test/enqueues')).length,0);
+      await field('.vz-prefix', 'newer-');
+      for (const index of [0,1,2]) await transport.release(`target-${index}`);
+      newer = await c.evaluate(`window.cohortRunning`);
+      assert.deepEqual((await transport.snapshot()).rules,[{ id: 'capture', matches: 1 }, ...[0,1,2].map(index => ({ id: `target-${index}`, matches: 1 }))]);
+    } finally { await transport.restore(); }
     assert.equal(newer.submitted, 2, JSON.stringify(newer)); assert.equal(newer.adopted, false);
     await c.poll(`document.querySelectorAll('.vz-batch-item').length===3&&document.querySelectorAll('.vz-batch-queued').length===2&&document.querySelectorAll('.vz-batch-outcome.vz-batch-issue').length===1`, 20000);
     assert.equal(await c.evaluate(`document.querySelector('.vz-prefix').value`), 'newer-');
     assert(await c.evaluate(`document.querySelector('.vz-messages').textContent.includes('Your newer edits were not submitted and remain with all 3 images.')`));
     await new Promise(resolve => setTimeout(resolve, 3200));
     assert.equal(await c.evaluate(`document.querySelectorAll('.vz-batch-item').length`), 3, 'newer edits keep the cohort and prevent auto-close');
-    const queuedSetup = (await request(F2, '/__test/enqueues')).slice(-2);
+    const queuedSetup = await request(F2, '/__test/enqueues');
     assert.equal(queuedSetup.length, 2);
     assert(queuedSetup.every(job => job.prompt.save.inputs.filename_prefix.includes('captured-') && !job.prompt.save.inputs.filename_prefix.includes('newer-')), 'only the captured recipe was queued');
+    assert.deepEqual(queuedSetup.map(job => job.prompt.load.inputs.image).sort(),['a-only.png','b-only.png']);
+    assert.equal((await request(F, '/__test/enqueues')).length,0);
     await shot('cohort-newer-edits-retain-targets');
     assert.deepEqual(errors, []);
     fs.writeFileSync(D + '/result.json', JSON.stringify({ problem, first, second, newer, geometry, jobs: finalJobs.length + queuedSetup.length, history: (await request(B, '/api/features/variations/history')).items.length, pageErrors: errors }, null, 2));

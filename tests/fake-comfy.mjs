@@ -34,6 +34,7 @@ import { loadImage, loadImageOutput, batchImagesNode } from "./helpers/comfy-obj
 const FIXTURE_INPUT_IMAGES = ["canny.png", "ref.png"];
 import { isEntryPath, splitEntryPath } from "../src/entry-path.mjs";
 import { testPng } from "./helpers/png.mjs";
+import { bulkFixtureName, bulkFixtureIndex } from "./helpers/bulk-fixtures.mjs";
 import { MEDIA, EXT_MIME, mediaExtension } from "../src/backings/mime.mjs";
 import { metaFromBytes } from "../src/extractor.mjs";
 
@@ -99,7 +100,7 @@ const uniqueBulkSize = values["bulk-unique"] ? testPng(640, 360, undefined, null
 const bulkSize = uniqueBulkSize || BULK_PNG.length;
 function bulkBytes(name) {
   if (!values["bulk-unique"]) return BULK_PNG;
-  const index = Number(name.slice(5, 10));
+  const index = bulkFixtureIndex(name);
   return testPng(640, 360, [index & 255, (index >> 8) & 255, index * 17 & 255, 255], null, null, { compressionLevel: 0 });
 }
 
@@ -146,10 +147,10 @@ function fileMetadata(name) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
   const publishedFile = published.get(name);
-  const bulk = /^bulk-(\d{5})\.png$/.exec(name);
+  const bulk = bulkFixtureIndex(name);
   return {
     timeMs: publishedFile ? publishedFile.mtime * 1000 : fixtureTimes.get(name) ??
-      (bulk ? (1_800_000_000 - Number(bulk[1])) * 1000 : 1_700_000_000_000),
+      (bulk !== null ? (1_800_000_000 - bulk) * 1000 : 1_700_000_000_000),
     size: (publishedFile ?? fixtures.get(name))?.bytes.length ?? (name === MISSING ? 0 : bulkSize),
   };
 }
@@ -183,7 +184,7 @@ function ranged(req, bytes, headers) {
 function fileNames() {
   const names = [...published.keys(), ...fixtures.keys()];
   for (let i = 0; i < bulkCount; i++) {
-    names.push("bulk-" + String(i).padStart(5, "0") + ".png");
+    names.push(bulkFixtureName(i));
   }
   names.push(MISSING);
   return names.filter((name) => !removed.has(name));
@@ -579,7 +580,7 @@ const handleRequest = async (req) => {
         ...sourceHeaders(name, type),
       });
     }
-    if (/^bulk-\d{5}\.png$/.test(name)) {
+    if (bulkFixtureIndex(name) !== null) {
       if (head) {
         return new Response(null, {
           headers: {

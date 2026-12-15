@@ -614,8 +614,10 @@ async function exercise(page, size, { name, members, zip }) {
 }
 
 async function main() {
-  const { archiveName: name, archiveMembers: members, testZip } =
-    await import(process.env.E2E_ARCHIVE_FIXTURE ?? '../helpers/zip.mjs');
+  const fixture = process.env.E2E_ARCHIVE_FIXTURE;
+  const { archiveName: name, archiveMembers: members, testZip } = fixture === undefined
+    ? await import('../helpers/zip.mjs')
+    : await import(fixture);
   const zip = testZip(members);
   await request(fake, '/__test/activity', { captureEnqueue: true });
   let failure;

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { pickInput } = require('./image-picker-helpers.cjs');
 const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18460';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18461';
 const KZ = `(await import('/store/instance.js')).appStore`;
@@ -133,14 +134,14 @@ async function main() {
         await type('.vz-suffix', suffix + '{missing}'); await cdp.clickAt('.vz-run');
         await cdp.poll("document.querySelector('.vz-messages').textContent.includes('token')&&document.querySelector('.vz-run').disabled");
         await type('.vz-suffix', suffix);
-        await cdp.evaluate(`(()=>{window.__sidebarFetch=window.fetch;window.fetch=(url,options)=>String(url).includes('/features/variations/run')
-          ?Promise.resolve(new Response(JSON.stringify({error:'A long engine explanation. '.repeat(100)}),{status:400}))
-          :window.__sidebarFetch(url,options)})()`);
+        const transport = await installRunTransport(cdp, [{ id: 'long-error', kind: 'target', action: 'fail', status: 400,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: 'A long engine explanation. '.repeat(100) }) }]);
         try {
           await settledCount(cdp, '11');
           await cdp.clickAt('.vz-run');
           await cdp.poll("document.querySelector('.vz-error')?.textContent.length>2000");
-        } finally { await cdp.evaluate('window.fetch=window.__sidebarFetch'); }
+          assert.deepEqual((await transport.snapshot()).rules, [{ id: 'long-error', matches: 1 }]);
+        } finally { await transport.restore(); }
       }
       await cdp.evaluate('document.querySelector(".vz-run").blur();document.querySelector(".vz-run").focus()');
       const geometry = await cdp.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{

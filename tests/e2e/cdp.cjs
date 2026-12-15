@@ -161,16 +161,33 @@ class CDP {
     if (navigation.errorText) throw new Error(`navigation failed: ${navigation.errorText}`);
     // A previous document can already be complete while the requested loader
     // has not committed. Same-document navigation intentionally has no loaderId.
+    await this.waitForDocument(
+      navigation.loaderId ? (frame) => frame.id === navigation.frameId && frame.loaderId === navigation.loaderId : null,
+      `navigation did not become ready: ${url}`,
+    );
+  }
+
+  async reload() {
+    await this.send("Page.enable");
+    const previous = (await this.send("Page.getFrameTree")).frameTree.frame;
+    await this.send("Page.reload");
+    await this.waitForDocument(
+      (frame) => frame.id === previous.id && frame.loaderId !== previous.loaderId,
+      "reload did not commit a fresh ready document",
+    );
+  }
+
+  async waitForDocument(matchesFrame, timeoutMessage) {
     const deadline = Date.now() + 20000;
     for (;;) {
-      const frame = navigation.loaderId ? (await this.send("Page.getFrameTree")).frameTree.frame : null;
-      if (!frame || frame.id === navigation.frameId && frame.loaderId === navigation.loaderId) {
+      const frame = matchesFrame ? (await this.send("Page.getFrameTree")).frameTree.frame : null;
+      if (!matchesFrame || matchesFrame(frame)) {
         try { if (await this.evaluate("document.readyState !== 'loading'")) return; }
         catch (error) {
           if (!/Execution context was destroyed|Cannot find context/.test(error.message)) throw error;
         }
       }
-      if (Date.now() >= deadline) throw new Error(`navigation did not become ready: ${url}`);
+      if (Date.now() >= deadline) throw new Error(timeoutMessage);
       await sleep(50);
     }
   }
@@ -328,4 +345,4 @@ async function collectPageErrors(page) {
   return pageErrors;
 }
 
-module.exports = { CDP, sleep, collectPageErrors };
+module.exports = { CDP, sleep, collectPageErrors, chromiumBin };

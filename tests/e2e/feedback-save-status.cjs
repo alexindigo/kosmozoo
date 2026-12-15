@@ -8,6 +8,38 @@ const KZ = '(await import("/store/instance.js")).appStore';
 const target = '.card[data-name="flux-basic.png"]';
 const id = 'fixture-dir:flux-basic.png';
 
+async function reloadFeedbackField(page) {
+  await page.reload();
+  await page.poll(`(async () => { const s=${KZ}; return s.state.host()==='fixture-dir' && !s.state.inventory.loading && s.state.entriesWithKnownSize().length>1; })()`, 20000);
+  await page.evaluate(`(async () => { const s=${KZ}; s.actions.current.set('fixture-dir','flux-basic.png'); s.actions.feed.restoreToIndex(s.state.images.findIndex(x=>x.id===${JSON.stringify(id)})); })()`);
+  await page.poll(`!!document.querySelector('${target} textarea.neg')`);
+}
+
+async function proveFailedFeedbackReload({ page, input, shown, saved }) {
+  const value = 'unsaved feedback survives reload';
+  const backend = `(async () => (await (await fetch('/api/collections/fixture-dir/entries/flux-basic.png')).json()).judgment?.notes?.neg)()`;
+  const before = await page.evaluate(backend);
+  const failures = await page.evaluate('feedbackTransport.failed');
+  await page.evaluate("feedbackTransport.mode='fail'");
+  await input('neg', value, true);
+  await page.poll(`(async () => feedbackTransport.failed===${failures + 1} && ${KZ}.state.chips.some(c=>c.kind==='error'))()`);
+  assert.equal(await page.evaluate(backend), before, 'failed PATCH leaves backend unchanged');
+  await reloadFeedbackField(page);
+  assert.equal(await page.evaluate(`document.querySelector('${target} textarea.neg').value`), value,
+    'native textarea restores the failed edit after page reload');
+  assert.equal(await page.evaluate(backend), before, 'restoration does not save to the backend');
+  assert.equal(await page.evaluate(shown('neg')), false, 'restoration is not a save confirmation');
+  await page.clickAt(target + ' textarea.neg');
+  await page.keyTrusted('Tab', { code: 'Tab', vk: 9 });
+  await saved('neg', value);
+  await page.poll(shown('neg'));
+  await reloadFeedbackField(page);
+  assert.equal(await page.evaluate(`document.querySelector('${target} textarea.neg').value`), value);
+  assert.equal(await page.evaluate(`(async () => ${KZ}.state.drafts[${JSON.stringify(id + ':neg')}])()`), undefined,
+    'confirmed value comes from the backend, with no remaining local draft');
+  assert.equal(await page.evaluate(backend), value);
+}
+
 async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('artifacts/feedback-save-status'), baseline = false }) {
   fs.mkdirSync(evidence, { recursive: true });
   const records = [];
@@ -179,8 +211,9 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     await shot('narrow-negative');
     records.push({name:'narrow',geometry:g});
     await page.poll(`!(${shown('neg')})`);
+    await proveFailedFeedbackReload({ page, input, shown, saved });
     fs.writeFileSync(`${evidence}/geometry.json`,JSON.stringify({initial,records,
-      scenarios:['autosave','blur','slow-old/new-draft','failure/retry','filename-copy','alternating-fields','new-edit-clears','neighbor-copy','unmount/identity','narrow']},null,2));
+      scenarios:['autosave','blur','slow-old/new-draft','failure/retry','filename-copy','alternating-fields','new-edit-clears','neighbor-copy','unmount/identity','narrow','failure/reload/field-restoration/blur']},null,2));
   }
   return {input, shown, saved, geometry, shot, records};
 }

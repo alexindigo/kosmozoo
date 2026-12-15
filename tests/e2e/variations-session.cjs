@@ -1,7 +1,8 @@
 // Dialog lifetime observed through rendered controls and actual fake-backend jobs.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { addParameter } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 module.exports = async ({ cdp, ENGINE, FAKE, KZ, check }) => {
   const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
   const dismiss = async () => {
@@ -71,19 +72,48 @@ module.exports = async ({ cdp, ENGINE, FAKE, KZ, check }) => {
       check('session d: successful actual Run closes and reopening has fresh defaults', true); await dismiss();
     }
     if (selected('e')) {
-      for (const mode of ['failed', 'partial', 'uncertain']) {
+      assert((await fetch(FAKE + '/__test/activity', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ captureEnqueue: true }) })).ok);
+      for (const mode of ['rejected', 'partial', 'uncertain']) {
         await open(); await addParameter(cdp,'9.denoise'); await type('.vz-prefix', 'keep-after-' + mode);
         await type('.vz-slider-row[data-param-key="9.denoise"] .vz-row-inc-input', '1e-1');
         const before = await cdp.evaluate("[document.querySelector('.vz-prefix').value,document.querySelector('.vz-suffix').value,document.querySelector('.vz-row-inc-input').value]");
-        await cdp.evaluate(`(()=>{window.__vsFetch=window.fetch;window.__vsCalls=0;window.fetch=(url,options)=>{if(!String(url).includes('/features/variations/run'))return window.__vsFetch(url,options);window.__vsCalls++;${mode === 'uncertain' ? "return Promise.reject(new Error('lost response'))" : `return Promise.resolve(new Response(JSON.stringify(${JSON.stringify(mode === 'partial' ? { submitted: 1, total: 3, errors: [{ error: 'partial result' }] } : { error: 'forced failure' })}),{status:${mode === 'partial' ? 200 : 500}}))`}}})()`);
+        const planned = Number(await settledCount(cdp, { test: 'Number(count)>0' }));
+        const jobStart = (await jobs()).length, requestStart = (await (await fetch(FAKE + '/__ordered')).json()).requests.length;
+        const transport = await installRunTransport(cdp, [{ id: 'target', kind: 'target' }]);
         try {
+          assert((await fetch(FAKE + '/__fixture/acceptance', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) })).ok);
           const result = await invoke('variations.run'); assert.equal(result.adopted, false);
           assert.deepEqual(await cdp.evaluate("[document.querySelector('.vz-prefix').value,document.querySelector('.vz-suffix').value,document.querySelector('.vz-row-inc-input').value]"), before);
-          assert(await cdp.evaluate("document.querySelector('.vz-error').textContent.length>0"));
+          const record = await transport.snapshot();
+          assert.deepEqual(record.rules, [{ id: 'target', matches: 1 }]);
+          const receipt = JSON.parse(record.events[0].responseText), counts = receipt.effectCounts;
+          assert.equal(receipt.state,mode); assert.equal(counts.confirmed,0); assert.equal(counts.sent,planned);
+          assert.equal(counts.unsent,0);
+          assert.equal(counts.partial,mode === 'partial' ? planned : 0);
+          assert.equal(counts.unknown,mode === 'uncertain' ? planned : 0);
+          const text = await cdp.evaluate("document.querySelector('.vz-messages').textContent");
+          assert(text.includes(mode === 'uncertain' ? 'Run acceptance not confirmed' : mode === 'partial' ? 'Run partially sent' : 'Run rejected'),text);
+          assert(text.includes(`${counts.confirmed} confirmed, ${counts.partial} partial, ${counts.unknown} unknown, ${counts.unsent} unsent; ${counts.sent} sent.`),text);
+          assert(await cdp.evaluate("[...document.querySelectorAll('.vz-error')].some(element=>element.textContent.length>0)"));
           await new Promise(resolve => setTimeout(resolve, 3200));
-          assert(await cdp.evaluate("!!document.querySelector('.vz-panel')&&window.__vsCalls===1"));
+          assert(await cdp.evaluate("!!document.querySelector('.vz-panel')"));
+          assert.equal(await cdp.evaluate("document.querySelector('.vz-messages').textContent"),text);
+          assert.deepEqual(await cdp.evaluate("[document.querySelector('.vz-prefix').value,document.querySelector('.vz-suffix').value,document.querySelector('.vz-row-inc-input').value]"), before);
+          const requests = (await (await fetch(FAKE + '/__ordered')).json()).requests.slice(requestStart);
+          assert.equal(requests.length,planned);
+          assert(requests.every(request => request.mode === mode && request.forwarded === (mode !== 'rejected')));
+          if (mode === 'rejected') assert(requests.every(request => request.status === 400 && request.upstreamStatus === undefined));
+          else assert(requests.every(request => request.upstreamStatus === 200));
+          assert.equal((await jobs()).length,jobStart + (mode === 'rejected' ? 0 : planned));
+          await dismiss();
+          assert.deepEqual((await transport.snapshot()).rules, [{ id: 'target', matches: 1 }]);
+          assert.equal((await (await fetch(FAKE + '/__ordered')).json()).requests.length,requestStart + planned);
+          assert.equal((await jobs()).length,jobStart + (mode === 'rejected' ? 0 : planned));
           check('session e: ' + mode + ' Run preserves exact draft, result text and no retry', true);
-        } finally { await cdp.evaluate('window.fetch=window.__vsFetch'); await dismiss(); }
+        } finally {
+          try { assert((await fetch(FAKE + '/__fixture/acceptance', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'confirmed' }) })).ok); }
+          finally { await transport.restore(); await dismiss(); }
+        }
       }
     }
     if (selected('f')) {

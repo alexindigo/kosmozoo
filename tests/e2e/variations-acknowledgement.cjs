@@ -2,6 +2,7 @@
 const assert=require('node:assert/strict');
 const { pickInput } = require('./image-picker-helpers.cjs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 const { addParameter, toggleParameter, settledCount, removeRecordedImage } = require('./variation-add-helpers.cjs');
 module.exports=async({cdp,FAKE,KZ,check})=>{
   const invoke=async(id,args={})=>{if(id==='variations.run')await settledCount(cdp);return cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);};
@@ -14,14 +15,17 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await cdp.poll("!document.querySelector('.vz-panel')");
   };
   const dirtyClose=async()=>{await cdp.clickAt('.vz-close');await cdp.poll("!!document.querySelector('.vz-discard')");await cdp.clickAt('.vz-discard-confirm');await cdp.poll("!document.querySelector('.vz-panel')");};
+  let transport=null;
   const held=async()=>{
     await settledCount(cdp);
-    await cdp.evaluate(`(()=>{window.__ackFetch=window.fetch;window.__ackFinish=null;window.fetch=(url,options)=>{
-      const task=window.__ackFetch(url,options);return String(url).includes('/features/variations/run')?task.then(response=>new Promise(resolve=>window.__ackFinish=()=>resolve(response))):task}})()`);
+    transport=await installRunTransport(cdp,[{id:'held',kind:'target',action:'hold'}]);
     await cdp.evaluate(`(async()=>{window.__ackRun=${KZ}.handles.invoke('variations.run');return true})()`);
-    await cdp.poll("typeof window.__ackFinish==='function'");
+    await transport.waitForMatch('held');
   };
-  const release=async()=>{await cdp.evaluate("window.__ackFinish();window.fetch=window.__ackFetch");return cdp.evaluate("window.__ackRun");};
+  const release=async()=>{
+    try { await transport.release('held');const result=await cdp.evaluate('window.__ackRun');assert.deepEqual((await transport.snapshot()).rules,[{id:'held',matches:1}]);return result; }
+    finally { await transport.restore();transport=null; }
+  };
   const stays=async()=>{await new Promise(resolve=>setTimeout(resolve,3200));assert(await cdp.evaluate("!!document.querySelector('.vz-panel')"));};
   await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
   try{
@@ -98,19 +102,36 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await dirtyClose();check('successful literal text Run closes; dormant substitutions do not survive reopen',true);
 
     await open();await type('.vz-prefix','uncorrelated_');
-    await cdp.evaluate(`(()=>{window.__ackFetch=window.fetch;window.fetch=(url,options)=>window.__ackFetch(url,options).then(async response=>{
-      if(!String(url).includes('/features/variations/run'))return response;const data=await response.json();data.acknowledgement.requestId='foreign';return new Response(JSON.stringify(data),{status:200})})})()`);
+    transport=await installRunTransport(cdp,[{id:'target',kind:'target'}, {id:'foreign',kind:'proof-header',action:'mutate',mutation:{name:'set',path:['acknowledgement','requestId'],value:'foreign'}}]);
+    try {
     const count=(await enqueues()).length;await invoke('variations.run');await stays();
     assert(await cdp.evaluate("document.querySelector('.vz-messages').textContent.includes('binding, count or operation coverage mismatch')"));
-    assert((await enqueues()).length>count);await cdp.evaluate("window.fetch=window.__ackFetch");await dirtyClose();
+    const record=await transport.snapshot();assert.deepEqual(record.rules.map(rule=>rule.matches),[1,1]);
+    const target=JSON.parse(record.events.find(event=>event.kind==='target').responseText),proof=record.events.find(event=>event.kind==='proof-header');
+    assert.equal(JSON.parse(proof.responseText).acknowledgement.requestId,target.requestId);
+    assert.equal(JSON.parse(proof.deliveredText).requestId,target.requestId);
+    assert.equal(JSON.parse(proof.deliveredText).acknowledgement.requestId,'foreign');
+    const after=(await enqueues()).length;assert.equal(after-count,target.effectCounts.sent);assert(after>count);
+    assert.equal(await cdp.evaluate("document.querySelector('.vz-prefix').value"),'uncorrelated_');
+    await dirtyClose();assert.equal((await enqueues()).length,after);
+    } finally { await transport.restore();transport=null; }
     check('actual queued work with foreign acknowledgement keeps edits and reports unavailable proof without retry',true);
 
     await invoke('variations.open',{ids:['fake:flux-basic.png','fake:flux-lora.png'],bulk:true});await addParameter(cdp,'9.denoise');
     await type('.vz-prefix','all-targets_');
-    await cdp.evaluate(`(()=>{window.__ackFetch=window.fetch;window.fetch=(url,options)=>window.__ackFetch(url,options).then(async response=>{
-      if(!String(url).includes('/features/variations/run'))return response;const data=await response.json();if(JSON.parse(options.body).filename==='flux-lora.png')data.acknowledgement.accepted=[];
-      return new Response(JSON.stringify(data),{status:200})})})()`);
-    await invoke('variations.run');await stays();await cdp.evaluate("window.fetch=window.__ackFetch");await dirtyClose();
+    transport=await installRunTransport(cdp,[{id:'capture',kind:'capture'},{id:'target',kind:'target'},{id:'missing',kind:'proof-header',targetIndex:1,action:'mutate',mutation:{name:'splice',path:['operations'],index:0,count:1}}]);
+    try {
+    const before=(await enqueues()).length;
+    const draft=await cdp.evaluate("[...document.querySelectorAll('.vz-panel input:not([type=file]),.vz-panel textarea,.vz-panel select')].map(el=>[el.value,el.checked])");
+    const result=await invoke('variations.run');assert.notEqual(result.adopted,true);await stays();
+    assert.deepEqual(await cdp.evaluate("[...document.querySelectorAll('.vz-panel input:not([type=file]),.vz-panel textarea,.vz-panel select')].map(el=>[el.value,el.checked])"),draft);
+    const record=await transport.snapshot();assert.deepEqual(record.rules.map(rule=>rule.matches),[1,2,1]);
+    const proof=record.events.find(event=>event.ruleId==='missing');
+    assert.equal(JSON.parse(proof.deliveredText).operations.length,JSON.parse(proof.responseText).operations.length-1);
+    const sent=record.events.filter(event=>event.kind==='target').reduce((sum,event)=>sum+JSON.parse(event.responseText).effectCounts.sent,0);
+    assert(sent>0);assert.equal((await enqueues()).length-before,sent);
+    await dirtyClose();assert.equal((await enqueues()).length-before,sent);
+    } finally { await transport.restore();transport=null; }
     check('one invalid captured target keeps the entire batch draft unsent',true);
 
     await open();await type('.vz-slider-row[data-param-key="9.denoise"] .vz-row-inc-input','1e-1');
@@ -149,7 +170,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')");
     check('actual validated uploads and accepted LoadImage writes acknowledge ordered native Files without replacing them',true);
   }finally{
-    await cdp.evaluate("if(window.__ackFetch)window.fetch=window.__ackFetch");
+    if(transport)await transport.restore();
     await cdp.evaluate("if(window.__presentationFetch)window.fetch=window.__presentationFetch");
     if(await cdp.evaluate("!!document.querySelector('.vz-panel')"))await close();
     await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:false})});

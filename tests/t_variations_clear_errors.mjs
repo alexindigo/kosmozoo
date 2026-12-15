@@ -25,6 +25,7 @@ import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mj
 import { makePexelsBrowse } from "../client-solid/features/variations/pexels-browse.js";
 import { problemEnvelope, problemRoutes } from "../src/features/variations/problem-transport.mjs";
 import { variationCommands } from "../client-solid/features/variations/commands.js";
+import { clearErrorsBrowserCases } from "./helpers/browser-fixtures.mjs";
 
 for (const test of problemCases) Deno.test(`catalogue row ${test.row}: exact ${test.location} problem contract`, () => {
   const problem = variationProblem(test.code, test.context);
@@ -38,10 +39,11 @@ for (const test of problemCases) Deno.test(`catalogue row ${test.row}: exact ${t
   assertEquals(projected.fields.get("n.steps")[0], problem);
   assertEquals(projected.targets.get(0)[0], problem);
 });
-Deno.test("phase 1 browser input contains all 38 exact row/location contracts", async () => {
+Deno.test("phase 1 browser input contains all 38 exact row/location contracts", () => {
   assertEquals(problemCases.length, 38);
-  await Deno.mkdir("runtime", { recursive: true });
-  await Deno.writeTextFile("runtime/clear-errors-cases.json", JSON.stringify([...problemCases, ...plannerProblemCases, ...destinationProblemCases, ...namingProblemCases, ...dispatchProblemCases, ...acquisitionProblemCases, ...historyProblemCases, ...pexelsProblemCases].map(test => ({ ...test, problem: variationProblem(test.code, test.context) }))));
+  const cases = [...problemCases, ...plannerProblemCases, ...destinationProblemCases, ...namingProblemCases,
+    ...dispatchProblemCases, ...acquisitionProblemCases, ...historyProblemCases, ...pexelsProblemCases];
+  assertEquals(clearErrorsBrowserCases(), cases.map(test => ({ ...test, problem: variationProblem(test.code, test.context) })));
 });
 
 Deno.test("silent rows 109,252,256: rejected public intents report without mutating recipe or targets", async () => {
