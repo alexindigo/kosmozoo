@@ -62,12 +62,13 @@ export class Ingest {
   #capture;
   #isCurrent;
   #backingFor;
+  #binding;
   #observedInventory;
   #lifetime;
 
   constructor(store, hosts, { cache, revalidateMs = DEFAULT_REVALIDATE_MS, revalidationClock = REVALIDATION_CLOCK,
     maxRevalidateQueuePerHost = MAX_REVALIDATE_QUEUE_PER_HOST,
-    capture, isCurrent, backingFor = defaultBackingFor, lifetime, observedInventory = () => null }) {
+    capture, isCurrent, backingFor = defaultBackingFor, binding, lifetime, observedInventory = () => null }) {
     this.#store = store;
     this.#hosts = hosts;
     this.#cache = cache;
@@ -80,6 +81,7 @@ export class Ingest {
     const current = isCurrent ?? lifecycle.isCurrent;
     this.#isCurrent = token => !lifetime?.signal.aborted && current(token);
     this.#backingFor = backingFor;
+    this.#binding = binding;
     this.#lifetime = lifetime;
     this.#observedInventory = observedInventory;
     lifetime?.signal.addEventListener("abort", () => {
@@ -229,8 +231,10 @@ export class Ingest {
     let graph = null;
     if (meta?.archive && !embeddedGraph) {
       // Unlike parsing, this lookup belongs to the source and output path.
-      const backing = this.#backingFor(token.address);
-      graph = await backing.historyPromptForOutput?.(token.address, name);
+      const client = this.#binding?.(token.address);
+      graph = client
+        ? await client.historyPromptForOutput?.(name, { signal: this.#lifetime?.signal })
+        : await this.#backingFor(token.address).historyPromptForOutput?.(token.address, name);
       this.#assertCurrent(token);
       if (this.#store.hashFor(collection, name) !== hash || this.#metadataFresh(hash) && !graph) return;
       if (graph) {

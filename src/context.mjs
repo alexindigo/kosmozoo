@@ -77,7 +77,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   }), fakes.inventory != null);
   const ingest = fakes.ingest ?? new Ingest(store, hosts, {
     cache,
-    backingFor: scopedBackings.backingFor, lifetime,
+    backingFor: scopedBackings.backingFor, binding: inventory.binding, lifetime,
     capture: inventory.capture, isCurrent: inventory.isCurrent,
     observedInventory: inventory.peek,
     // the default lives in ingest.mjs; the env override is the only knob
@@ -126,7 +126,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
 
   // feature modules: isolated core features on the engine surface
   const featureApp = {
-    store, cache, hosts, ingest, comfy, desktop, lifetime, paths: { state: stateDir },
+    store, cache, hosts, ingest, comfy, desktop, lifetime, fetch: lifetime.fetch, paths: { state: stateDir },
     archive: fakes.archive ?? new ContentArchive(`${stateDir}/archives`),
     // a backing bound to one collection (engine-mediated; the feature never
     // fetches a host directly)

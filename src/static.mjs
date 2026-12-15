@@ -1,7 +1,7 @@
 // src/static.mjs — serve the client SPA and static assets.
 
 import { join, normalize, extname, relative } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const CLIENT_ROOT = fileURLToPath(new URL("../client", import.meta.url));
@@ -28,11 +28,13 @@ const MIME = {
 
 // one serve-from-root helper: containment by path computation, never prefix
 // strings; js/css/etc content types; no-cache for dev.
-async function serveFrom(root, name) {
+function serveFrom(root, name) {
   const full = normalize(join(root, name));
   if (relative(root, full).startsWith("..")) return new Response("forbidden", { status: 403 });
   try {
-    const body = await readFile(full);
+    // Static assets must remain available even when outbound DNS occupies the
+    // runtime's asynchronous filesystem worker pool.
+    const body = readFileSync(full);
     const headers = new Headers();
     const mime = MIME[extname(full)];
     if (mime) headers.set("Content-Type", mime);
@@ -56,7 +58,7 @@ export async function serveStatic(pathname) {
   // modules resolve from the dist tree too. Everything the dist doesn't
   // have falls through to the client tree (css, vendor, /js, logos).
   const p = (pathname === "/" || pathname === "/diff") ? "/index.html" : pathname;
-  const fromDist = await serveFrom(SOLID_ROOT, p);
+  const fromDist = serveFrom(SOLID_ROOT, p);
   if (fromDist.status !== 404) return fromDist;
   return serveFrom(CLIENT_ROOT, p);
 }

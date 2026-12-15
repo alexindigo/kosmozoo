@@ -1,8 +1,77 @@
+// Drivers consume a response or await disposal before discarding it. A failed
+// cancellation must not replace the status or error the driver is reporting.
+export async function cancelResponseBody(response) {
+  await response?.body?.cancel().catch(() => {});
+}
+
+// Count unsettled baseFetch promises, including calls whose caller has already
+// aborted. Native work hidden behind a settled fetch promise is not observable.
+export function boundedFetch(baseFetch, { maxInFlight = 12, signal } = {}) {
+  if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1) {
+    throw new RangeError("maxInFlight must be a positive safe integer");
+  }
+  const queued = new Set();
+  let inFlight = 0;
+
+  function admit() {
+    for (const start of queued) {
+      if (inFlight >= maxInFlight) break;
+      queued.delete(start);
+      start();
+    }
+  }
+
+  return function fetchWithinLimit(input, options = {}) {
+    const callerSignal = options.signal;
+    const combined = signal && callerSignal ? AbortSignal.any([signal, callerSignal]) : signal ?? callerSignal;
+    if (combined?.aborted) return Promise.reject(combined.reason);
+    return new Promise((resolve, reject) => {
+      function finish(settle, value) {
+        combined?.removeEventListener("abort", abort);
+        settle(value);
+      }
+      function abort() {
+        queued.delete(start);
+        finish(reject, combined.reason);
+      }
+      function callBase() {
+        combined?.throwIfAborted();
+        return baseFetch(input, { ...options, signal: combined });
+      }
+      function accept(response) {
+        if (combined?.aborted) return cancelResponseBody(response);
+        finish(resolve, response);
+      }
+      function fail(error) {
+        finish(reject, error);
+      }
+      function release() {
+        inFlight--;
+        admit();
+      }
+      function start() {
+        inFlight++;
+        Promise.resolve().then(callBase).finally(release).then(accept, fail);
+      }
+      queued.add(start);
+      combined?.addEventListener("abort", abort, { once: true });
+      admit();
+    });
+  };
+}
+
 // One engine cancellation boundary. Children keep their own resource cleanup;
 // all asynchronous owners join this signal and publish their outstanding work.
 export class EngineLifetime {
   #controller = new AbortController();
   #pending = new Map();
+  constructor({ maxOutboundFetches = 12 } = {}) {
+    const lifetime = this;
+    function fetchAndTrack(input, options) {
+      return lifetime.run("outbound fetch", function request() { return fetch(input, options); });
+    }
+    this.fetch = boundedFetch(fetchAndTrack, { maxInFlight: maxOutboundFetches, signal: this.signal });
+  }
   get signal() { return this.#controller.signal; }
   stop() { this.#controller.abort(new DOMException("Engine stopping", "AbortError")); }
   pending() { return [...this.#pending.values()]; }
@@ -27,8 +96,6 @@ export class EngineLifetime {
     task.then(release, release);
     return task;
   }
-  fetch = (input, options = {}) => fetch(input, { ...options,
-    signal: options.signal ? AbortSignal.any([this.signal, options.signal]) : this.signal });
 }
 
 // Cancellation wakes waits normally, letting their owning loops retire through
