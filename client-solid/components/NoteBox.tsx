@@ -1,5 +1,5 @@
 // client-solid/components/NoteBox.tsx — one notes box (neg or pos): a
-// CONTROLLED textarea whose value is the store's draft mirror (session-only)
+// CONTROLLED textarea whose value is the store's locally backed draft mirror
 // falling back to the judgment note. Typing writes the draft; the store's
 // notes.setDraft owns the debounced autosave ( — no component-owned
 // timer); blur flushes. Copy-from-neighbor writes through the store like a

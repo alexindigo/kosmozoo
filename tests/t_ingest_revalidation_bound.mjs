@@ -3,6 +3,7 @@ import { Ingest } from "../src/ingest.mjs";
 import { EngineLifetime } from "../src/lifetime.mjs";
 import { createDriver, stat } from "../src/backings/comfy.mjs";
 import { makeMetadataCollector } from "../src/backings/comfy-metadata.mjs";
+import { mkStateRig } from "./helpers/rig.mjs";
 
 // Observe the state after queued microtasks, without imposing a time limit.
 function nextTurn() {
@@ -10,7 +11,7 @@ function nextTurn() {
 }
 
 function makeRig(options = {}) {
-  const { collectionIncarnation, outputVersion = () => null, readStatus = 404, ...ingestOptions } = options;
+  const { collectionIncarnation, outputVersion = () => null, ...ingestOptions } = options;
   const lifetime = new EngineLifetime();
   const starts = [], reads = [], release = Promise.withResolvers();
   let active = 0, peak = 0;
@@ -23,7 +24,7 @@ function makeRig(options = {}) {
     },
     read(_addr, name) {
       reads.push(name);
-      return { status: readStatus, body: null };
+      return { status: 404, body: null };
     },
   };
   const ingest = new Ingest({ collectionIncarnation, fileInfo: () => null,
@@ -137,21 +138,41 @@ Deno.test("engine abort signals active stats and drops the scheduled backlog", a
   } finally { await rig.close(); }
 });
 
-Deno.test("ensure gates both recorded-output and post-read stamp stats at the flight priority", async () => {
-  const rig = makeRig({ outputVersion: (_collection, name) => name === "known.png" ? { hash: "prior" } : null,
-    readStatus: 200 });
+Deno.test("ensure gates recorded-output stats at the flight priority", async () => {
+  const knownOutputs = new Set(["known-low.png", "known-high.png"]);
+  const rig = makeRig({ outputVersion: (_collection, name) => knownOutputs.has(name) ? { hash: "prior" } : null });
   try {
     for (let i = 0; i < 3; i++) rig.ingest.scheduleRevalidate("c", `${i}.png`);
     await nextTurn();
-    const knownLow = rig.ingest.ensure("c", "known.png");
-    const fresh = rig.ingest.ensure("c", "fresh.png", "input", { priority: "high" });
+    const knownLow = rig.ingest.ensure("c", "known-low.png");
+    const knownHigh = rig.ingest.ensure("c", "known-high.png", "output", { priority: "high" });
     await nextTurn();
-    assertEquals(rig.starts.map(({ name }) => name), ["0.png", "1.png", "2.png", "fresh.png"]);
+    assertEquals(rig.starts.map(({ name }) => name), ["0.png", "1.png", "2.png", "known-high.png"]);
     assertEquals(rig.peak, 4);
     rig.lifetime.stop();
+    assert(rig.starts.every(({ signal }) => signal?.aborted));
     rig.release();
     assertEquals((await knownLow).status, 499);
-    assertEquals((await fresh).status, 499);
+    assertEquals((await knownHigh).status, 499);
+    assertEquals(rig.starts.length, 4, "shutdown cancels the queued low-priority stat");
+  } finally { await rig.close(); }
+});
+
+Deno.test("ensure does not stat after an unstamped input read", async () => {
+  const rig = await mkStateRig("unstamped-input", { hosts: { c: "fake:8188" } });
+  try {
+    const bytes = new Uint8Array([1, 2]);
+    let stats = 0;
+    const backing = {
+      read: () => ({ status: 200, body: bytes }),
+      stat: () => { stats++; return { stamp: "later", size: bytes.length }; },
+    };
+    const ingest = new Ingest(rig.store, rig.hosts, { cache: rig.cache, backingFor: () => backing });
+    const result = await ingest.ensure("c", "fresh.png", "input", { priority: "high" });
+    assertEquals(result.status, 200);
+    assertEquals(result.bytes, bytes);
+    assertEquals(stats, 0, "a later stat cannot certify the bytes already read");
+    assertEquals(rig.store.resourceCacheGet("c", "fresh.png", "input"), { hash: result.hash, stamp: null });
   } finally { await rig.close(); }
 });
 

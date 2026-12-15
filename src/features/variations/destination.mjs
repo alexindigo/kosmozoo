@@ -6,7 +6,7 @@ import { parameterContract, stringifyExactJson } from "../../parameters.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
 import { isModelFile, modelIdentity } from "./model-identity.mjs";
 import { variationProblem } from "./problems.mjs";
-import { graphCompatibility } from "./graph-compatibility.mjs";
+import { graphCompatibility, missingGraphClasses } from "./graph-compatibility.mjs";
 import { recordedNotice } from "./job-projection.mjs";
 
 const CHANNELS = ["params", "stringParams", "enumParams", "textParams", "parameters"];
@@ -71,15 +71,6 @@ export function destinationUnchecked(parameters, conflicts = {}) {
     .map(parameter => parameter.id);
 }
 
-// Classes the destination lacks that the image's own source has. When the
-// source cannot be inspected, everything the destination lacks counts.
-export async function destinationMissing(app, { graph, hash, name, originContext, inspected }) {
-  const missing = inspected.missing ?? [];
-  if (!missing.length || !originContext) return missing;
-  const origin = await inspectSource(app, originContext.origin.source, name, originContext, { graph, hash });
-  return origin.error || !origin.installed ? missing : missing.filter(type => origin.installed.has(type));
-}
-
 // Catalogue of the target's workflow as the destination sees it. Nodes the
 // destination lacks keep the original descriptors, so editing stays stable and
 // the conflict (not a guessed domain) is what blocks the Run.
@@ -103,7 +94,7 @@ export async function inspectDestinationGraph(app, { graph, hash, name, original
   if (inspected.error) return inspected;
   if (!inspected.outputClasses) return failure(inspected.schemaIssue?.code ?? "declarations-unavailable", `${inspected.context.origin.source}: node information unavailable: ${inspected.schemaError ?? "unknown error"}`, 502, { destination: inspected.context.origin.source, detail: inspected.schemaError, ...inspected.schemaIssue });
   const catalogue = projectInspection(inspected, name);
-  const missing = local ? inspected.missing ?? [] : await destinationMissing(app, { graph, hash, name, originContext, inspected });
+  const missing = missingGraphClasses(graph, inspected);
   if (missing.length && original) {
     const absent = new Set(missing), keep = parameter => parameter.nodeIds.some(nodeId => absent.has(String(graph[nodeId]?.class_type ?? "")));
     for (const channel of CHANNELS) {

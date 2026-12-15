@@ -529,9 +529,8 @@ export function makeRouter(ctx) {
     try { body = await readJson(req); }
     catch { return Response.json({ error: "Settings patch must be a JSON object" }, { status: 400 }); }
     if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "Settings patch must be a JSON object" }, { status: 400 });
-    const saved = ctx.settings.patch(ns, body);
+    await ctx.settings.patch(ns, body);
     if (ns === "core.delete") ctx.sourceActivity?.policyChanged();
-    await saved;
     return Response.json(ctx.settings.getNs(ns));
   });
 

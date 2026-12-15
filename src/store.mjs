@@ -23,7 +23,7 @@ import { decodeLegacySnapshot, legacyAdmission, LegacyConversionError, legacyChe
   legacyJson, legacyObject, legacySealedTarget, legacyTargetRef, legacyTargetResource, requireLegacy,
   validLegacyOrigin } from "./features/variations/legacy-snapshot.mjs";
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 15;
 const CORE_JUDGMENT_FIELDS = new Set(["vote", "favorite", "bookmark", "notes"]);
 
 // @db/sqlite int64 reads already return Number for safe INTEGERs. Keep the
@@ -316,6 +316,13 @@ MIGRATIONS.push(db => {
     db.exec("ALTER TABLE content ADD COLUMN graph TEXT");
   }
 });
+
+// v14 -> v15: old hashed rows may pair bytes with an unrelated stat. Retain
+// content and feedback; force one ordinary revalidation to certify the bytes.
+function invalidateUncertifiedStamps(db) {
+  db.exec("UPDATE entry SET stamp = NULL WHERE hash IS NOT NULL AND stamp IS NOT NULL");
+}
+MIGRATIONS.push(invalidateUncertifiedStamps);
 
 const LOG_TARGET_COLUMNS = `run_id,target_index,target_id,source,filename,origin_json,content_hash,resource_id,context_json,
   bindings_json,admitted_count,evidence_json,graph_hash,contract_json,target_digest`;
@@ -1321,10 +1328,10 @@ export class Store {
           INSERT OR IGNORE INTO content (hash, updated_at)
             SELECT hash, ${now} FROM input_cache;
           INSERT OR IGNORE INTO entry (collection, name, kind, hash, stamp, state, first_seen, last_seen)
-            SELECT host, filename, 'output', hash, stamp,
+            SELECT host, filename, 'output', hash, CASE WHEN hash IS NULL THEN stamp ELSE NULL END,
                    CASE WHEN hash IS NULL THEN 'seen' ELSE 'ingested' END, ${now}, ${now} FROM files;
           INSERT OR IGNORE INTO entry (collection, name, kind, hash, stamp, state, first_seen, last_seen)
-            SELECT host, filename, 'input', hash, stamp, 'ingested', ${now}, ${now} FROM input_cache;
+            SELECT host, filename, 'input', hash, NULL, 'ingested', ${now}, ${now} FROM input_cache;
           DROP TABLE metadata; DROP TABLE files; DROP TABLE images; DROP TABLE input_cache;
         `);
         // the hidden lists land on entries (created when the name is new);

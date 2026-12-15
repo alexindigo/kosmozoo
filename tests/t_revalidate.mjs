@@ -8,7 +8,7 @@
 
 import { assert, assertEquals, assertExists } from "jsr:@std/assert";
 import { backingFor } from "../src/backings/index.mjs";
-import { Cache } from "../src/cache.mjs";
+import { Cache, sha256 } from "../src/cache.mjs";
 import { Ingest } from "../src/ingest.mjs";
 import { Settings } from "../src/settings.mjs";
 import { Store } from "../src/store.mjs";
@@ -18,6 +18,41 @@ import { fakeComfyInline } from "./helpers/fake-comfy-inline.mjs";
 import { mkdtemp, rm, writeFile, mkdir, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+for (const kind of ["input", "temp"]) Deno.test(`revalidation ${kind}: stat A followed by read B publishes B evidence`, async () => {
+  const r = await mkStateRig("stat-before-read", { hosts: { c: "fake:8188" } });
+  const bytes = new Uint8Array([5, 6]);
+  const backing = { stat: () => ({ stamp: "A" }), read: () => ({ status: 200, body: bytes, stamp: "B" }) };
+  const ingest = new Ingest(r.store, r.hosts, { cache: r.cache, backingFor: () => backing });
+  try {
+    await ingest.ensureBytes("c", "img.png", new Uint8Array([0]), { kind, stamp: "old" });
+    await ingest.revalidateNow("c", "img.png", { kind });
+    assertEquals(r.store.resourceCacheGet("c", "img.png", kind), { hash: await sha256(bytes), stamp: "B" });
+    assertEquals(new Uint8Array((await ingest.ensure("c", "img.png", kind)).bytes), bytes);
+  } finally { await r.close(); }
+});
+
+for (const kind of ["input", "temp"]) Deno.test(`revalidation ${kind}: ownership predates held stat and a fresh read wins`, async () => {
+  const r = await mkStateRig("stat-publication-fence", { hosts: { c: "fake:8188" } });
+  let entered, release, reads = 0;
+  const reached = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const a = new Uint8Array([1]), b = new Uint8Array([2]);
+  const backing = {
+    async stat() { entered(); await gate; return { stamp: "A" }; },
+    read() { reads++; return { status: 200, body: reads === 1 ? b : a, stamp: reads === 1 ? "B" : "A" }; },
+  };
+  const ingest = new Ingest(r.store, r.hosts, { cache: r.cache, backingFor: () => backing });
+  try {
+    await ingest.ensureBytes("c", "img.png", new Uint8Array([0]), { kind, stamp: "old" });
+    const stale = ingest.revalidateNow("c", "img.png", { kind });
+    await reached;
+    assertEquals(new Uint8Array((await ingest.ensure("c", "img.png", kind, { fresh: true })).bytes), b);
+    release();
+    assertEquals((await stale).cancelled, true);
+    assertEquals(r.store.resourceCacheGet("c", "img.png", kind), { hash: await sha256(b), stamp: "B" });
+    assertEquals(new Uint8Array((await ingest.ensure("c", "img.png", kind)).bytes), b);
+  } finally { release(); await r.close(); }
+});
 
 Deno.test("source incarnation: delayed stat and revalidation throttle cannot cross same-id/address replacement", async () => {
   const png = await Deno.readFile(new URL("./fixtures/flux-basic.png", import.meta.url));

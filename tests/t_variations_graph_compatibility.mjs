@@ -1,6 +1,6 @@
 import { assertEquals } from "jsr:@std/assert";
 import { objectInfoView } from "../src/backings/comfy.mjs";
-import { graphCompatibility } from "../src/features/variations/graph-compatibility.mjs";
+import { graphCompatibility, missingGraphClasses } from "../src/features/variations/graph-compatibility.mjs";
 import { jobProjection, partitionCompatible } from "../src/features/variations/job-projection.mjs";
 import { graphParameters } from "../src/parameters.mjs";
 
@@ -8,6 +8,18 @@ const origin = { source: "original", address: "original:8188", kind: "comfy", in
 const recordedGraph = Object.fromEntries(["459:453", "459:477"].map(id => [id, { class_type: "CLIPLoader", inputs: { device: "cuda" } }]));
 const schema = objectInfoView({ CLIPLoader: { input: { optional: { device: [["default", "cpu"], { advanced: true }] } } } });
 const outcomes = results => results.map(({ nodeId, key, status }) => [nodeId, key, status]);
+
+Deno.test("missing graph classes: installed evidence is authoritative, including an empty set", () => {
+  const graph = { z: { class_type: "Z", inputs: {} }, a: { class_type: "A", inputs: {} }, again: { class_type: "Z", inputs: {} } };
+  assertEquals(missingGraphClasses(graph, { installed: new Set(), missing: [] }), ["A", "Z"]);
+  assertEquals(missingGraphClasses(graph, { installed: new Set(["A"]), missing: [] }), ["Z"]);
+  assertEquals(missingGraphClasses(graph, { installed: new Set(["A", "Z"]), missing: ["A", "Z"] }), []);
+  assertEquals(missingGraphClasses(graph, { installed: null, missing: ["Z", "Absent", "Z", "A"] }), ["A", "Z"]);
+  assertEquals(missingGraphClasses(graph, { declarations: new Map() }), [], "unknown declarations do not establish absence");
+  assertEquals(missingGraphClasses({}, { missing: ["A", "Z"] }), [], "only classes in the supplied graph matter");
+  assertEquals(graphCompatibility(graph, { installed: new Set(["A"]), missing: [] })
+    .filter(fact => fact.issue?.code === "missing-class").map(fact => fact.nodeId), ["z", "again"]);
+});
 
 Deno.test("job compatibility only checks missing classes that survive output narrowing", () => {
   const graph = { text: { class_type: "Text", inputs: { value: "old" } },

@@ -7,6 +7,7 @@ import { variationProblem } from "./problems.mjs";
 import { editorDomain } from "./recipe-model.mjs";
 import { samplerSeedParameters } from "./burn-graph.mjs";
 import { isGraphLink } from "../../graph.mjs";
+import { missingGraphClasses } from "./graph-compatibility.mjs";
 
 const PARAMETER_CHANNELS = { numeric: "params", image: "stringParams", enum: "enumParams", text: "textParams" };
 export function parameterCatalogue(graph, schema = {}, seedOutputs = null) {
@@ -111,7 +112,7 @@ export async function inspectSource(app, collection, name, expected = null, arch
   const { types, enums, outputClasses, dynamicCombos, declarations, outputs, installed, schemaError, schemaIssue, schemaWarnings } = await backing.objectInfo({ graph, checkInstalled });
   if (!app.backings.isCurrent(token)) return failure("inspection-retired", "source changed during inspection", 409);
   // Known only with a successful catalogue; unavailable knowledge is never "missing".
-  const missing = installed ? [...new Set(Object.values(graph).map(node => String(node?.class_type ?? "")))].filter(type => !installed.has(type)).sort() : null;
+  const missing = missingGraphClasses(graph, { installed });
   return { graph, addr, types, enums, outputClasses, dynamicCombos, declarations, outputs, installed, missing, schemaError, schemaIssue, schemaWarnings, token, backing, context: { origin, graphHash: hash } };
 }
 export function projectInspection(r, name) {

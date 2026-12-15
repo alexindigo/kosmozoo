@@ -58,13 +58,13 @@ Deno.test("migration v7: tables folded, old tables dropped, idempotent", async (
     assertEquals(store.metaState("a", "nopng.png").meta, null); // marker gone; ext=0 row re-walks
 
     // entry states + stamps
-    assertEquals(store.fileInfo("a", "shared.png"), { hash: H1, stamp: "st-a-shared" });
-    assertEquals(store.fileInfo("b", "shared.png"), { hash: H1, stamp: "st-b-shared" });
+    assertEquals(store.fileInfo("a", "shared.png"), { hash: H1, stamp: null });
+    assertEquals(store.fileInfo("b", "shared.png"), { hash: H1, stamp: null });
     assertEquals(store.fileInfo("a", "unhashed.png"), { hash: null, stamp: null });
 
     // input_cache -> kind='input' entries
-    assertEquals(store.inputCacheGet("a", "in.png"), { hash: H5, stamp: "st-in-a" });
-    assertEquals(store.inputCacheGet("b", "deep.png"), { hash: H6, stamp: "st-in-b" });
+    assertEquals(store.inputCacheGet("a", "in.png"), { hash: H5, stamp: null });
+    assertEquals(store.inputCacheGet("b", "deep.png"), { hash: H6, stamp: null });
 
     // hidden landed on entries (incl. ghost.png, which had no files row)
     assertEquals([...store.hiddenNames("a")].sort(), ["ghost.png", "shared.png"]);
@@ -97,7 +97,7 @@ Deno.test("migration v7: tables folded, old tables dropped, idempotent", async (
     // the old tables are gone and the fold is idempotent on re-open
     const raw = new Database(join(dir, "metadata.db"));
     const [ver] = raw.prepare("PRAGMA user_version").value();
-    assertEquals(ver, 14);
+    assertEquals(ver, 15);
     const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map((r) => r.name);
     assert(tables.includes("content") && tables.includes("collection") && tables.includes("entry") && tables.includes("kv"));
     for (const old of ["metadata", "files", "images", "input_cache"]) {

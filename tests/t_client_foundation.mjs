@@ -881,7 +881,7 @@ Deno.test("source flags: confirmed independent serialized writer and stale colle
     api.patchCollection = async () => { throw new Error("offline"); };
     assertEquals((await store.actions.hosts.patch("h", { pinned: false })).ok, false);
     assertEquals(store.state.hosts.h.pinned, true);
-    assert(store.state.chips.some((c) => c.kind === "error" && c.msg.includes("source h save failed")));
+    assert(store.state.chips.some((c) => c.kind === "error" && c.msg.includes("Source h attributes not saved: offline")));
   });
 });
 

@@ -170,8 +170,8 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         if (!choices.has(receipt.value)) choices.set(receipt.value, { resourceId, hash: receipt.hash });
       }
       const inspection = throwInspection(await inspectSource(app, destination.source, target.filename, { origin: destination, graphHash: saved.hash }, { graph, hash: saved.hash }, inputScalingClasses(document.inputScaling)));
-      // Missing-class facts belong to the compatibility check on each projected job, not the archived graph.
-      inspection.missing = catalogue.destination.missing;
+      // Keep this inspection's destination evidence; jobProjection checks it
+      // against each final graph after narrowing and synthetic graph edits.
       const provenance = { recordedGraph: saved.graph, origin, destination };
       const baseWrites = bindings.map(({ nodeId, input: key }) => ({ nodeId, key }));
       const { plan, randomSeeds, inputScaling, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename), inputDims, provenance, baseWrites },

@@ -286,9 +286,10 @@ Deno.test("judgment: v7 to v8 migration adds nullable bookmark and preserves raw
     assertEquals(store.judgmentGet("h", "b.png"), { vote: "up" });
     const migrated = new Database(dbPath);
     try {
-      assertEquals(migrated.prepare("PRAGMA user_version").value()[0], 14);
+      assertEquals(migrated.prepare("PRAGMA user_version").value()[0], 15);
       const rows = migrated.prepare("SELECT * FROM entry ORDER BY name").all();
-      assertEquals(rows.map(({ bookmark, output_revision, ...rest }) => rest), before);
+      assertEquals(rows.map(({ bookmark, output_revision, ...rest }) => rest), before.map(row => ({ ...row, stamp: null })),
+        "v15 invalidates only uncertified stamps; every other legacy field survives");
       assertEquals(rows.map((r) => r.output_revision), [0, 0, 0]);
       assertEquals(rows.map((r) => r.bookmark), [null, null, null]);
       const column = migrated.prepare("PRAGMA table_info(entry)").all().find((c) => c.name === "bookmark");

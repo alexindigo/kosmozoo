@@ -6,6 +6,7 @@
 import { createMemo, onCleanup, For, Show } from "solid-js";
 import { iconSvg } from "/js/icons.mjs";
 import { useAppStore } from "../store/app-store.js";
+import { requestConfirmedSetting } from "../store/settings-persistence.js";
 import { useClickOutside } from "../lib/click-outside.js";
 import { HostPicker } from "./HostPicker.js";
 import { IconButton } from "./IconButton.js";
@@ -143,7 +144,9 @@ function Menu() {
               <label class="switchwrap" title="delete from Comfy hosts through the assets_plus extension (recoverable trash); off falls back to hiding the image">
                 <input
                   type="checkbox" checked={store.state.deletePrefs.useAssetsPlus}
-                  onChange={(e) => store.handles.invoke("preference.deleteAssetsPlus", { value: e.target.checked })}
+                  onChange={(e) => requestConfirmedSetting(e.currentTarget.checked,
+                    () => { e.currentTarget.checked = store.state.deletePrefs.useAssetsPlus; },
+                    value => store.handles.invoke("preference.deleteAssetsPlus", { value }))}
                 />
                 <span class="track" />
                 trash-delete via assets_plus

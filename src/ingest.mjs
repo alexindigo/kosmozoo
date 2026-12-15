@@ -30,6 +30,14 @@ const OUTPUT_VERIFY_MS = 10_000;
 const verifiedBytes = (r, stamp, size) => r.stamp === stamp &&
   (size == null || r.bytes.length === size) && (r.size == null || r.bytes.length === r.size);
 
+// Absence is a version too. Null fields normalize old/unverified rows, but a
+// row with no hash is still distinct from no row at all.
+export function sameResourceVersion(actual, expected) {
+  if (actual == null || expected == null) return actual === expected;
+  return (actual.hash ?? null) === (expected.hash ?? null) &&
+    (actual.stamp ?? null) === (expected.stamp ?? null);
+}
+
 export class Ingest {
   #store;
   #hosts;
@@ -172,12 +180,16 @@ export class Ingest {
     this.#assertCurrent(token);
     if (!validEntryName(token.address, name)) throw new TypeError("bad entry path");
     if (kind === "output") expected ??= this.#store.outputVersion(collection, name);
+    else if (expected === undefined) expected = this.#recorded(collection, name, kind);
     const hash = await sha256(bytes);
     this.#assertCurrent(token);
     await this.#cache.put(hash, bytes);
     this.#assertCurrent(token);
     const dims = imageDims(bytes);
     if (kind !== "output") {
+      // No await between ownership checks and the synchronous named-row write.
+      if (!current() || !sameResourceVersion(this.#recorded(collection, name, kind), expected)) throw cancelled();
+      this.#assertCurrent(token);
       this.#store.resourceCachePut(collection, name, kind, hash, stamp, bytes.length, dims);
       return hash;
     }
@@ -319,8 +331,8 @@ export class Ingest {
     }
     const observed = kind === "output" ? this.#observedInventory(collection) : null;
     const current = () => kind !== "output" || this.#observedInventory(collection) === observed;
-    const expected = kind === "output" ? this.#store.outputVersion(collection, name) : undefined;
-    if (expected?.hash) {
+    const expected = kind === "output" ? this.#store.outputVersion(collection, name) : info;
+    if (kind === "output" && expected?.hash) {
       const stat = await this.#statGated(addr, name, kind, flight.priority, token, { flight });
       const stamp = stat?.stamp;
       if (!this.#isCurrent(token) || !current()) return this.#cancelled();
@@ -337,8 +349,7 @@ export class Ingest {
     const bytes = r.bytes;
     if (!this.#isCurrent(token)) return this.#cancelled();
     if (verifyStamp && !verifiedBytes(r, verifyStamp, item.size)) return { status: 409 };
-    const stamp = kind === "output" && r.stamp ||
-      (await this.#statGated(addr, name, kind, flight.priority, token, { flight }))?.stamp || null;
+    const stamp = r.stamp ?? null;
     if (!this.#isCurrent(token)) return this.#cancelled();
     const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current });
     if (!this.#isCurrent(token)) return this.#cancelled();
@@ -524,7 +535,8 @@ export class Ingest {
   // newer stamp (a touch) only refreshes the stamp.
   revalidateNow(collection, name, options = {}) {
     const run = () => this.#revalidateNow(collection, name, options);
-    return this.#lifetime ? this.#lifetime.run(`revalidate ${collection}/${name}`, run) : run();
+    return (this.#lifetime ? this.#lifetime.run(`revalidate ${collection}/${name}`, run) : run())
+      .catch(error => { if (error.code === "cancelled") return this.#cancelled(); throw error; });
   }
 
   async #revalidateNow(collection, name, { input = false, kind = input ? "input" : "output",
@@ -535,13 +547,15 @@ export class Ingest {
     if (!addr) return;
     if (!validEntryName(addr, name)) return;
     const observed = kind === "output" ? this.#observedInventory(collection) : null;
-    const current = () => this.#observedInventory(collection) === observed;
+    const current = () => kind !== "output" || this.#observedInventory(collection) === observed;
+    // Resource ownership begins before even the change-detector stat awaits.
+    const expected = kind === "output" ? undefined : this.#recorded(collection, name, kind);
     const stat = await this.#statGated(addr, name, kind, "low", token, { signal });
     const stamp = stat?.stamp ?? null;
     if (signal?.aborted || !this.#isCurrent(token)) return this.#cancelled();
     if (stamp == null) return; // gone/unreachable — keep what we have
 
-    const info = this.#recorded(collection, name, kind);
+    const info = kind === "output" ? this.#recorded(collection, name, kind) : expected;
     if (!info) return;
     if (info.stamp != null && stamp === info.stamp) return; // unchanged
 
@@ -557,6 +571,6 @@ export class Ingest {
     if (signal?.aborted || !this.#isCurrent(token)) return this.#cancelled();
     if (r.status !== 200) return; // unreadable right now — keep what we have
     const bytes = r.bytes;
-    await this.ingest(collection, name, kind, { bytes, stamp, token });
+    await this.ingest(collection, name, kind, { bytes, stamp: r.stamp ?? null, token, expected, current });
   }
 }

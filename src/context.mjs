@@ -113,7 +113,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
     store, settings, hosts, cache, ingest,
     route: (method, path, handler) => pluginRoutes.push({ method, path, handler }),
   });
-  const discovered = plugins === fakes.plugins ? [] : await plugins.discover();
+  const discovered = plugins === fakes.plugins ? [] : await plugins.discover(env);
 
   const ctx = {
     settings, store, hosts, backings: scopedBackings, cache, ingest, prefetch, jobs, sourceActivity, plugins, runtime, appVersion, signal: lifetime.signal,

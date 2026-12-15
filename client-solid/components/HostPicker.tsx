@@ -38,7 +38,7 @@ export function HostPicker() {
 
   const submitAdd = async () => {
     const r = await store.handles.invoke("source.add", { name: name(), address: addr() });
-    if (r.ok) {
+    if (r.ok && !r.stale) {
       setName("");
       setAddr("");
     }

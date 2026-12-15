@@ -10,6 +10,7 @@ import { readFile, mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256 } from "../src/cache.mjs";
+import { Ingest, sameResourceVersion } from "../src/ingest.mjs";
 import { makeRouter } from "../src/routes.mjs";
 import * as folder from "../src/backings/folder.mjs";
 import * as parameters from "../src/parameters.mjs";
@@ -26,6 +27,114 @@ import { loadImage, saveImage } from "./helpers/comfy-object-info.mjs";
 
 const fixture = name => readFile(new URL(`./fixtures/${name}`, import.meta.url).pathname).then(bytes => new Uint8Array(bytes));
 const NAME = "same.png";
+
+function deferredRead() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+Deno.test("resource publication: version equality preserves explicit absence and compares hash and stamp", () => {
+  assert(sameResourceVersion(null, null));
+  assert(!sameResourceVersion(null, { hash: null, stamp: null }));
+  assert(sameResourceVersion({ hash: "a" }, { hash: "a", stamp: null }));
+  assert(!sameResourceVersion({ hash: "a", stamp: "s" }, { hash: "b", stamp: "s" }));
+  assert(!sameResourceVersion({ hash: "a", stamp: "s" }, { hash: "a", stamp: "t" }));
+  assert(!sameResourceVersion(null, undefined));
+});
+
+Deno.test("resource publication: explicit absent expectation and caller predicate cannot be replaced by a current snapshot", async () => {
+  const r = await mkStateRig("resource-explicit-fence", { hosts: { c: "fake:8188" } });
+  try {
+    const bytes = new Uint8Array([1]);
+    await r.ingest.ensureBytes("c", NAME, bytes, { kind: "input", stamp: "A" });
+    for (const options of [{ expected: null }, { current: () => false }]) {
+      const result = await r.ingest.ingest("c", NAME, "input", { bytes: new Uint8Array([2]), stamp: "B", ...options }).catch(error => error);
+      assertEquals(result.code, "cancelled");
+      assertEquals(r.store.resourceCacheGet("c", NAME, "input"), { hash: await sha256(bytes), stamp: "A" });
+    }
+  } finally { await r.close(); }
+});
+
+for (const kind of ["input", "temp"]) for (const stamped of [true, false]) {
+  Deno.test(`resource freshness: ${kind} read A remains coherent when named source becomes B (${stamped})`, async () => {
+    const r = await mkStateRig("read-evidence", { hosts: { c: "fake:8188" } });
+    const a = new Uint8Array([1, 2]), b = new Uint8Array([3, 4]);
+    let value = a, stamp = "A", reads = 0, stats = 0;
+    const backing = {
+      read() {
+        reads++;
+        const reply = { status: 200, body: value, stamp: stamped ? stamp : undefined };
+        value = b; stamp = "B";
+        return reply;
+      },
+      stat() { stats++; return { stamp, size: value.length }; },
+    };
+    const ingest = new Ingest(r.store, r.hosts, { cache: r.cache, backingFor: () => backing, revalidateMs: Infinity });
+    const router = makeRouter({ ...r, ingest });
+    try {
+      const initial = await ingest.ensure("c", NAME, kind);
+      assertEquals(new Uint8Array(initial.bytes), a);
+      assertEquals(r.store.resourceCacheGet("c", NAME, kind), { hash: await sha256(a), stamp: stamped ? "A" : null });
+      assertEquals(stats, 0, "a later stat must never certify the initial read");
+      await ingest.revalidateNow("c", NAME, { kind });
+      assertEquals(r.store.resourceCacheGet("c", NAME, kind), { hash: await sha256(b), stamp: stamped ? "B" : null });
+      const response = await router.handle(new Request(`http://x/api/collections/c/entries/${NAME}/bytes?kind=${kind}`));
+      assertEquals(new Uint8Array(await response.arrayBuffer()), b);
+      await ingest.revalidateNow("c", NAME, { kind });
+      assertEquals(reads, stamped ? 2 : 3, "only read-associated evidence permits unchanged-source skipping");
+    } finally { await r.close(); }
+  });
+}
+
+for (const kind of ["input", "temp"]) for (const mode of ["fresh", "cache-miss", "revalidation"]) {
+  Deno.test(`resource publication: late ${mode} ${kind} flight cannot replace accepted bytes`, async () => {
+    const r = await mkStateRig("resource-cas", { hosts: { c: "fake:8188" } });
+    const entered = deferredRead(), release = deferredRead(), a = new Uint8Array([11]), b = new Uint8Array([22]);
+    let hold = true;
+    const backing = {
+      stat: () => ({ stamp: "A" }),
+      async read() {
+        if (hold) { hold = false; entered.resolve(); await release.promise; return { status: 200, body: a, stamp: "A" }; }
+        return { status: 200, body: b, stamp: "B" };
+      },
+    };
+    const ingest = new Ingest(r.store, r.hosts, { cache: r.cache, backingFor: () => backing, revalidateMs: Infinity });
+    try {
+      if (mode === "revalidation") await ingest.ensureBytes("c", NAME, new Uint8Array([0]), { kind, stamp: "old" });
+      // A missing blob is a cache miss even when the named row is present.
+      if (mode === "cache-miss") r.store.resourceCachePut("c", NAME, kind, "f".repeat(64), "missing");
+      const old = mode === "revalidation" ? ingest.revalidateNow("c", NAME, { kind })
+        : ingest.ensure("c", NAME, kind, { fresh: mode === "fresh" });
+      await entered.promise;
+      await ingest.ensureBytes("c", NAME, b, { kind, stamp: "B" });
+      release.resolve();
+      assertEquals((await old).cancelled, true);
+      assertEquals(r.store.resourceCacheGet("c", NAME, kind), { hash: await sha256(b), stamp: "B" });
+      assertEquals(new Uint8Array((await ingest.ensure("c", NAME, kind)).bytes), b);
+    } finally { release.resolve(); await r.close(); }
+  });
+}
+
+for (const retire of [false, true]) Deno.test(`resource publication: direct ingestion fences held cache IO (retire=${retire})`, async () => {
+  const r = await mkStateRig("resource-cache-fence", { hosts: { c: "fake:8188" } });
+  const entered = deferredRead(), release = deferredRead();
+  let held = true;
+  const cache = { async put(hash, bytes) {
+    if (held) { held = false; entered.resolve(); await release.promise; }
+    return r.cache.put(hash, bytes);
+  } };
+  const ingest = new Ingest(r.store, r.hosts, { cache });
+  try {
+    const old = ingest.ensureBytes("c", NAME, new Uint8Array([1]), { kind: "temp", stamp: "A" }).catch(error => error);
+    await entered.promise;
+    if (retire) r.hosts.c = "replacement:8188";
+    await ingest.ensureBytes("c", NAME, new Uint8Array([2]), { kind: "temp", stamp: "B" });
+    release.resolve();
+    assertEquals((await old).code, "cancelled");
+    assertEquals(r.store.resourceCacheGet("c", NAME, "temp"), { hash: await sha256(new Uint8Array([2])), stamp: "B" });
+  } finally { release.resolve(); await r.close(); }
+});
 
 async function rootsRig({ gate = null } = {}) {
   const [input, output, temp, changed] = await Promise.all(["flux-basic.png", "flux-controlnet.png", "flux-ipadapter.png", "flux-lora.png"].map(fixture));

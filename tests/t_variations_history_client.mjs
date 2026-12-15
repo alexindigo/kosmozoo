@@ -8,6 +8,116 @@ import { makeVariationSession } from "../client-solid/features/variations/sessio
 import { problemText, variationProblem } from "../src/features/variations/problems.mjs";
 
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+
+Deno.test("history detail: independent owners reopen mutable receipts, partial errors and recovery", async () => {
+  const recipe = { exact: 9007199254740993n };
+  let current = { id: "a", recipe, effects: [{ state: "started" }] }, reads = 0;
+  const api = { historyDetail: async () => { reads++; return current; },
+    historyList: async () => ({ format: 1, items: [{ id: "a" }], nextCursor: null }),
+    historyFinish: async () => { current = { ...current, effects: [
+      { state: "confirmed", result: { promptId: "accepted-a" } },
+      { state: "partial", result: { promptId: "partial-b", nodeErrors: { n: "invalid" } } },
+    ] }; } };
+  const a = makeHistoryClient({ api }), b = makeHistoryClient({ api });
+  const uninterested = b.interest(); await b.refresh();
+  assertEquals((await b.detail("a")).effects, [{ state: "started" }]);
+  await a.finish("a"); await b.activate();
+  const row = b.state().items[0];
+  for (let i = 0; i < 3; i++) {
+    const result = await b.detail("a"); assertEquals(result, current); assert(result.recipe === recipe);
+  }
+  current = { ...current, effects: [{ state: "uncertain", reason: "interrupted at restart" }] };
+  await b.activate(); assert(b.state().items[0] === row);
+  assertEquals(await b.detail("a"), current); assertEquals(reads, 5);
+  uninterested(); await Promise.all([a.dispose(), b.dispose()]);
+});
+
+for (const rejectOld of [false, true]) for (const changedSummary of [false, true]) {
+  Deno.test(`history detail: obsolete ${rejectOld ? "error" : "success"} joins current flight (summary changed=${changedSummary})`, async () => {
+    const old = deferred(), fresh = deferred(), entered = deferred(); let reads = 0, revision = 0;
+    const owner = makeHistoryClient({ api: {
+      historyList: async () => ({ format: 1, items: [{ id: "a", revision }], nextCursor: null }),
+      historyDetail: () => { reads++; if (reads === 1) return old.promise; entered.resolve(); return fresh.promise; },
+    } });
+    await owner.refresh(); const row = owner.state().items[0];
+    const first = owner.detail("a"), joined = owner.detail("a"); await Promise.resolve(); assertEquals(reads, 1);
+    if (changedSummary) revision++;
+    await owner.refresh(); if (!changedSummary) assert(owner.state().items[0] === row);
+    const next = owner.detail("a"); await entered.promise;
+    if (rejectOld) old.reject(new Error("obsolete error")); else old.resolve({ id: "a", effects: ["started"] });
+    // Let obsolete acceptance redirect before another caller joins the held read.
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    const alsoNext = owner.detail("a"); assertEquals(reads, 2);
+    const current = { id: "a", effects: ["receipt", "node error"], exact: 9007199254740993n };
+    fresh.resolve(current);
+    for (const result of await Promise.all([first, joined, next, alsoNext])) assert(result === current);
+    await owner.detail("a"); assertEquals(reads, 3, "settled detail is never cached");
+    await owner.dispose();
+  });
+}
+
+Deno.test("history detail: stale waiter starts a fresh read after refresh without a second inspector", async () => {
+  const old = deferred(); let reads = 0;
+  const current = { id: "a", effects: ["unknown"] };
+  const owner = makeHistoryClient({ api: { historyDetail: () => ++reads === 1 ? old.promise : current,
+    historyList: async () => ({ format: 1, items: [{ id: "a" }], nextCursor: null }) } });
+  const pending = owner.detail("a"); await owner.refresh(); old.resolve({ id: "a", effects: ["started"] });
+  assertEquals(await pending, current); assertEquals(reads, 2); await owner.dispose();
+});
+
+for (const rejected of [false, true]) Deno.test(`history detail: obsolete reply after newer settlement reacquires (${rejected})`, async () => {
+  const old = deferred(); let reads = 0;
+  const current = { id: "a", effects: [{ state: "uncertain" }] };
+  const owner = makeHistoryClient({ api: { historyDetail: () => ++reads === 1 ? old.promise : current,
+    historyList: async () => ({ format: 1, items: [{ id: "a" }], nextCursor: null }) } });
+  const pending = owner.detail("a"); await owner.refresh();
+  assertEquals(await owner.detail("a"), current);
+  if (rejected) old.reject(new Error("old error")); else old.resolve({ id: "a", effects: ["started"] });
+  assertEquals(await pending, current); assertEquals(reads, 3); await owner.dispose();
+});
+
+Deno.test("history detail: rejected list observation leaves the current flight valid", async () => {
+  const gate = deferred(); let reads = 0;
+  const owner = makeHistoryClient({ api: { historyDetail: () => { reads++; return gate.promise; },
+    historyList: async () => ({ format: 2, items: [], nextCursor: null }) } });
+  const first = owner.detail("a"); await owner.refresh(); const second = owner.detail("a");
+  const current = { id: "a", effects: ["receipt"] }; gate.resolve(current);
+  assertEquals(await first, current); assertEquals(await second, current); assertEquals(reads, 1);
+  assert(owner.state().error.includes("Unsupported history response")); await owner.dispose();
+});
+
+for (const retire of ["remove", "dispose"]) for (const rejected of [false, true]) {
+  Deno.test(`history detail: ${retire} fences pending ${rejected ? "error" : "success"}`, async () => {
+    const gate = deferred(); let reads = 0;
+    const owner = makeHistoryClient({ api: { historyDetail: () => { reads++; return gate.promise; }, historyRemove: async () => {} } });
+    const pending = owner.detail("a"), observed = assertRejects(() => pending, Error, "History entry unavailable");
+    await owner[retire]("a");
+    if (rejected) gate.reject(new Error("obsolete transport")); else gate.resolve({ id: "a" });
+    await observed; await assertRejects(() => owner.detail("a"), Error, "History entry unavailable");
+    assertEquals(reads, 1); await owner.dispose();
+  });
+}
+
+Deno.test("history detail: own finish invalidates even if list refresh fails; pagination does not", async () => {
+  const gate = deferred(); let reads = 0, failList = false;
+  const owner = makeHistoryClient({ api: {
+    historyList: async before => { if (failList) throw new Error("offline"); return { format: 1, items: [{ id: before ? "b" : "a" }], nextCursor: before ? null : "next" }; },
+    historyDetail: () => ++reads === 1 ? gate.promise : { id: "a", effects: ["finished"] }, historyFinish: async () => ({}),
+  } });
+  await owner.refresh(); const first = owner.detail("a"); await owner.more(); const joined = owner.detail("a");
+  assertEquals(reads, 1); failList = true; await owner.finish("a"); gate.resolve({ id: "a", effects: ["started"] });
+  assertEquals(await first, { id: "a", effects: ["finished"] }); assertEquals(await joined, await first);
+  assertEquals(reads, 2); await owner.dispose();
+});
+
+Deno.test("history detail: current errors retain inspect context and the next read retries", async () => {
+  let reads = 0;
+  const owner = makeHistoryClient({ api: { historyDetail: () => { if (++reads === 1) throw new Error("offline"); return { id: "a" }; } } });
+  const error = await assertRejects(() => owner.detail("a"));
+  assertEquals(error.problem.code, "history-open"); assertEquals(error.problem.operation, "inspect");
+  assertEquals(await owner.detail("a"), { id: "a" }); assertEquals(reads, 2); await owner.dispose();
+});
+
 for (const permanent of [false, true]) Deno.test(`history disposal: admitted late opens drain bounded serial cleanup (${permanent})`, async () => {
   const gate = deferred(), entered = deferred(), finish = deferred(); let calls = 0, settled = false;
   const record = { id: "a", leaseId: "late" };

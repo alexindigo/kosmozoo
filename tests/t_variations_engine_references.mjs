@@ -6,6 +6,64 @@ import { encodeHistoryRecipe, decodeHistoryRecipe } from "../src/features/variat
 import { sourceImage, imageIdentity, validImageSet } from "../src/features/variations/recipe-model.mjs";
 import { sourceOrigin } from "../src/source-origin.mjs";
 import { parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
+import { sha256 } from "../src/cache.mjs";
+
+Deno.test("engine references: recovered input/temp bytes reach ordinary serving and selected-reference archives", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-reference-freshness-" });
+  const graph = { load: { class_type: "LoadImage", inputs: { image: "original.png" } },
+    save: { class_type: "SaveImage", inputs: { images: ["load", 0], filename_prefix: "source" } } };
+  const a = testPng(12, 12, [1, 2, 3, 255]), b = testPng(12, 12, [4, 5, 6, 255]);
+  const targetBytes = testPng(12, 12, [9, 8, 7, 255], graph);
+  const values = { input: { bytes: a, stamp: "A" }, temp: { bytes: a, stamp: "A" } };
+  let selectedReads = 0;
+  const fake = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, req => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/object_info") return Response.json({ LoadImage: { input: { required: { image: [["original.png"], { image_upload: true }] } } }, SaveImage: { output_node: true, input: {} } });
+    if (url.pathname !== "/api/view") return new Response(null, { status: 404 });
+    const root = url.searchParams.get("type"), name = url.searchParams.get("filename");
+    const selected = name === "pick.png" && values[root];
+    const { bytes, stamp } = selected || { bytes: name === "target.png" ? targetBytes : a, stamp: "original" };
+    if (selected && req.method !== "HEAD") { selectedReads++; values[root] = { bytes: b, stamp: "B" }; }
+    return new Response(req.method === "HEAD" ? null : bytes, { headers: { ETag: `"${stamp}"`, "Content-Length": String(bytes.length) } });
+  });
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`,
+    KOZMOZOO_HOSTS: `source=127.0.0.1:${fake.addr.port}`, KOZMOZOO_PLUGINS: `${dir}/plugins`, KOZMOZOO_REVALIDATE_MS: "3600000" } });
+  const call = async (method, path, body) => {
+    const response = await engine.router.handle(new Request(`http://local/api/features/variations${path}`, { method,
+      ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body) }) }));
+    const data = parseExactJson(await response.text()); assert(response.ok, stringifyExactJson(data)); return data;
+  };
+  try {
+    for (const root of ["input", "temp"]) {
+      assertEquals(new Uint8Array((await engine.ctx.ingest.ensure("source", "pick.png", root)).bytes), a);
+      assertEquals(engine.ctx.store.resourceCacheGet("source", "pick.png", root).stamp, '"A"');
+      await engine.ctx.ingest.revalidateNow("source", "pick.png", { kind: root });
+      assertEquals(engine.ctx.store.resourceCacheGet("source", "pick.png", root), { hash: await sha256(b), stamp: '"B"' });
+      const response = await engine.router.handle(new Request(`http://local/api/collections/source/entries/pick.png/bytes?kind=${root}`));
+      assertEquals(new Uint8Array(await response.arrayBuffer()), b);
+    }
+    assertEquals((await engine.ctx.ingest.ensure("source", "target.png")).status, 200);
+    const probe = await call("GET", "/probe/source%3Atarget.png");
+    const recipe = makeVariationRecipe(), parameter = probe.parameters.find(p => p.id === "load.image");
+    recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+    recipe.seed("images", "load.image", parameter, { enabled: true, items: [] });
+    recipe.write("images", "load.image", "items", ["input", "temp"].map(root => sourceImage(probe.context.origin, "pick.png", root)));
+    const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
+    const target = { id: "source:target.png", host: "source", filename: "target.png", origin: probe.context.origin, context: probe.context };
+    await call("POST", "/history", { runId, format: 1, cohortMode: "single", targets: [target], recipe: encoded.recipe, resources: encoded.resources });
+    await call("POST", `/history/${runId}/prepare`);
+    const detail = await call("GET", `/history/${runId}`);
+    const selected = detail.resources.filter(resource => resource.name === "pick.png");
+    assertEquals(selected.map(resource => resource.root).sort(), ["input", "temp"]);
+    for (const resource of selected) {
+      assertEquals(resource.hash, await sha256(b));
+      const archived = await engine.router.handle(new Request(`http://local/api/features/variations/history/${runId}/resources/${resource.id}/bytes`));
+      assertEquals(archived.status, 200);
+      assertEquals(new Uint8Array(await archived.arrayBuffer()), b);
+    }
+    assertEquals(selectedReads, 4, "history uses the two recovered cached resources");
+  } finally { await engine.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
+});
 
 Deno.test("engine references: 20 source/root resources archive cache-first, upload by destination receipt, Run and old File recall", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-engine-refs-" });

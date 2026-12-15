@@ -4,6 +4,7 @@ import { api } from "../client/js/api.mjs";
 import { makeJudgments } from "../client-solid/store/judgments.js";
 import { clientInventory } from "./helpers/client-inventory.mjs";
 import { sourceCollections } from "./helpers/source-stream.mjs";
+import { noteDraftKey } from "../client-solid/store/note-draft-storage.js";
 
 const initial = { vote: "up", favorite: true, bookmark: true, notes: { pos: "saved", neg: "old" } };
 const changed = { vote: "down", favorite: null, bookmark: null, notes: { pos: "edited" } };
@@ -16,14 +17,20 @@ const tick = () => Promise.resolve();
 const set = (field, value) => ({ type: "set", patch: { [field]: value } });
 const local = (value) => value ?? undefined;
 
-async function withStore(run, judgment = initial) {
+function draftStorage() {
+  const values = new Map();
+  return { values, getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+}
+
+async function withStore(run, judgment = initial, options = {}) {
   const saved = { ...api };
   const location = globalThis.location, history = globalThis.history;
   globalThis.location = { hash: "", pathname: "/" };
   globalThis.history = { state: null, replaceState() {}, pushState() {} };
   let names = ["a.png", "b.png"];
   const listing = () => names.map((name) => ({
-    name, size: 1, hash: null, state: "seen", meta: null, extracted: false,
+    name, outputRevision: options.outputRevision ?? 0, size: 1, hash: null, state: "seen", meta: null, extracted: false,
     judgment: structuredClone(judgment), width: 100, height: 50,
   }));
   api.entries = async () => listing();
@@ -31,11 +38,15 @@ async function withStore(run, judgment = initial) {
   api.meta = async () => ({ v: 1, changed: false });
   api.want = async () => ({ pending: 0 });
   api.nodes = async () => ({});
-  api.collections = async () => sourceCollections({ h: { address: "folder:/fixture/h", kind: "folder", online: true },
-    other: { address: "other:1", kind: "comfy", online: true } });
+  const incarnation = options.incarnation ?? "h-lifetime", epoch = options.epoch ?? "first";
+  api.collections = async () => sourceCollections({ h: { address: options.address ?? "folder:/fixture/h", kind: "folder", online: true,
+    incarnation, sourceVersion: { epoch, incarnation, attributesRevision: 0 } },
+    other: { address: "other:1", kind: "comfy", online: true, incarnation: "other-lifetime",
+      sourceVersion: { epoch, incarnation: "other-lifetime", attributesRevision: 0 } } });
   api.setSettings = async () => ({});
   api.setJudgment = async () => ({});
-  const store = makeAppStore({ subscribeSources: null });
+  const storage = options.storage ?? draftStorage();
+  const store = makeAppStore({ subscribeSources: null, storage });
   const requests = [];
   const holdWrites = () => {
     api.setJudgment = (host, file, patch) => {
@@ -45,9 +56,10 @@ async function withStore(run, judgment = initial) {
     };
   };
   try {
+    options.beforeLoad?.();
     await store.actions.hosts.refresh();
     await store.actions.hosts.select("h");
-    await run({ store, requests, holdWrites, listing, list: (next) => { names = next; } });
+    await run({ store, storage, requests, holdWrites, listing, list: (next) => { names = next; } });
   } finally {
     store.dispose(); store.actions.status.clear("transient");
     Object.assign(api, saved);
@@ -735,3 +747,133 @@ Deno.test("output replacement isolates acks, overlays, Undo and drafts from repl
     assertEquals(store.state.images[0].judgment, { notes: { pos: "replacement note" } });
   });
 });
+
+function noteSaver(store, sign = "pos") {
+  return (text, id, record) => store.actions.notes.save(id, sign, text, record);
+}
+
+function localDraftBytes(storage) {
+  return [...storage.values].filter(([key]) => key.startsWith("kosmozoo.noteDraft."));
+}
+
+Deno.test("local feedback: fresh Store restores exact/empty fields after disposal without writes, then blur saves", async () => {
+  const storage = draftStorage();
+  const fields = [["h:a.png", "pos", "exact\r\ntext\r"], ["h:a.png", "neg", ""], ["h:b.png", "pos", "second file"]];
+  await withStore(async ({ store }) => {
+    for (const [id, sign, text] of fields) store.actions.notes.setDraft(id, sign, text, noteSaver(store, sign));
+  }, initial, { storage });
+  const before = localDraftBytes(storage);
+  let writes = 0;
+  await withStore(async ({ store }) => {
+    for (const [id, sign, text] of fields) assertEquals(store.state.drafts[`${id}:${sign}`], text);
+    assertEquals(writes, 0, "restoring never sends a judgment");
+    assertEquals(localDraftBytes(storage), before, "restoring does not rewrite local bytes");
+    for (const [id, sign] of fields) {
+      await store.actions.notes.flushDraft(id, sign, noteSaver(store, sign));
+      assertEquals(store.state.drafts[`${id}:${sign}`], undefined);
+    }
+    assertEquals(writes, 3);
+    assertEquals([...storage.values.keys()].filter(key => key.startsWith("kosmozoo.noteDraft.")), []);
+    assertEquals(store.state.images[0].judgment.notes, { pos: "exact\r\ntext\r" });
+  }, initial, { storage, epoch: "restarted", beforeLoad() { api.setJudgment = async () => { writes++; return {}; }; } });
+});
+
+Deno.test("local feedback: first successful inventory after load failure restores the field", async () => {
+  const storage = draftStorage();
+  await withStore(async ({ store }) => store.actions.notes.setDraft("h:a.png", "pos", "recover later", noteSaver(store)), initial, { storage });
+  await withStore(async ({ store, listing }) => {
+    assertEquals(store.state.drafts["h:a.png:pos"], undefined);
+    api.entries = async () => listing();
+    await store.actions.images.reload();
+    assertEquals(store.state.drafts["h:a.png:pos"], "recover later");
+  }, initial, { storage, beforeLoad() { api.entries = async () => { throw Error("initially offline"); }; } });
+});
+
+Deno.test("local feedback: same filename on distinct sources restores only that source's signs", async () => {
+  const storage = draftStorage();
+  await withStore(async ({ store }) => {
+    store.actions.notes.setDraft("h:a.png", "pos", "folder positive", noteSaver(store));
+    await store.actions.hosts.select("other");
+    store.actions.notes.setDraft("other:a.png", "neg", "comfy negative", noteSaver(store, "neg"));
+  }, initial, { storage });
+  await withStore(async ({ store }) => {
+    assertEquals(store.state.drafts["h:a.png:pos"], "folder positive");
+    assertEquals(store.state.drafts["h:a.png:neg"], undefined);
+    await store.actions.hosts.select("other");
+    assertEquals(store.state.drafts["other:a.png:neg"], "comfy negative");
+    assertEquals(store.state.drafts["other:a.png:pos"], undefined);
+  }, initial, { storage });
+});
+
+for (const replacement of [{ incarnation: "replacement" }, { outputRevision: 1 }, { address: "folder:/replacement" }]) {
+  Deno.test(`local feedback: replacement ${JSON.stringify(replacement)} cannot receive original draft`, async () => {
+    const storage = draftStorage();
+    await withStore(async ({ store }) => store.actions.notes.setDraft("h:a.png", "pos", "original", noteSaver(store)), initial, { storage });
+    const before = localDraftBytes(storage);
+    await withStore(async ({ store }) => assertEquals(store.state.drafts["h:a.png:pos"], undefined), initial, { storage, ...replacement });
+    assertEquals(localDraftBytes(storage), before, "absent original identity retains its bytes");
+  });
+}
+
+for (const lastSource of [false, true]) {
+  Deno.test(`local feedback: failed save survives ${lastSource ? "last-source" : "source"} removal and fresh Store`, async () => {
+    const storage = draftStorage();
+    await withStore(async ({ store }) => {
+      api.setJudgment = async () => { throw Error("offline"); };
+      store.actions.notes.setDraft("h:a.png", "pos", "failed original", noteSaver(store));
+      assertEquals((await store.actions.notes.flushDraft("h:a.png", "pos", noteSaver(store))).ok, false);
+      api.removeCollection = async () => ({});
+      if (lastSource) await store.actions.hosts.remove("other");
+      await store.actions.hosts.remove("h");
+      assertEquals(store.state.drafts["h:a.png:pos"], undefined);
+      assertEquals(await store.actions.notes.flushDraft("h:a.png", "pos", noteSaver(store)), undefined);
+    }, initial, { storage });
+    await withStore(async ({ store }) => assertEquals(store.state.drafts["h:a.png:pos"], "failed original"), initial, { storage });
+  });
+}
+
+Deno.test("local feedback: old acknowledgment preserves newer local bytes and active text", async () => {
+  const storage = draftStorage();
+  await withStore(async ({ store, requests, holdWrites }) => {
+    holdWrites();
+    store.actions.notes.setDraft("h:a.png", "pos", "old", noteSaver(store));
+    const saving = store.actions.notes.flushDraft("h:a.png", "pos", noteSaver(store));
+    await tick();
+    store.actions.notes.setDraft("h:a.png", "pos", "new", noteSaver(store));
+    const before = localDraftBytes(storage);
+    requests[0].resolve({}); await saving;
+    assertEquals(store.state.drafts["h:a.png:pos"], "new");
+    assertEquals(localDraftBytes(storage), before);
+  }, initial, { storage });
+  await withStore(async ({ store }) => assertEquals(store.state.drafts["h:a.png:pos"], "new"), initial, { storage });
+});
+
+Deno.test("local feedback: refresh cannot overwrite an active edit; explicit clear removes its backup", async () => {
+  await withStore(async ({ store, storage }) => {
+    store.actions.notes.setDraft("h:a.png", "pos", "current", noteSaver(store));
+    await store.actions.images.reload();
+    assertEquals(store.state.drafts["h:a.png:pos"], "current");
+    store.actions.notes.clearDraft("h:a.png", "pos");
+    assertEquals(store.state.drafts["h:a.png:pos"], undefined);
+    assertEquals([...storage.values.keys()].filter(key => key.startsWith("kosmozoo.noteDraft.")), []);
+  });
+});
+
+for (const failure of ["quota", "corrupt", "clear"]) {
+  Deno.test(`local feedback: ${failure} storage failure remains visible with current text retained`, async () => {
+    const storage = draftStorage();
+    const key = noteDraftKey({ source: "h", address: "folder:/fixture/h", kind: "folder", incarnation: "h-lifetime" }, "a.png", 0, "pos");
+    if (failure === "corrupt") storage.setItem(key, "{broken");
+    if (failure === "quota") storage.setItem = () => { throw Error("quota"); };
+    await withStore(async ({ store }) => {
+      store.actions.notes.setDraft("h:a.png", "pos", "keep me", noteSaver(store));
+      if (failure === "clear") {
+        storage.removeItem = () => { throw Error("denied"); };
+        await store.actions.notes.flushDraft("h:a.png", "pos", noteSaver(store));
+      }
+      assertEquals(store.state.drafts["h:a.png:pos"], "keep me");
+      assert(store.state.chips.some(chip => chip.kind === "error" && chip.msg.includes("Feedback storage unavailable")));
+      if (failure === "corrupt") assertEquals(storage.getItem(key), "{broken");
+    }, initial, { storage });
+  });
+}

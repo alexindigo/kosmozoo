@@ -47,16 +47,23 @@ function unchangedBranch(key, node, original, schema, declaration) {
   return true;
 }
 
+// Class availability belongs to the inspected destination, independent of input
+// declarations and recorded provenance. Project it again for each final graph.
+export function missingGraphClasses(graph, schema = {}) {
+  const installed = schema.installed instanceof Set ? schema.installed : null;
+  const missing = new Set(schema.missing ?? []);
+  return [...new Set(Object.values(graph).map(node => String(node?.class_type ?? "")))]
+    .filter(type => installed ? !installed.has(type) : missing.has(type)).sort();
+}
+
 export function graphCompatibility(graph, destinationSchema, provenance = {}, writes = []) {
   const { recordedGraph, origin, destination } = provenance;
   const local = sameOrigin(origin, destination), touched = new Set(writes.map(({ nodeId, key }) => paramId(nodeId, key)));
-  // When review has checked the origin's installed catalogue, its intersection
-  // is the available missing-class evidence; otherwise use the known destination set.
-  const missing = destinationSchema.missing == null ? null : new Set(destinationSchema.missing);
+  const missing = new Set(missingGraphClasses(graph, destinationSchema));
   const facts = [];
   for (const [nodeId, node] of Object.entries(graph)) {
     const type = String(node.class_type ?? ""), original = local && Object.hasOwn(recordedGraph ?? {}, nodeId) ? recordedGraph[nodeId] : null;
-    if (missing ? missing.has(type) : destinationSchema.installed && !destinationSchema.installed.has(type)) {
+    if (missing.has(type)) {
       facts.push({ status: "conflict", nodeId, key: null, type, issue: { code: "missing-class" } });
     }
     for (const [key, value] of Object.entries(node.inputs ?? {})) {

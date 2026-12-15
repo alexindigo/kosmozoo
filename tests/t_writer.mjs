@@ -11,6 +11,59 @@ import { join } from "node:path";
 
 const enc = (s) => new TextEncoder().encode(s);
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+Deno.test("writer: coalesced callers and repeated flush retain the physical failure", async () => {
+  const gate = deferred(), started = deferred();
+  const payloads = [];
+  const w = new SerializedWriter("/mem/failure", async (_path, bytes) => {
+    payloads.push(new TextDecoder().decode(bytes));
+    started.resolve();
+    await gate.promise;
+  });
+  const a = w.write(enc("a")), b = w.write(enc("b"));
+  assert(a === b, "one pending batch owns one receipt");
+  const results = Promise.allSettled([a, b, w.flush()]);
+  await started.promise;
+  gate.reject(new Error("disk full"));
+  assertEquals((await results).map(r => r.status), ["rejected", "rejected", "rejected"]);
+  assertEquals(payloads, ["b"]);
+  await assertRejects(() => w.flush(), Error, "disk full");
+});
+
+Deno.test("writer: queued batches have independent receipts and latest-frontier flush", async () => {
+  const firstGate = deferred(), secondGate = deferred(), firstStarted = deferred(), secondStarted = deferred();
+  const payloads = [];
+  const w = new SerializedWriter("/mem/frontier", async (_path, bytes) => {
+    payloads.push(new TextDecoder().decode(bytes));
+    if (payloads.length === 1) { firstStarted.resolve(); await firstGate.promise; }
+    else { secondStarted.resolve(); await secondGate.promise; }
+  });
+  await w.flush();
+  const first = w.write(enc("first"));
+  const failed = assertRejects(() => first, Error, "first failed");
+  await firstStarted.promise;
+  const second = w.write(enc("second")), third = w.write(enc("third"));
+  assert(second === third);
+  let acknowledged = false;
+  const receipt = second.then(() => { acknowledged = true; });
+  let settled = false;
+  const frontier = w.flush().then(() => { settled = true; });
+  firstGate.reject(new Error("first failed"));
+  await secondStarted.promise;
+  assertEquals(settled, false);
+  assertEquals(acknowledged, false);
+  secondGate.resolve();
+  await Promise.all([failed, receipt, third, frontier]);
+  await w.flush();
+  await assertRejects(() => first, Error, "first failed");
+  assertEquals(payloads, ["first", "third"]);
+});
+
 Deno.test("writer: 50 concurrent writes coalesce — last value wins, ≤2 renames", async () => {
   const path = "/mem/settings.json";
   let renames = 0;

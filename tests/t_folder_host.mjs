@@ -12,11 +12,85 @@ import { mkStateRig, makeTestInventory } from "./helpers/rig.mjs";
 import { Prefetch } from "../src/prefetch.mjs";
 import { Ingest } from "../src/ingest.mjs";
 import { Cache } from "../src/cache.mjs";
-import { mkdtemp, rm, writeFile, mkdir, utimes } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, mkdir, utimes, open, rename } from "node:fs/promises";
+import { readStableFile } from "../src/backings/folder.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const FIXTURES = new URL("./fixtures", import.meta.url).pathname;
+
+for (const kind of ["input", "output"]) Deno.test(`folder evidence: initial ${kind} acquisition without inventory uses handle stamp and size`, async () => {
+  const r = await mkStateRig("folder-read-evidence");
+  const addr = `folder:${r.dir}`, bytes = new Uint8Array([1, 2, 3]);
+  r.hosts.c = addr;
+  try {
+    await writeFile(join(r.dir, "image.png"), bytes);
+    const backing = backingFor(addr), evidence = await backing.stat(addr, "image.png", kind);
+    const read = await backing.read(addr, "image.png", kind);
+    assertEquals([read.stamp, read.size, new Uint8Array(read.body)], [evidence.stamp, bytes.length, bytes]);
+    assertEquals(new Uint8Array((await r.ingest.ensure("c", "image.png", kind)).bytes), bytes);
+    assertEquals(r.store.entryGet("c", "image.png", kind).stamp, evidence.stamp);
+    assertEquals((await backing.read(addr, "image.png", kind, { verifyStamp: "obsolete" })).status, 409);
+  } finally { await r.close(); }
+});
+
+Deno.test("folder evidence: an opened file renamed before observation retains coherent bytes; named revalidation sees replacement", async () => {
+  const r = await mkStateRig("folder-rename-evidence"), path = join(r.dir, "image.png");
+  const addr = `folder:${r.dir}`, a = new Uint8Array([1]), b = new Uint8Array([2, 3]);
+  r.hosts.c = addr;
+  let closed = false;
+  try {
+    await writeFile(path, a);
+    await utimes(path, new Date(1000), new Date(1000));
+    const result = await readStableFile(path, { opener: async () => {
+      const fh = await open(path, "r");
+      await rename(path, join(r.dir, "old.png"));
+      await writeFile(path, b);
+      await utimes(path, new Date(2000), new Date(2000));
+      return { stat: () => fh.stat(), readFile: options => fh.readFile(options), close: async () => { closed = true; await fh.close(); } };
+    } });
+    assertEquals([result.status, result.stamp, result.size, new Uint8Array(result.bytes)], [200, "1000", 1, a]);
+    assert(closed);
+    await r.ingest.ensureBytes("c", "image.png", result.bytes, { kind: "input", stamp: result.stamp });
+    await r.ingest.revalidateNow("c", "image.png", { kind: "input" });
+    assertEquals(new Uint8Array((await r.ingest.ensure("c", "image.png", "input")).bytes), b);
+    assertEquals(r.store.resourceCacheGet("c", "image.png", "input").stamp, "2000");
+  } finally { await r.close(); }
+});
+
+for (const verifyStamp of [undefined, "1000"]) Deno.test(`folder evidence: in-place mutation during read rejects without evidence (${verifyStamp})`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kz-folder-mutating-")), path = join(dir, "image.png");
+  let closed = false;
+  try {
+    await writeFile(path, new Uint8Array([1, 2]));
+    await utimes(path, new Date(1000), new Date(1000));
+    const result = await readStableFile(path, { verifyStamp, opener: async () => {
+      const fh = await open(path, "r");
+      return { stat: () => fh.stat(), async readFile(options) {
+        const bytes = await fh.readFile(options);
+        await writeFile(path, new Uint8Array([3, 4, 5]));
+        await utimes(path, new Date(2000), new Date(2000));
+        return bytes;
+      }, close: async () => { closed = true; await fh.close(); } };
+    } });
+    assertEquals(result, { status: 409 });
+    assert(closed);
+  } finally { await rm(dir, { recursive: true }); }
+});
+
+for (const change of ["mtimeMs", "ctimeMs", "size", "length", "throw"]) Deno.test(`folder evidence: ${change} invalidates handle evidence and always closes`, async () => {
+  const before = { mtimeMs: 1, ctimeMs: 2, size: 3, isFile: () => true };
+  let observations = 0, closed = false;
+  const opener = () => ({
+    stat() { return observations++ === 0 ? before : { ...before, ...(change in before ? { [change]: 99 } : {}) }; },
+    readFile() { if (change === "throw") throw new Error("read failed"); return new Uint8Array(change === "length" ? 2 : 3); },
+    close() { closed = true; },
+  });
+  const result = await readStableFile("unused", { opener }).catch(error => error);
+  if (change === "throw") assertEquals(result.message, "read failed");
+  else assertEquals(result, { status: 409 });
+  assert(closed);
+});
 
 Deno.test("folder host: validation, probe, list newest-first, traversal guard", async () => {
   assert(isFolderHost("folder:/tmp"));

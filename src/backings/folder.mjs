@@ -1,7 +1,7 @@
 // src/backings/folder.mjs — the folder backing: a local directory as a
 // collection whose "API" is the filesystem. Flat folder: basename only.
 
-import { readdir, readFile, open as fsOpen, stat as fsStat, unlink } from "node:fs/promises";
+import { readdir, open as fsOpen, stat as fsStat, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { RENDERABLE, IMAGE_EXTENSIONS, EXT_MIME } from "./mime.mjs";
 import { makeInventoryOwner } from "./inventory-owner.mjs";
@@ -106,6 +106,25 @@ export async function stat(addr, name, kind = "output") {
   }
 }
 
+// One handle owns the byte read and both observations. A renamed path may now
+// name another file; this result still describes the opened file, not that path.
+export async function readStableFile(full, { verifyStamp, signal, opener = fsOpen } = {}) {
+  const fh = await opener(full, "r");
+  try {
+    const before = await fh.stat();
+    if (!before.isFile()) return { status: 404 };
+    if (verifyStamp != null && String(before.mtimeMs) !== verifyStamp) return { status: 409 };
+    const bytes = await fh.readFile({ signal });
+    const after = await fh.stat();
+    if (before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+      before.size !== after.size || before.size !== bytes.length ||
+      (verifyStamp != null && String(after.mtimeMs) !== verifyStamp)) return { status: 409 };
+    return { status: 200, bytes, stamp: String(before.mtimeMs), size: before.size };
+  } finally {
+    await fh.close();
+  }
+}
+
 // Read bytes. `range: [start, end]` (inclusive) reads just that head slice —
 // the dims pass never touches the rest of the file .
 export async function read(addr, name, kind = "output", { range, verifyStamp, signal } = {}) {
@@ -132,17 +151,13 @@ export async function read(addr, name, kind = "output", { range, verifyStamp, si
     }
   }
   try {
-    const before = verifyStamp ? await stat(addr, name, kind) : null;
-    if (verifyStamp && before?.stamp !== verifyStamp) return { status: 409 };
-    const bytes = await readFile(full, { signal });
-    if (verifyStamp) {
-      const after = await stat(addr, name, kind);
-      if (after?.stamp !== verifyStamp || before.size !== bytes.length || after.size !== bytes.length) return { status: 409 };
-    }
+    const result = await readStableFile(full, { verifyStamp, signal });
+    if (result.status !== 200) return result;
+    const { bytes, stamp, size } = result;
     const headers = new Headers();
     if (mime) headers.set("Content-Type", mime);
     headers.set("Content-Length", String(bytes.length));
-    return { status: 200, body: bytes, headers, stamp: before?.stamp };
+    return { status: 200, body: bytes, headers, stamp, size };
   } catch {
     return { status: 404 };
   }

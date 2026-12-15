@@ -68,6 +68,32 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
   const notices = new Map();
   let draining = null, retirement = null;
   const notify = () => { if (alive) changed(); };
+  function invalidateDetail(id) {
+    const record = details.get(id);
+    if (record) { record.invalidated = true; details.delete(id); }
+  }
+  function invalidateDetails() {
+    for (const id of details.keys()) invalidateDetail(id);
+  }
+  function acceptDetail(id, record, succeeded, value) {
+    if (!alive || removed.has(id)) throw new Error("History entry unavailable");
+    // Both obsolete values and obsolete errors redirect their original waiters.
+    if (record.invalidated) return acquireDetail(id);
+    if (!succeeded) throw problemError(problemFrom(withStatus(value), { code: "history-open", operation: "inspect", phase: "history", runId: id }));
+    return value;
+  }
+  function acquireDetail(id) {
+    if (!alive || removed.has(id)) return Promise.reject(new Error("History entry unavailable"));
+    const current = details.get(id);
+    if (current) return current.promise;
+    const record = { invalidated: false, promise: null };
+    record.promise = Promise.resolve().then(() => api.historyDetail(id)).then(
+      value => acceptDetail(id, record, true, value),
+      error => acceptDetail(id, record, false, error),
+    ).finally(() => { if (details.get(id) === record) details.delete(id); });
+    details.set(id, record);
+    return record.promise;
+  }
   const refresh = (more = false) => {
     if (!alive || more && !nextCursor) return Promise.resolve();
     if (reading) return reading;
@@ -80,6 +106,8 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
         const previous = items.find(old => old.id === item.id);
         return previous && sameDraft(previous, item) ? previous : item;
       });
+      // Even equal summaries are a new observation of mutable execution evidence.
+      if (!more) invalidateDetails();
       items = more ? [...items, ...incoming.filter(item => !items.some(old => old.id === item.id))] : incoming;
       nextCursor = page.nextCursor; loaded = true;
     }).catch(problem => { if (alive && ticket === generation) error = problemText(problemFrom(withStatus(problem), { code: "history-list", phase: "history", more })); }).finally(() => {
@@ -116,7 +144,7 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     }
   };
   const dispose = () => {
-    alive = false; generation++; reading = null; details.clear();
+    alive = false; generation++; reading = null; invalidateDetails();
     if (draining) return draining;
     const pass = new Map(); retirement = pass;
     for (const record of leases.values()) retire(record, pass);
@@ -138,13 +166,7 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
       if (interests) cleanup.push(refresh());
       return Promise.allSettled(cleanup);
     },
-    async detail(id) {
-      if (!alive || removed.has(id)) throw new Error("History entry unavailable");
-      if (!details.has(id)) details.set(id, api.historyDetail(id).catch(error => { details.delete(id); throw problemError(problemFrom(withStatus(error), { code: "history-open", operation: "inspect", phase: "history", runId: id })); }));
-      const result = await details.get(id);
-      if (!alive || removed.has(id)) throw new Error("History entry unavailable");
-      return result;
-    },
+    detail: acquireDetail,
     async progress(id, signal) {
       if (!alive || removed.has(id)) throw new Error("History entry unavailable");
       const value = await api.historyProgress(id, signal);
@@ -183,7 +205,7 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
       try {
         await api.historyRemove(id);
         if (!alive) return;
-        generation++; reading = null; removed.add(id); details.delete(id); items = items.filter(item => item.id !== id);
+        generation++; reading = null; removed.add(id); invalidateDetail(id); items = items.filter(item => item.id !== id);
       } catch (cause) { const problem = problemFrom(withStatus(cause), { code: "history-delete", phase: "history", runId: id }); if (alive) error = problemText(problem); throw problemError(problem); }
       finally { deleting.delete(id); notify(); }
     },
@@ -267,7 +289,7 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     async finish(id, message) {
       let result;
       try { result = await api.historyFinish(id, message); }
-      finally { details.delete(id); if (alive) { generation++; reading = null; await refresh(); } }
+      finally { invalidateDetail(id); if (alive) { generation++; reading = null; await refresh(); } }
       if (error) {
         const refreshProblem = variationProblem("history-refresh", { severity: "warning", phase: "history", runId: id, detail: error });
         notices.set(`refresh:${id}`, refreshProblem); notify(); return { ...result, refreshProblem };

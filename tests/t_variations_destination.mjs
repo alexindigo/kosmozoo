@@ -5,9 +5,12 @@ import { makeVariationRecipe } from "../client-solid/features/variations/recipe.
 import { numericDefaults, editorDomain } from "../client-solid/features/variations/graph.mjs";
 import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
 import { parameterCurrent, parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
-import { closestChoices, destinationConflicts, destinationUnchecked } from "../src/features/variations/destination.mjs";
+import { closestChoices, destinationConflicts, destinationUnchecked, inspectDestinationGraph } from "../src/features/variations/destination.mjs";
 import { sourceOrigin } from "../src/source-origin.mjs";
 import { graphCompatibility } from "../src/features/variations/graph-compatibility.mjs";
+import { objectInfoView } from "../src/backings/comfy.mjs";
+import { projectInspection } from "../src/features/variations/inspection.mjs";
+import { planCohort } from "../src/features/variations/cohort-plan.mjs";
 
 Deno.test("destination: closest choices rank similar model names and omit weak matches", () => {
   assertEquals(closestChoices("models/flux1-dev.safetensors", ["flux1-dev-fp8.safetensors", "sdxl.safetensors", "flux1-schnell.safetensors"]),
@@ -77,6 +80,43 @@ function recipeFor(catalogue) {
   }
   return r;
 }
+
+Deno.test("destination: cross-source inspection retains missing classes without original source authority", async () => {
+  const graph = { custom: { class_type: "Custom", inputs: { value: 1 } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["custom", 0] } } };
+  const destination = { source: "destination", address: "destination:8188", kind: "comfy", incarnation: "1" };
+  const token = { address: destination.address }, requested = [];
+  const app = { backings: {
+    accepting: () => true,
+    capture: source => { requested.push(source); return token; },
+    isCurrent: captured => captured === token,
+    source: () => ({ ...destination, sourceVersion: { incarnation: destination.incarnation } }),
+    comfy: () => ({ objectInfo: async () => objectInfoView({ SaveImage: { output_node: true } }) }),
+  } };
+  const result = await inspectDestinationGraph(app, { graph, hash: "a".repeat(64), name: "source_00001_.png", originContext: null, destination });
+  assertEquals(result.catalogue.context, null, "offline review does not invent source authority");
+  assertEquals(result.catalogue.destination.missing, ["Custom"]);
+  assertEquals(result.catalogue.destination.conflicts["custom.value"], { kind: "node", type: "Custom" });
+  assertEquals(requested, ["destination"], "destination inspection needs no original source");
+});
+
+Deno.test("destination: cohort admission checks required classes after output narrowing", () => {
+  const graph = { text: { class_type: "Text", inputs: { value: "old" } },
+    save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["text", 0] } },
+    retired: { class_type: "RetiredOutput", inputs: { filename_prefix: "other", images: ["text", 0] } } };
+  // Known output topology and current installation evidence are separate facts.
+  const schema = { ...objectInfoView({ Text: { input: { required: { value: ["STRING", {}] } } }, SaveImage: { output_node: true } }),
+    outputClasses: new Set(["SaveImage", "RetiredOutput"]), missing: ["RetiredOutput"] };
+  const origin = { source: "a", address: "a:8188", kind: "comfy", incarnation: "a" };
+  const destination = { ...origin, source: "b", address: "b:8188", incarnation: "b" };
+  const catalogue = projectInspection({ graph, ...schema, context: { origin } }, "source_00001_.png");
+  const target = { host: "a", filename: "source_00001_.png", origin, graph, schema, catalogue };
+  const recipe = recipeFor(catalogue).capture();
+  const [narrowed] = planCohort({ targets: [target], cohortMode: "single", recipe, destination });
+  assertEquals([narrowed.count, narrowed.problem], [1, null], stringifyExactJson(narrowed));
+  const [required] = planCohort({ targets: [{ ...target, filename: "other_00001_.png" }], cohortMode: "single", recipe, destination });
+  assertEquals([required.count, required.problem.code], [0, "missing-class"], stringifyExactJson(required));
+});
 
 Deno.test("recorded values: saved HTTP Run enqueues unchanged cuda only at the recorded origin", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-recorded-values-" });
@@ -183,8 +223,9 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
   serve("b", { ckpts: ["flux1-dev-fp8.safetensors", "sdxl.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt", "Test"] });
   serve("c", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt"] });
   serve("d", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt", "Test"] });
+  serve("e", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt"] });
   const env = { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`, KOZMOZOO_PLUGINS: `${dir}/no-plugins`,
-    KOZMOZOO_HOSTS: ["a", "b", "c", "d"].map(name => `${name}=127.0.0.1:${hosts[name].server.addr.port}`).join(",") };
+    KOZMOZOO_HOSTS: Object.keys(hosts).map(name => `${name}=127.0.0.1:${hosts[name].server.addr.port}`).join(",") };
   const engine = await buildContext({ env, start: false });
   const call = async (method, path, body) => {
     const response = await engine.router.handle(new Request(`http://localhost/api/features/variations${path}`, {
@@ -354,6 +395,75 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     assertEquals(blockedUpload.status, 409, stringifyExactJson(blockedUpload));
     assert(blockedUpload.data.error.includes("c is missing 1 required node classes: Test"));
     assertEquals([hosts.c.jobs.length, hosts.c.uploads.length], [0, 0]);
+
+    // The same recorded graph can outlive a class on its original source.
+    // Destination absence must not be intersected with that source's catalogue.
+    hosts.c.outputs.set(target.filename, hosts.a.outputs.get(target.filename));
+    hosts.c.inputs.set("original.png", original);
+    await engine.ctx.ingest.ensure("c", target.filename);
+    const fromC = (await call("GET", `/probe/${encodeURIComponent(`c:${target.filename}`)}`)).data;
+    const cTarget = { ...target, id: `c:${target.filename}`, host: "c", origin: c, context: fromC.context };
+    const e = originOf("e");
+    const prepareDestinationCase = async (subject, destination) => {
+      const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipeFor(probe).capture(), runId);
+      const body = { runId, format: 1, cohortMode: "single", targets: [subject], recipe: encoded.recipe, resources: encoded.resources, destination };
+      const preview = await call("POST", "/plan", body);
+      assertEquals(preview.status, 200, stringifyExactJson(preview));
+      assertEquals((await call("POST", "/history", body)).status, 200);
+      const prepared = await call("POST", `/history/${runId}/prepare`);
+      assertEquals(prepared.status, 200, stringifyExactJson(prepared));
+      const detail = (await call("GET", `/history/${runId}`)).data;
+      return { runId, prepared: prepared.data, preview: preview.data[0], admission: detail.admission[0] };
+    };
+    const bothMissing = await call("GET", `/probe/${encodeURIComponent(cTarget.id)}?destination=${encodeURIComponent(JSON.stringify(e))}`);
+    assertEquals(bothMissing.status, 200, stringifyExactJson(bothMissing));
+    assertEquals(bothMissing.data.destination.missing, ["Test"]);
+    assertEquals(bothMissing.data.destination.conflicts["n.seed"], { kind: "node", type: "Test" });
+    const bothPlan = await prepareDestinationCase(cTarget, e);
+    assertEquals([bothPlan.preview.problem.code, bothPlan.admission.problem.code], ["missing-class", "missing-class"]);
+    assertEquals(bothPlan.prepared.admittedTotal, 0);
+    assertEquals((await run(bothPlan.runId, bothPlan.prepared, e)).status, 409);
+    assertEquals([hosts.e.jobs.length, hosts.e.uploads.length], [0, 0]);
+
+    // Unavailable origin declarations are not a retired source: keep all normal
+    // incarnation fences while the supported cross-source inspection uses E.
+    const cBacking = engine.ctx.comfy("c"), cObjectInfo = cBacking.objectInfo;
+    cBacking.objectInfo = async () => ({ installed: null, outputClasses: null, declarations: null, schemaError: "fixture offline" });
+    try {
+      const unavailable = await call("GET", `/probe/${encodeURIComponent(cTarget.id)}?destination=${encodeURIComponent(JSON.stringify(e))}`);
+      assertEquals(unavailable.status, 200, stringifyExactJson(unavailable));
+      assertEquals(unavailable.data.destination.missing, ["Test"]);
+      const unavailablePlan = await prepareDestinationCase(cTarget, e);
+      assertEquals([unavailablePlan.preview.problem.code, unavailablePlan.admission.problem.code], ["missing-class", "missing-class"]);
+      assertEquals((await run(unavailablePlan.runId, unavailablePlan.prepared, e)).status, 409);
+      assertEquals([hosts.e.jobs.length, hosts.e.uploads.length], [0, 0]);
+    } finally { cBacking.objectInfo = cObjectInfo; }
+
+    const installedPlan = await prepareDestinationCase(cTarget, dOrigin);
+    assertEquals([installedPlan.preview.problem, installedPlan.admission.problem], [null, null]);
+    assertEquals(installedPlan.prepared.admittedTotal, 1);
+    const beforeInstalled = hosts.d.jobs.length;
+    const installedRun = await run(installedPlan.runId, installedPlan.prepared, dOrigin);
+    assertEquals(installedRun.data.effectCounts.confirmed, 1, stringifyExactJson(installedRun));
+    assertEquals(hosts.d.jobs.length, beforeInstalled + 1, "origin absence does not reject an installed destination class");
+
+    // Catalogue/admission sees Test installed, but it disappears while the
+    // archived input is delivered. Receipt-backed inspection must govern dispatch.
+    const refreshedPlan = await prepareDestinationCase(target, dOrigin);
+    assertEquals(refreshedPlan.prepared.admittedTotal, 1);
+    const dBacking = engine.ctx.comfy("d"), dObjectInfo = dBacking.objectInfo;
+    const beforeRefresh = [hosts.d.uploads.length, hosts.d.jobs.length];
+    dBacking.objectInfo = async options => {
+      const schema = await dObjectInfo(options);
+      return hosts.d.uploads.length === beforeRefresh[0] ? schema
+        : { ...schema, installed: new Set([...schema.installed].filter(type => type !== "Test")) };
+    };
+    try {
+      const refreshed = await run(refreshedPlan.runId, refreshedPlan.prepared, dOrigin);
+      assertEquals(refreshed.status, 200, stringifyExactJson(refreshed));
+      assertEquals([refreshed.data.state, refreshed.data.problem.code], ["rejected", "missing-class"]);
+      assertEquals([hosts.d.uploads.length, hosts.d.jobs.length], [beforeRefresh[0] + 1, beforeRefresh[1]], "fresh absence prevents a prompt after the already completed upload");
+    } finally { dBacking.objectInfo = dObjectInfo; }
   } finally {
     await engine.close();
     for (const host of Object.values(hosts)) await host.server.shutdown();

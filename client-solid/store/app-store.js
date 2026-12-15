@@ -33,6 +33,8 @@ import { candidatesViewPreference, normalizeTileSize } from "./candidates-view.j
 import { makeSourceSelection } from "./source-selection.js";
 import { makeSourceFreshness } from "./source-freshness.js";
 import { makeRuntimeIdentity } from "./runtime-identity.js";
+import { makeNoteDraftStorage, noteDraftKey } from "./note-draft-storage.js";
+import { makeSettingsPersistence, makeDebouncedSettings, makeEditGeneration, mutationFailure } from "./settings-persistence.js";
 import { makeDownVotedDeletion } from "./down-voted-delete.js";
 import { makeSourceRegistry, sameSourceIdentity } from "./source-registry.js";
 import { makeRailArrivals } from "./rail-arrivals.js";
@@ -117,7 +119,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     infoOverlay: { open: false, name: "", meta: null }, // anchor ⓘ params
     chips: [],            // status stack: { slot, kind, msg }
     metaPending: 0,
-    drafts: {},           // unsaved note text: { "<id>:<cls>": text } — session-only, NOT persisted
+    drafts: {},           // active unsaved note text, backed by identity-scoped local storage
   });
 
   const sourceRecords = makeSourceRegistry({
@@ -128,6 +130,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       writeTask: Promise.resolve(), freshness: makeSourceFreshness() }),
     onRetire: record => {
       record.freshness.retire();
+      retireSourceDrafts(record);
       if (record.offlineSlot) actions.status.clear(record.offlineSlot);
     },
   });
@@ -160,6 +163,25 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const nativeMagnification = () => nativeViewport().magnified;
   const [acquisitionRevision, setAcquisitionRevision] = createSignal(0);
   let sourceSession = null, selectionGeneration = 0, disposed = false;
+  const settingsPersistence = makeSettingsPersistence({
+    save: (ns, patch) => api.setSettings(ns, patch),
+    report: message => actions.status.error(message),
+    clear: slot => actions.status.clear(slot), isLive: () => !disposed,
+  });
+  const keyEdits = makeEditGeneration(() => !disposed);
+  let keyResetReadSlot = null;
+  function saveSetting(ns, patch, label, retained = true) {
+    return settingsPersistence.patch(ns, patch, { label, retained });
+  }
+  function sourceFailure(error, name, operation, live = !disposed) {
+    return mutationFailure(error, { label: `Source ${name} ${operation}`, retained: false },
+      message => actions.status.error(message), live);
+  }
+  async function saveKeys(patch, ticket, message) {
+    const result = await saveSetting("core.keys", patch, "Key bindings");
+    if (result.ok && !result.stale && keyEdits.current(ticket)) actions.status.info(message);
+    return result;
+  }
   const railArrivals = makeRailArrivals();
   const exposure = makeFeedExposure();
   let faviconOwner = null, faviconGeneration = 0;
@@ -992,6 +1014,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         };
       })));
       retireStaleDrafts();
+      restoreNoteDrafts();
       if (changedContent.length) {
         sizes_.reconcile();
         for (const id of changedContent) window_.replace(st.images[imageIdx(id)]);
@@ -1367,25 +1390,48 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     a.remove();
   }
   // note autosave: one timer per note key, owned by the store 
-  const noteDrafts = new Map(), retiredNoteDrafts = new Set();
+  const noteDrafts = new Map();
+  const noteDraftStorage = makeNoteDraftStorage({ storage, onError: message => actions.status.error(message) });
   const NOTE_SAVE_MS = 500;
-  function clearNoteDraft(key, draft) {
+  function releaseNoteDraft(key, draft) {
     if (!draft || noteDrafts.get(key) !== draft) return;
     clearTimeout(draft.timer);
     noteDrafts.delete(key);
     setSt("drafts", key, undefined);
     judgments.release(draft.id, key, draft.record);
   }
+  function clearNoteDraft(key, draft) {
+    if (!draft || noteDrafts.get(key) !== draft) return;
+    if (noteDraftStorage.remove(draft.backup)) releaseNoteDraft(key, draft);
+  }
+  function draftStorageKey(record, sign) {
+    return noteDraftKey(sourceOrigin(record.host, record.source?.host), record.filename, record.outputRevision, sign);
+  }
   function retireNoteDraft(key, draft) {
-    // Retain unsent text for the page lifetime without making it a draft on
-    // any new output revision. In-flight saves keep their captured record.
-    retiredNoteDrafts.add({ id: draft.id, sign: draft.sign, text: draft.text, outputRevision: draft.record.outputRevision });
-    clearNoteDraft(key, draft);
+    // The persistence owner retains the original backup; new content gets no overlay.
+    releaseNoteDraft(key, draft);
     actions.status.error(`Feedback not carried forward for ${draft.record.filename}: the output or source changed`);
+  }
+  function retireSourceDrafts(source) {
+    for (const [key, draft] of noteDrafts) {
+      if (draft.record.source === source) retireNoteDraft(key, draft);
+    }
   }
   function retireStaleDrafts() {
     for (const [key, draft] of noteDrafts) {
       if (!judgments.current(draft.id, draft.record)) retireNoteDraft(key, draft);
+    }
+  }
+  function restoreNoteDrafts() {
+    for (const image of st.images) for (const sign of ["pos", "neg"]) {
+      const key = `${image.id}:${sign}`;
+      if (noteDrafts.has(key)) continue;
+      const backup = noteDraftStorage.get(draftStorageKey({ ...image, source: sourceRecords.get(image.host) }, sign));
+      if (!backup) continue;
+      const { ok, record } = judgments.retain(image.id, key);
+      if (!ok) continue;
+      noteDrafts.set(key, { id: image.id, sign, text: backup.text, record, backup, timer: null });
+      setSt("drafts", key, backup.text);
     }
   }
   async function saveNoteDraft(key, draft, save) {
@@ -1663,7 +1709,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // persistence lives here). Keys are image ids ("host:filename") for
   // candidates, "anchor:<name>" for anchors; normalized image-space centres;
   // default-absent (an untouched view is absent, not a default object).
-  const viewDirty = new Set();
+  const viewPersistence = makeDebouncedSettings({ save: patch => saveSetting("core.views", patch, "Image views") });
   // Compatibility belongs to the owning port, not to individual renderers.
   // A legacy value is retained untouched until a real fit is available; the
   // first compatible read replaces it once, so resize never reinterprets it.
@@ -1673,16 +1719,6 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const converted = readZoomView(v, geometry);
     write(key, converted);
     return converted;
-  }
-  let viewsTimer = null;
-  async function flushViews() {
-    clearTimeout(viewsTimer);
-    viewsTimer = null;
-    if (!viewDirty.size) return;
-    const patch = {};
-    for (const k of viewDirty) patch[k] = st.views[k] ?? null;
-    viewDirty.clear();
-    await api.setSettings("core.views", patch).catch(() => {});
   }
 
   // --- anchor helpers --------------------------------------------------------------
@@ -1940,6 +1976,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   function dispose() {
     if (disposed) return;
     disposed = true;
+    keyEdits.next();
+    viewPersistence.dispose();
+    settingsPersistence.dispose();
     for (const slot of Object.keys(chipTimers)) clearTimeout(chipTimers[slot]);
     for (const action of chipActions.values()) action.dispose?.();
     chipActions.clear();
@@ -1947,8 +1986,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     resolveMembership();
     runtimeIdentity.dispose();
     downVotedDeletion.dispose();
-    for (const draft of noteDrafts.values()) clearTimeout(draft.timer);
-    noteDrafts.clear(); retiredNoteDrafts.clear();
+    for (const [key, draft] of noteDrafts) releaseNoteDraft(key, draft);
+    noteDraftStorage.dispose();
     sourceDiscovery.dispose();
     for (const disposeFeature of featureDisposals) disposeFeature();
     featureDisposals.clear();
@@ -2070,6 +2109,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       await membershipReady;
       if (disposed) return;
       const ui = await api.settings("core.ui").catch(() => ({}));
+      settingsPersistence.seed("core.ui", ui);
       setSt("ui", { ...ui, nextImage: ui.nextImage === "older" || ui.nextImage === "newer" ? ui.nextImage : "auto" });
       // persisted info-panel split hydrates the uiSt tree the details pane
       // renders from (clamped — a wild stored value must not poison the
@@ -2080,10 +2120,13 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       setSt("nodesRegistry", await api.nodes().catch(() => ({})));
       const del = await api.settings("core.delete").catch(() => ({}));
+      settingsPersistence.seed("core.delete", del);
       setSt("deletePrefs", { useAssetsPlus: del.useAssetsPlus ?? true });
       const jns = await api.settings("core.judgment").catch(() => ({}));
+      settingsPersistence.seed("core.judgment", jns);
       setSt("judgmentPrefs", "downvoteHides", jns.downvoteHides ?? true);
       const files = await api.settings("core.files").catch(() => ({}));
+      settingsPersistence.seed("core.files", files);
       setSt("filePrefs", "sourcePrefix", files.sourcePrefix ?? true);
       setSt("scraper", reconcile(await api.prefetch().catch(() => null)));
       actions.anchors.load();
@@ -2107,7 +2150,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // captures outgoing memory first, then restores the incoming pair.
       async select(name, { keepFile, target, historyMode = "push", force = false } = {}) {
         setHostMenuOpen(false);
-        if (!force && !keepFile && !target && host() === name && ownsSession(sourceSession)) return sourceSession.loadTask;
+        if (!force && !keepFile && !target && host() === name && ownsSession(sourceSession)) {
+          if (settingsPersistence.field("core.ui", "host")?.failed) {
+            void saveSetting("core.ui", { host: name }, "Selected source memory");
+          }
+          return sourceSession.loadTask;
+        }
         persistBrowse();
         target ??= keepFile ? routeTarget(parseUrl()) : rememberedTarget(name);
         if (!isFolderPath(target.folder ?? "") || (target.current != null && !isEntryName(hostsView()[name]?.kind, target.current))) {
@@ -2121,7 +2169,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
           assignCurrent(target.current ? { remote: name, image: target.current } : null, { persist: false, intent: false });
         });
         if (historyMode !== "none") mirrorCurrentHash(historyMode);
-        api.setSettings("core.ui", { host: name }).catch(() => {});
+        // Persistence owns its explicit result/report; navigation never waits for memory.
+        void saveSetting("core.ui", { host: name }, "Selected source memory");
         const task = loadImages(name, arrivalFloor);
         if (sourceSession?.id === name) sourceSession.loadTask = task;
         await task;
@@ -2129,17 +2178,18 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       async add(name, addr) {
         name = (name ?? "").trim();
         addr = (addr ?? "").trim();
-        if (!name || !addr) return { ok: false };
+        if (!name || !addr) return sourceFailure(new Error("Name and address are required"), name || "(unnamed)", "add");
         const capturedEpoch = streamEpoch;
         try {
           const saved = await api.addCollection(name, addr);
+          if (disposed) return { ok: true, stale: true };
           acceptMembershipReply(saved, name, false, capturedEpoch);
           registryRevision++;
           sourceDiscovery.reconcile();
           if (!sourcesReady() || !Object.hasOwn(hostsView(), name)) sourceDiscovery.refresh();
           return { ok: true };
-        } catch {
-          return { ok: false };
+        } catch (error) {
+          return sourceFailure(error, name, "add");
         }
       },
       async remove(name) {
@@ -2147,10 +2197,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const capturedEpoch = streamEpoch;
         try {
           const saved = await api.removeCollection(name);
-          if (disposed || sourceRecords.get(name) !== record) return;
+          if (disposed || sourceRecords.get(name) !== record) return { ok: true, stale: true };
           if (streamEpoch) {
             acceptMembershipReply(saved, name, true, capturedEpoch);
-            sourceDiscovery.reconcile(); return;
+            sourceDiscovery.reconcile(); return { ok: true };
           }
           registryRevision++;
           sourceRecords.delete(name);
@@ -2158,7 +2208,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
           if (host() === name) {
             await actions.hosts.select(Object.keys(hostsView())[0] ?? null);
           }
-        } catch { /* surfaced by the status chrome once it lands */ }
+          return { ok: true };
+        } catch (error) { return sourceFailure(error, name, "remove", !disposed && sourceRecords.get(name) === record); }
       },
       toggleMenu() { setHostMenuOpen(!hostMenuOpen()); },
       openMenu() { setHostMenuOpen(true); },
@@ -2182,8 +2233,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
             if (sourceSession?.source === record) drainRefresh(sourceSession);
             return { ok: true };
           } catch (error) {
-            if (sourceRecords.get(id) === record && !disposed) actions.status.error(`source ${id} save failed: ${error.message}`);
-            return { ok: false };
+            return sourceFailure(error, id, "attributes", sourceRecords.get(id) === record && !disposed);
           } finally {
             record.writes--;
             if (sourceRecords.get(id) === record && !record.writes) {
@@ -2329,7 +2379,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       },
       async setDownvoteHides(on) {
         setSt("judgmentPrefs", "downvoteHides", on);
-        await api.setSettings("core.judgment", { downvoteHides: on }).catch(() => {});
+        return saveSetting("core.judgment", { downvoteHides: on }, "Down-vote hiding");
       },
     },
 
@@ -2347,6 +2397,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     views: {
       async init() {
         const stored = await api.settings("core.views").catch(() => ({}));
+        settingsPersistence.seed("core.views", stored);
         const clean = {};
         for (const [k, v] of Object.entries(stored)) if (v) clean[k] = v;
         setSt("views", reconcile(clean));
@@ -2358,9 +2409,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         if (v) setSt("views", key, reconcile(v));
         else setSt("views", key, undefined);
         if (!persist) return;
-        viewDirty.add(key);
-        clearTimeout(viewsTimer);
-        viewsTimer = setTimeout(flushViews, 400);
+        viewPersistence.set(key, v ?? null);
       },
     },
 
@@ -2377,7 +2426,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const { ok, record } = judgments.retain(id, key);
         if (!ok) return;
         clearTimeout(previous?.timer);
-        const draft = { id, sign: cls, text, record, timer: setTimeout(() => saveNoteDraft(key, draft, save), NOTE_SAVE_MS) };
+        const backup = noteDraftStorage.set(draftStorageKey(record, cls), text);
+        const draft = { id, sign: cls, text, record, backup, timer: setTimeout(() => saveNoteDraft(key, draft, save), NOTE_SAVE_MS) };
         noteDrafts.set(key, draft);
         setSt("drafts", key, text);
       },
@@ -2428,7 +2478,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
             setUiSt("info", "split", r);
             // optimistic: the local split stands; a failed persist only
             // loses the memory across reloads
-            api.setSettings("core.ui", { infoSplit: r }).catch(() => {});
+            return saveSetting("core.ui", { infoSplit: r }, "Details split");
           },
         },
       },
@@ -2904,31 +2954,51 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         if (!id) return;
         const combo = comboFromEvent(e);
         const res = keymap.rebind(id, combo);
-        if (res.conflict) {
-          actions.status.error(`${combo} already bound to ${res.conflict}`);
+        if (res.conflict || res.error) {
+          actions.status.error(res.error ?? `${combo} already bound to ${res.conflict}`);
         } else {
-          api.setSettings("core.keys", { [id]: combo }).catch(() => {});
-          actions.status.info(`${id} → ${combo}`);
+          const ticket = keyEdits.next();
+          bumpKeys();
+          setCapturing(null);
+          return saveKeys({ [id]: combo }, ticket, `${id} -> ${combo}`);
         }
         bumpKeys();
         setCapturing(null);
       },
       resetOne(id) {
+        const ticket = keyEdits.next();
         keymap.resetKey(id);
-        api.setSettings("core.keys", { [id]: null }).catch(() => {});
         bumpKeys();
+        return saveKeys({ [id]: null }, ticket, `${id} reset to default`);
       },
       async resetAll() {
-        const saved = await api.settings("core.keys").catch(() => ({}));
-        keymap.resetAll();
-        for (const id of Object.keys(saved)) {
-          api.setSettings("core.keys", { [id]: null }).catch(() => {});
+        const ticket = keyEdits.next();
+        let saved;
+        try { saved = await api.settings("core.keys"); }
+        catch (error) {
+          const result = mutationFailure(error, { label: "Key bindings reset", retained: true },
+            message => actions.status.error(message), keyEdits.current(ticket));
+          if (keyEdits.current(ticket)) {
+            if (keyResetReadSlot) actions.status.clear(keyResetReadSlot);
+            keyResetReadSlot = result.slot;
+          }
+          return result;
         }
-        actions.status.info("keys reset to defaults");
+        if (!keyEdits.current(ticket)) return { ok: false, stale: true };
+        // Include local edits admitted before this read, even if their save is
+        // still queued and the GET has not seen them yet.
+        const ids = new Set([...Object.keys(saved), ...settingsPersistence.keys("core.keys")]);
+        keymap.resetAll();
         bumpKeys();
+        const result = await saveKeys(Object.fromEntries([...ids].map(id => [id, null])), ticket, "keys reset to defaults");
+        if (result.ok && !result.stale && keyEdits.current(ticket) && keyResetReadSlot) {
+          actions.status.clear(keyResetReadSlot); keyResetReadSlot = null;
+        }
+        return result;
       },
       async loadSaved() {
         const saved = await api.settings("core.keys").catch(() => ({}));
+        settingsPersistence.seed("core.keys", saved ?? {});
         keymap.setKeymap(saved ?? {});
         bumpKeys();
       },
@@ -2993,7 +3063,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       closeInfo() { setSt("infoOverlay", "open", false); },
       setPaneWidth(w) {
         setAnchorPaneWidth(w);
-        api.setSettings("core.ui", { anchorWidth: w + "px" }).catch(() => {});
+        return saveSetting("core.ui", { anchorWidth: w + "px" }, "Anchor width");
       },
       async loadPaneWidth() {
         const ui = await api.settings("core.ui").catch(() => ({}));
@@ -3036,11 +3106,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       setFilter(v) { setMenuFilter(v); },
       async nextImage(value) {
         setSt("ui", "nextImage", value);
-        await api.setSettings("core.ui", { nextImage: value }).catch(() => {});
+        return saveSetting("core.ui", { nextImage: value }, "Next image");
       },
       async sourcePrefix(on) {
         setSt("filePrefs", "sourcePrefix", on);
-        await api.setSettings("core.files", { sourcePrefix: on }).catch(() => {});
+        return saveSetting("core.files", { sourcePrefix: on }, "Source prefix");
       },
       async scraperToggle(on) {
         await api.setPrefetch({ enabled: on });
@@ -3051,9 +3121,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         setSt("scraper", reconcile(await api.prefetch().catch(() => st.scraper)));
       },
       async deleteAssetsPlus(on) {
-        await api.setSettings("core.delete", { useAssetsPlus: on }).catch(() => {});
+        const result = await saveSetting("core.delete", { useAssetsPlus: on }, "AssetsPlus deletion", false);
+        if (!result.ok || disposed) return result;
         setSt("deletePrefs", { ...st.deletePrefs, useAssetsPlus: on });
         await refreshHosts({ invalidate: true }); // Fence pre-toggle capability observations.
+        return result;
       },
     },
   };
