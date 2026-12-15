@@ -117,6 +117,28 @@ Deno.test("archive feed: grid supplies no thumbnail and workbench navigation ski
   }, {});
 });
 
+Deno.test("archive judgments: only non-vote fields reach the shared writer", async () => {
+  await withStore(async ({ store, list, requests, holdWrites }) => {
+    list(["icons.zip", "a.png"]);
+    await store.actions.ui.refresh();
+    holdWrites();
+    const id = "h:icons.zip";
+    for (const value of ["up", "down"]) {
+      assertEquals(store.handles.invoke("judgment.apply", { id, intent: { type: "toggle", field: "vote", value } }), false);
+    }
+    const write = store.handles.invoke("judgment.apply", { id,
+      intent: { type: "set", patch: { vote: "down", favorite: true, bookmark: true } } });
+    assertEquals(store.state.images[0].judgment, { favorite: true, bookmark: true });
+    await tick();
+    assertEquals(requests.map(({ host, file, patch }) => ({ host, file, patch })), [
+      { host: "h", file: "icons.zip", patch: { favorite: true, bookmark: true } },
+    ]);
+    requests[0].resolve({});
+    assertEquals(await write, { ok: true });
+    assertEquals(store.state.images[0].judgment, { favorite: true, bookmark: true });
+  }, {});
+});
+
 for (const field of Object.keys(initial)) {
   Deno.test(`judgment ${field}: older failure preserves intent, latest failure restores last success`, async () => {
     await withStore(async ({ store, requests, holdWrites }) => {

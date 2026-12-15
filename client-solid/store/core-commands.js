@@ -28,6 +28,15 @@ const judgmentIntent = (v) => {
     key === "notes" ? value == null || (typeof value === "object" && !Array.isArray(value) && Object.entries(value).every(([sign, text]) => ["pos", "neg"].includes(sign) && (text == null || typeof text === "string"))) : false) })(v);
 };
 
+export function judgmentIntentForKind(kind, intent) {
+  if (kind !== "archive") return intent;
+  if (intent.type === "toggle" && intent.field === "vote") return null;
+  if (intent.type !== "set" || !Object.hasOwn(intent.patch, "vote")) return intent;
+  const patch = { ...intent.patch };
+  delete patch.vote;
+  return Object.keys(patch).length ? { ...intent, patch } : null;
+}
+
 export function registerCoreCommands(handles, { ops, state, clipboard = copyText }) {
   const add = (id, fields, execute, description = id, files = false) =>
     handles.register({ id, description, validate: typeof fields === "function" ? fields : shape(fields), execute, files });
@@ -42,7 +51,6 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   const identity = { id: optional(string), ids: optional(ids), target: optional(target) };
   const hasIdentity = (args) => shape(identity)(args) && ["id", "ids", "target"].filter((key) => Object.hasOwn(args, key)).length === 1;
   const entry = (id) => state.images[state.imageIdxById().get(id)];
-  const canJudge = (id) => entryKind(entry(id)) !== "archive";
   add("workbench.mode", { mode: oneOf("full", "two-up", "one-up", "split", "difference") }, ({ mode }) => ops.diff.setMode(mode), "comparator view");
   add("workbench.alignment", { mode: string }, ({ mode }) => ops.diff.setAlignment(mode), "comparison alignment");
   add("workbench.column", (a) => shape({ column: optional(oneOf("feed", "right")), toggle: optional(bool) })(a) &&
@@ -75,15 +83,37 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   handles.register({ id: "judgment.apply", validate: (a) => shape({ ...identity, intent: judgmentIntent })(a) &&
     ["id", "ids", "target"].filter((key) => Object.hasOwn(a, key)).length === 1,
     execute(a) {
-      const snapshot = resolveIds(a).filter(canJudge);
-      if (a.id || a.target === "current") return snapshot.length ? ops.judgments.dispatch(snapshot[0], a.intent) : false;
-      return ops.judgments.dispatchMany(snapshot, a.intent).then((results) => {
-        if (a.target === "selected") {
-          const count = results.filter((result) => result.ok).length;
-          const patch = a.intent.patch ?? {};
-          const label = patch.vote ? patch.vote === "up" ? "up-voted" : "down-voted" : patch.bookmark ? "bookmarked" : "favorited";
-          if (count && patch.vote !== "down") ops.status.info(`${count} image${count > 1 ? "s" : ""} ${label}`);
-        }
+      const snapshot = resolveIds(a).flatMap(id => {
+        const intent = judgmentIntentForKind(entryKind(entry(id)), a.intent);
+        return intent ? [{ id, intent }] : [];
+      });
+      if (a.id || a.target === "current") {
+        const target = snapshot[0];
+        return target ? ops.judgments.dispatch(target.id, target.intent) : false;
+      }
+
+      // One writer batch for each effective intent, so only eligible entries
+      // enter the shared vote/Undo batch. Return results in target order.
+      const batches = new Map();
+      for (const [index, target] of snapshot.entries()) {
+        const unchanged = target.intent === a.intent;
+        if (!batches.has(unchanged)) batches.set(unchanged, { intent: target.intent, ids: [], positions: [] });
+        const batch = batches.get(unchanged);
+        batch.ids.push(target.id);
+        batch.positions.push(index);
+      }
+      const results = [];
+      return Promise.all([...batches.values()].map(async ({ intent, ids, positions }) => {
+        const settled = await ops.judgments.dispatchMany(ids, intent);
+        for (const [index, result] of settled.entries()) results[positions[index]] = result;
+        const count = settled.filter(result => result.ok).length;
+        const patch = intent.patch ?? {};
+        if (!count || patch.vote === "down") return null;
+        const label = patch.vote === "up" ? "up-voted" : patch.bookmark ? "bookmarked" : "favorited";
+        return `${count} image${count > 1 ? "s" : ""} ${label}`;
+      })).then(messages => {
+        const summary = messages.filter(Boolean).join("; ");
+        if (a.target === "selected" && summary) ops.status.info(summary);
         return results;
       });
     } });

@@ -578,6 +578,17 @@ Deno.test("rail target: midpoint equality/tall cards/end clamping and incoherent
   });
 });
 
+Deno.test("stopped feed scroll selects short cards at the physical top and bottom", async () => {
+  await withBrowse(async ({ store }) => {
+    const entries = store.state.entriesWithKnownSize().map((_, index) => store.state.feedEntryAt(index));
+    const items = [0, 60, 375, 650, 900, 950].map((start, index) => ({ index, start, key: entries[index].id }));
+    for (const [top, index] of [[150, 1], [0, 0], [710, entries.length - 1]]) {
+      store.actions.current.settleFromRange(items, top, 300, 1010);
+      assertEquals(store.state.current().image, entries[index].filename);
+    }
+  });
+});
+
 Deno.test("rail motion: unchanged range + scrollTop moves only marker; fresh stopped geometry commits and explicit false wins", async () => {
   await withBrowse(async ({ store, saved, navigation }) => {
     const images = store.state.images, col = { scrollTop: 0, clientHeight: 100 };

@@ -51,15 +51,20 @@ Deno.test("rail presentation: only untreated non-current fallback becomes foregr
   }
 });
 
-Deno.test("rail presentation: archives keep their white treatment when current or unseen", () => {
-  const judgment = { favorite: true, bookmark: true, vote: "up" };
+Deno.test("rail presentation: archives keep their notch and show the active treatment", () => {
+  const cases = [
+    [{}, "archive", "var(--foreground-bright)"],
+    [{ favorite: true }, "favorite", "var(--attention)"],
+    [{ bookmark: true }, "bookmark", "var(--primary)"],
+    [{ favorite: true, bookmark: true }, "favorite", "var(--attention)"],
+  ];
   for (const current of [false, true]) {
     for (const unseen of [false, true]) {
-      for (const feedback of [{}, judgment]) {
+      for (const [feedback, treatment, color] of cases) {
         const state = cardState(feedback, current, { surface: "rail", unseen, kind: "archive" });
-        assertEquals(state.treatment, "archive");
+        assertEquals(state.treatment, treatment);
         assertEquals(state.archive, true);
-        assertEquals(state.style["--card-color"], "var(--foreground-bright)");
+        assertEquals(state.style["--card-color"], color);
         assertEquals(state.current, current);
         assertEquals(state.unseen, unseen);
         assertEquals(state.active, cardState(feedback).active);

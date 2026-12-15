@@ -1,6 +1,6 @@
-import { assert, assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "jsr:@std/assert";
 import { makeCommandHandles } from "../client-solid/store/command-handles.js";
-import { registerCoreCommands } from "../client-solid/store/core-commands.js";
+import * as commands from "../client-solid/store/core-commands.js";
 import * as fields from "../client-solid/store/fields.js";
 import { iconSvg } from "../client/js/icons.mjs";
 
@@ -13,11 +13,14 @@ function commandFixture() {
     selected: { [archive.id]: true, [image.id]: true } };
   const calls = [];
   const handles = makeCommandHandles();
-  registerCoreCommands(handles, { state, ops: {
+  commands.registerCoreCommands(handles, { state, ops: {
     diff: { openFromFeed: idx => calls.push(["open", idx]) },
     judgments: {
-      dispatch: id => calls.push(["judgment", id]),
-      dispatchMany: ids => { calls.push(["judgments", ids]); return Promise.resolve(ids.map(() => ({ ok: true }))); },
+      dispatch: (id, intent) => calls.push(["judgment", id, intent]),
+      dispatchMany: (ids, intent) => {
+        calls.push(["judgments", ids, intent]);
+        return Promise.resolve(ids.map(id => ({ id, ok: true })));
+      },
     },
     images: { download: id => calls.push(["download", id]) },
     confirm: { open: request => calls.push(["delete", request.image.id]) },
@@ -26,20 +29,70 @@ function commandFixture() {
   return { archive, image, invoke: handles.invoke, calls };
 }
 
-Deno.test("archive judgments: direct, current and bulk shortcuts skip archives", async () => {
+Deno.test("judgment intent by kind: archives strip vote and preserve other fields", () => {
+  const { judgmentIntentForKind } = commands;
+  assert(typeof judgmentIntentForKind === "function");
+  for (const value of ["up", "down"]) {
+    const intent = { type: "toggle", field: "vote", value };
+    assertEquals(judgmentIntentForKind("archive", intent), null);
+    assertStrictEquals(judgmentIntentForKind("image", intent), intent);
+  }
+  for (const field of ["favorite", "bookmark"]) {
+    const intent = { type: "toggle", field };
+    assertStrictEquals(judgmentIntentForKind("archive", intent), intent);
+  }
+  assertEquals(judgmentIntentForKind("archive", { type: "set", patch: { vote: null } }), null);
+  const patch = Object.freeze({ vote: "up", favorite: true, bookmark: false });
+  const intent = Object.freeze({ type: "set", patch });
+  assertEquals(judgmentIntentForKind("archive", intent), { type: "set", patch: { favorite: true, bookmark: false } });
+  assertStrictEquals(judgmentIntentForKind("audio", intent), intent);
+  assertEquals(intent.patch.vote, "up");
+  const note = { type: "note", sign: "pos", text: "saved" };
+  assertStrictEquals(judgmentIntentForKind("archive", note), note);
+});
+
+Deno.test("archive judgments: direct, current and bulk vote shortcuts skip archives", async () => {
   const { archive, image, invoke, calls } = commandFixture();
   for (const intent of [
     { type: "toggle", field: "vote", value: "down" },
     { type: "toggle", field: "vote", value: "up" },
-    { type: "toggle", field: "favorite" },
-    { type: "toggle", field: "bookmark" },
+    { type: "set", patch: { vote: "up" } },
+    { type: "set", patch: { vote: "down" } },
   ]) {
+    calls.length = 0;
     assertEquals(invoke("judgment.apply", { id: archive.id, intent }), false);
     assertEquals(invoke("judgment.apply", { target: "current", intent }), false);
     await invoke("judgment.apply", { target: "selected", intent });
     await invoke("judgment.apply", { ids: [archive.id, image.id], intent });
+    assertEquals(calls, [["judgments", [image.id], intent], ["judgments", [image.id], intent]]);
   }
-  assertEquals(calls, Array.from({ length: 8 }, () => ["judgments", [image.id]]));
+});
+
+Deno.test("archive judgments: direct, current and bulk can star or bookmark", async () => {
+  const { archive, image, invoke, calls } = commandFixture();
+  for (const field of ["favorite", "bookmark"]) {
+    calls.length = 0;
+    const toggle = { type: "toggle", field };
+    const set = { type: "set", patch: { [field]: true } };
+    invoke("judgment.apply", { id: archive.id, intent: toggle });
+    invoke("judgment.apply", { target: "current", intent: toggle });
+    await invoke("judgment.apply", { target: "selected", intent: set });
+    await invoke("judgment.apply", { ids: [archive.id, image.id], intent: set });
+    assertEquals(calls, [
+      ["judgment", archive.id, toggle], ["judgment", archive.id, toggle],
+      ["judgments", [archive.id, image.id], set], ["judgments", [archive.id, image.id], set],
+    ]);
+  }
+});
+
+Deno.test("archive judgments: mixed bulk patches apply per kind and keep result order", async () => {
+  const { archive, image, invoke, calls } = commandFixture();
+  const intent = { type: "set", patch: { vote: "down", favorite: true, bookmark: null } };
+  const results = await invoke("judgment.apply", { ids: [archive.id, image.id], intent });
+  assertEquals(results, [{ id: archive.id, ok: true }, { id: image.id, ok: true }]);
+  assertEquals(calls.find(([, ids]) => ids.includes(archive.id)),
+    ["judgments", [archive.id], { type: "set", patch: { favorite: true, bookmark: null } }]);
+  assertEquals(calls.find(([, ids]) => ids.includes(image.id)), ["judgments", [image.id], intent]);
 });
 
 Deno.test("archive actions: workbench open is ignored while download and delete keep the exact ID", () => {

@@ -359,20 +359,21 @@ Deno.test("variations: explicit cross-source and retained IDs resolve without cu
 Deno.test("judgment current target: resolves once and returns the original singular writer Promise", () => {
   const handles = makeCommandHandles(), promise = Promise.resolve({ ok: true });
   let reads = 0, calls = [];
-  const entry = { id: "original:a.png", filename: "a.png" };
+  const entry = { id: "original:a.zip", filename: "a.zip" };
   const state = { images: [entry], imageIdxById: () => new Map([[entry.id, 0]]),
     currentEntry: () => { reads++; return { entry }; } };
   registerCoreCommands(handles, { state, ops: { diff: {}, judgments: { dispatch: (id, intent) => { calls.push({ id, intent }); return promise; } } } });
   const intent = { type: "toggle", field: "bookmark" };
   assertStrictEquals(handles.invoke("judgment.apply", { target: "current", intent }), promise);
   assertEquals(reads, 1);
-  assertEquals(calls, [{ id: "original:a.png", intent }]);
+  assertEquals(calls, [{ id: "original:a.zip", intent }]);
 });
 
 Deno.test("selected judgment status names bookmarks independently of favorites and votes", async () => {
   const handles = makeCommandHandles(), messages = [];
-  const state = { images: [{ id: "h:a.png" }, { id: "h:b.png" }], selected: { "h:a.png": true, "h:b.png": true },
-    imageIdxById: () => new Map([["h:a.png", 0], ["h:b.png", 1]]) };
+  const state = { images: [{ id: "h:a.png" }, { id: "h:b.png" }, { id: "h:c.zip", filename: "c.zip" }],
+    selected: { "h:a.png": true, "h:b.png": true },
+    imageIdxById: () => new Map([["h:a.png", 0], ["h:b.png", 1], ["h:c.zip", 2]]) };
   const batches = [];
   registerCoreCommands(handles, { state, ops: { diff: {}, judgments: { dispatchMany: (ids, intent) => {
     batches.push({ ids, intent }); return Promise.resolve(ids.map(() => ({ ok: true })));
@@ -384,6 +385,9 @@ Deno.test("selected judgment status names bookmarks independently of favorites a
   await handles.invoke("judgment.apply", { target: "selected", intent: { type: "set", patch: { vote: "down" } } });
   assertEquals(messages.length, 3, "the judgment owner's actionable toast is the only down-vote report");
   assertEquals(batches.at(-1), { ids: ["h:a.png", "h:b.png"], intent: { type: "set", patch: { vote: "down" } } });
+  state.selected["h:c.zip"] = true;
+  await handles.invoke("judgment.apply", { target: "selected", intent: { type: "set", patch: { vote: "up", bookmark: true } } });
+  assertEquals(messages.at(-1), "2 images up-voted; 1 image bookmarked");
 });
 
 Deno.test("command data: accessor, symbol, hidden callback and sparse/cyclic records reject before execution", () => {

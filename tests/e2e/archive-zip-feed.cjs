@@ -80,6 +80,8 @@ async function railPixels(data, geometry) {
     normal: geometry.normal.map(({ id, x, y, width, height }) =>
       ({ id, pixels: read(Math.round(x), Math.round(y), width, height) })),
     notch: center(geometry.notch),
+    notchPixels: geometry.notch && read(Math.round(geometry.notch.x), Math.round(geometry.notch.y),
+      geometry.notch.width, geometry.notch.height),
     body: center(geometry.body),
     tip: center(geometry.tip),
     rightmost: read(Math.round(geometry.right) - 1, Math.floor(geometry.y + geometry.height / 2)),
@@ -94,25 +96,31 @@ async function railFrame(page, size, label, selector) {
   return { ...geometry, pixels };
 }
 
-function assertArchiveTick(frame, { width, current = false, unseen = false, hovered = false }) {
+function assertArchiveTick(frame, { width, current = false, unseen = false, hovered = false,
+  treatment = 'archive', color = [255, 255, 255] }) {
   const { x, y, height, notch, body, tip, classes, normal, pixels } = frame;
   assert(notch, 'ZIP tick must paint a 3px left notch');
   assert.equal(frame.kind, 'archive');
-  assert.equal(frame.treatment, 'archive');
+  assert.equal(frame.treatment, treatment);
   assert.equal(frame.width, width);
   assert.equal(height, 2);
   assert.equal(classes.includes('wave'), width === 18);
   assert.equal(classes.includes('current'), current);
   assert.equal(classes.includes('unseen'), unseen);
   assert.equal(classes.includes('hovered'), hovered);
-  assert(!classes.includes('unseen-only'), 'unseen warning must not replace the white body');
+  assert(!classes.includes('unseen-only'), 'unseen warning must not replace the archive body');
   assert.deepEqual([notch.x, notch.y, notch.width, notch.height], [x, y, 3, height]);
   assert.deepEqual([body.x, body.y, body.height], [notch.right, y, height]);
-  assert.equal(body.color, 'rgb(255, 255, 255)');
+  assert.equal(body.color, `rgb(${color.join(', ')})`);
   assert(pixels.notch[0] >= 76 && pixels.notch[0] <= 77 &&
     pixels.notch[0] === pixels.notch[1] && pixels.notch[1] === pixels.notch[2] &&
     pixels.notch[3] === 255, `dark gray notch pixels: ${pixels.notch}`);
-  assert.deepEqual(pixels.body, [255, 255, 255, 255]);
+  assert.equal(pixels.notchPixels.length, 3 * height * 4);
+  assert(pixels.notchPixels.every((value, index, all) => {
+    if (index % 4 === 3) return value === 255;
+    return value >= 76 && value <= 77 && value === all[index - index % 4];
+  }), `whole dark gray notch: ${pixels.notchPixels}`);
+  assert.deepEqual(pixels.body, [...color, 255]);
   if (unseen) {
     assert.deepEqual([tip.x, tip.y, tip.height], [body.right, y, height]);
     assert(Math.abs(tip.right - (x + width)) <= 1 / 64, 'fractional grid tracks reach the right edge');
@@ -334,8 +342,9 @@ async function observeSideEffects(page) {
   page.ws.onmessage = event => {
     receive(event);
     const { method, params } = JSON.parse(event.data);
-    if (method === 'Network.requestWillBeSent' && params.request.method === 'PATCH' && params.request.url.endsWith('/judgment')) {
-      effects.judgments.push(new URL(params.request.url).pathname);
+    if (method === 'Network.requestWillBeSent' && params.request.method === 'PATCH') {
+      const { pathname } = new URL(params.request.url);
+      if (pathname.endsWith('/judgment')) effects.judgments.push({ path: pathname, patch: JSON.parse(params.request.postData) });
     }
     if (method === 'Browser.downloadWillBegin') effects.downloads.push(params.suggestedFilename);
   };
@@ -344,7 +353,7 @@ async function observeSideEffects(page) {
   return effects;
 }
 
-async function keyboardJudgments(page, name, effects) {
+async function registerJudgmentKeys(page) {
   const intents = [
     { type: 'toggle', field: 'vote', value: 'down' },
     { type: 'toggle', field: 'vote', value: 'up' },
@@ -361,24 +370,116 @@ async function keyboardJudgments(page, name, effects) {
         command:'judgment.apply',args:{target:'current',intent}});
     }
   })()`);
-  for (const key of keys) await page.key(key, { alt: true, shift: true });
-  await page.evaluate(settledFrame);
-  const judgment = (await request(engine, `/api/collections/fake/entries/${name}`)).judgment;
-  assert(!judgment?.vote && !judgment?.favorite && !judgment?.bookmark);
-  assert(!effects.judgments.some(url => url.endsWith(`/${name}/judgment`)), 'archive shortcuts emitted a judgment PATCH');
-  assert(await page.evaluate(current(name)), 'archive remains current after the vote shortcuts');
-  // Positive control: the same dispatcher must actually reach judgment.apply on an image.
-  await page.evaluate(`(async()=>${store}.handles.invoke('entry.select',{source:'fake',file:${quoted(peer)}}))()`);
-  await page.poll(current(peer));
+  return keys;
+}
+
+async function verifyImageBookmarkKey(page, key) {
+  await navigateRailTarget(page, peer);
   const control = `document.querySelector(${quoted(`${card(peer)} .bookmark`)})?.getAttribute('aria-pressed')`;
   const before = await page.evaluate(control);
   assert(['true', 'false'].includes(before));
-  await page.key(keys[3], { alt: true, shift: true });
+  await page.key(key, { alt: true, shift: true });
   await page.poll(`${control}===${quoted(before === 'true' ? 'false' : 'true')}`);
-  await page.key(keys[3], { alt: true, shift: true });
+  await page.key(key, { alt: true, shift: true });
   await page.poll(`${control}===${quoted(before)}`);
-  await page.clickAt(`${card(name)} .media-archive-face`);
-  await page.poll(current(name));
+}
+
+async function exerciseTopArchive(page, size, zip) {
+  const name = `new-icons-${size}.zip`;
+  const file = workPath(`tests/.tmp-comfy/${name}`);
+  const selector = tick(name);
+  const refresh = () => page.evaluate(`(async()=>${store}.actions.ui.refresh())()`);
+  await navigateRailTarget(page, peer);
+  await fs.writeFile(file, zip);
+  try {
+    const newer = new Date('2032-01-01T00:00:00Z');
+    await fs.utimes(file, newer, newer);
+    await request(fake, '/__test/activity', { listingRecords: { root: [`${name} [${zip.length}]`] } });
+    await refresh();
+    await page.poll(`(async()=>{
+      const s=${store}, col=s.state.feedScrollEl();
+      return s.state.feedEntryAt(0)?.filename===${quoted(name)} && col.scrollTop>1 &&
+        s.state.feedActivity()==='settled' && !!document.querySelector(${quoted(`${selector}.unseen .fr-unseen`)});
+    })()`);
+    assert(await page.evaluate(current(peer)), 'adding the ZIP outside the viewport keeps the previous current');
+    await page.poll(js(selector => document.querySelector(selector)?.querySelector('.fr-body')
+      .getAnimations().every(animation => animation.playState === 'finished'), selector));
+    const unseen = await railFrame(page, size, 'top-archive-before-scroll', selector);
+    assert.deepEqual(unseen.pixels.tip, [245, 197, 66, 255], 'the new top ZIP starts out unseen');
+
+    const point = await page.evaluate(js(() => {
+      const { left, top, width, height } = document.querySelector('#candidatesCol').getBoundingClientRect();
+      return { x: left + width / 2, y: top + height / 2 };
+    }));
+    await page.mouse('mouseWheel', point.x, point.y, { deltaY: -10000 });
+    await page.poll(`(async()=>{
+      const s=${store};
+      return s.state.feedScrollEl().scrollTop<=1 && s.state.feedActivity()==='settled';
+    })()`);
+    await page.mouse('mouseMoved', 0, 0, { buttons: 0 });
+    const atTop = await railFrame(page, size, 'top-archive-seen-current', selector);
+    const settled = await page.evaluate(js((cardSelector, tickSelector) => {
+      const root = document.querySelector(cardSelector);
+      return {
+        seen: !document.querySelector(tickSelector).classList.contains('unseen'),
+        current: root.classList.contains('current'),
+        details: document.querySelector('#workspace .ws-name')?.textContent,
+        disabled: [...root.querySelectorAll('button.entry-action:disabled')].map(button =>
+          [...button.classList].find(variant => ['down', 'up', 'favorite', 'bookmark'].includes(variant))),
+      };
+    }, card(name), selector));
+    assert.deepEqual(settled, { seen: true, current: true, details: name, disabled: ['down', 'up'] },
+      `physical top must clear unseen and select the ZIP with only vote controls disabled: ${JSON.stringify(settled)}`);
+    assertArchiveTick(atTop, { width: 18, current: true });
+    report(size, 'scroll to physical top acknowledges ZIP and selects it in card and Details');
+
+    const effects = await observeSideEffects(page);
+    const keys = await registerJudgmentKeys(page);
+    for (const key of keys.slice(0, 2)) await page.key(key, { alt: true, shift: true });
+    const frames = { unseen, atTop };
+    const base = `/api/collections/fake/entries/${name}`;
+    for (const [field, key, color] of [['favorite', keys[2], [255, 136, 0]], ['bookmark', keys[3], [56, 189, 248]]]) {
+      const button = `${card(name)} button.${field}`;
+      const pressed = `document.querySelector(${quoted(button)})?.getAttribute('aria-pressed')`;
+      const persisted = active => js(async (base, field, active) =>
+        !!(await (await fetch(base)).json()).judgment?.[field] === active, base, field, active);
+      assert(await page.evaluate(`document.querySelector(${quoted(button)})?.disabled===false`));
+      await page.clickAt(button);
+      await page.poll(`${pressed}==='true'`);
+      await page.poll(persisted(true));
+      await page.mouse('mouseMoved', 0, 0, { buttons: 0 });
+      await page.poll(js((selector, color) => getComputedStyle(document.querySelector(selector)).borderTopColor === color,
+        card(name), `rgb(${color.join(', ')})`));
+      const marked = await railFrame(page, size, `top-archive-${field}`, selector);
+      assertArchiveTick(marked, { width: 18, current: true, treatment: field, color });
+      assert.deepEqual(marked.pixels.normal, atTop.pixels.normal, 'ordinary rail ticks are pixel-identical');
+      frames[field] = marked;
+
+      await page.key(key, { alt: true, shift: true });
+      await page.poll(`${pressed}==='false'`);
+      await page.poll(persisted(false));
+      await page.key(key, { alt: true, shift: true });
+      await page.poll(`${pressed}==='true'`);
+      await page.poll(persisted(true));
+      await page.clickAt(button);
+      await page.poll(`${pressed}==='false'`);
+      await page.poll(persisted(false));
+    }
+    const requests = effects.judgments.filter(item => item.path === `${base}/judgment`);
+    assert.deepEqual(requests.map(item => Object.keys(item.patch)), [
+      ['favorite'], ['favorite'], ['favorite'], ['favorite'], ['bookmark'], ['bookmark'], ['bookmark'], ['bookmark'],
+    ]);
+    assert(await page.evaluate(current(name)), 'archive remains current after the vote shortcuts');
+    assert(!(await request(engine, base)).judgment?.vote);
+    await fs.writeFile(path.join(evidence, `${size}-top-archive-rail.json`), JSON.stringify(frames));
+    report(size, 'vote buttons and shortcuts are blocked; star and bookmark buttons and shortcuts preserve the 3px notch and tint the tick and border');
+    await verifyImageBookmarkKey(page, keys[3]);
+  } finally {
+    await request(fake, '/__test/activity', { listingRecords: { root: [] } });
+    await fs.unlink(file);
+    await refresh();
+    await page.poll(`!document.querySelector(${quoted(selector)})`);
+  }
 }
 
 async function verifyDownload(page, name, zip, effects, size) {
@@ -442,14 +543,6 @@ async function exercise(page, size, { name, members, zip }) {
   assert(Math.abs(width / height - 1024 / 160) < 0.025, JSON.stringify(shape));
   assert(Object.values(checks).every(Boolean), JSON.stringify(shape));
   report(size, 'compact 1024:160 Feed geometry, centered label and no overlapping controls or cards');
-
-  const buttons = await page.evaluate(js(selector => {
-    const root = document.querySelector(selector);
-    return ['down', 'up', 'favorite', 'bookmark', 'download', 'variations'].map(key => root.querySelector(`button.${key}`)?.disabled);
-  }, card(name)));
-  assert.deepEqual(buttons, [true, true, true, true, false, false]);
-  await keyboardJudgments(page, name, effects);
-  report(size, 'all vote buttons disabled; vote shortcuts leave the archive judgment unchanged');
 
   await page.poll(js(({ name, members, summary }) => {
     const ws = document.querySelector('#workspace');
@@ -535,6 +628,12 @@ async function main() {
       if (process.env.E2E_ARCHIVE_COMPARE === '1') await comparisonFrames(page, size);
       try {
         await exerciseRail(page, size, { name, zip });
+      } catch (error) {
+        console.error(`not ok ${size} ${error.message}`);
+        failure ??= error;
+      }
+      try {
+        await exerciseTopArchive(page, size, zip);
       } catch (error) {
         console.error(`not ok ${size} ${error.message}`);
         failure ??= error;

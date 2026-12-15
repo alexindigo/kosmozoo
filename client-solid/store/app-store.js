@@ -27,6 +27,7 @@ import { compileVisibility, inFolder } from "/js/image-visibility-model.mjs";
 import { formatVersion } from "/shared/version.mjs";
 import { makeSourceBrowse } from "./source-browse.js";
 import { nextVisibleNeighbour } from "./next-visible-neighbour.js";
+import { selectFeedTarget } from "./feed-target.js";
 import { makeProgrammaticMotion, matchesScrollOffset } from "./programmatic-motion.js";
 import { candidatesViewPreference, normalizeTileSize } from "./candidates-view.js";
 import { makeSourceSelection } from "./source-selection.js";
@@ -633,29 +634,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const validScrollContext = (scheduled) => validAcquisitionContext(scheduled) &&
     scheduled.commitEligible !== false && !scheduled.session.loading;
 
-  // The existing midpoint-crossing rule, shared by committed settle and rail.
-  // Keys fence a virtualizer's old position geometry during identity reorders.
-  function feedTargetEntryId(items, viewportTop, clientHeight) {
-    if (!Array.isArray(items) || !Number.isFinite(viewportTop) || viewportTop < 0 ||
-        !Number.isFinite(clientHeight) || clientHeight <= 0) return null;
-    const mid = viewportTop + clientHeight / 2;
-    let target = null, previousStart = -Infinity;
-    for (const item of items) {
-      if (!item || !Number.isFinite(item.start) || item.start < previousStart) return null;
-      previousStart = item.start;
-      const entry = Number.isInteger(item.index) && item.index >= 0 ? feedEntryAt(item.index) : null;
-      if (item.key !== undefined && (!entry || item.key !== entry.id)) return null;
-      if (item.start <= mid && entry) target = entry.id;
-    }
-    return target;
-  }
-
   function feedMarkerEntryId() {
     const committed = currentEntry()?.entry.id ?? null;
     if (feedActivity() !== "scrolling" || st.diff.open || suppressSettleCurrent() ||
         !validScrollContext(pendingFeedSettle)) return committed;
     const col = feedScrollEl(), vz = feedVirtualizer();
-    return col && vz ? feedTargetEntryId(vz.getVirtualItems(), feedScrollTop(), col.clientHeight) ?? committed : committed;
+    return col && vz ? selectFeedTarget(vz.getVirtualItems(), feedScrollTop(), col.clientHeight, {
+      entryAt: feedEntryAt, scrollHeight: col.scrollHeight, totalCount: entriesWithKnownSize().length,
+    }) ?? committed : committed;
   }
 
   function publishFeedScroll(top, kind) {
@@ -729,7 +715,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // error the viewport-middle pick hops to the wrong card
     batch(() => {
       if (validScrollContext(scheduled) && !suppressSettleCurrent()) {
-        actions.current.settleFromRange(vz.getVirtualItems(), col.scrollTop, col.clientHeight);
+        actions.current.settleFromRange(vz.getVirtualItems(), col.scrollTop, col.clientHeight, col.scrollHeight);
       }
       feedSettleTimer = 0;
       pendingFeedSettle = null;
@@ -2480,18 +2466,19 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       assign(next, options) { batch(() => { retireFeedScroll(); assignCurrent(next, options); }); },
       pop() { return batch(() => { retireFeedScroll(); return popCurrent(); }); },
       mirror: mirrorCurrentHash,
-      // scrolling IS browsing: once the scroll SETTLES, the last card whose
-      // top crossed the feed's vertical midpoint becomes current (debounced
-      // by the caller — a fast scroll must not spend a render per frame).
+      // Scrolling is browsing: once the scroll settles, commit the physical
+      // edge card or the last card whose top crossed the feed's midpoint.
       // items: the virtualizer's visible range — [{ index, start, size }] in
       // scroll order, where index is a KNOWN-LIST position (the virtualizer's
       // index space) — mapped through entriesWithKnownSize, never view
       // (they only coincide when every entry's size is known). Viewport
       // geometry comes from the seamed scroll element. Index math, never
       // the DOM.
-      settleFromRange(items, viewportTop, clientHeight) {
+      settleFromRange(items, viewportTop, clientHeight, scrollHeight) {
         if (st.diff.open) return;
-        const id = feedTargetEntryId(items, viewportTop, clientHeight);
+        const id = selectFeedTarget(items, viewportTop, clientHeight, {
+          entryAt: feedEntryAt, scrollHeight, totalCount: entriesWithKnownSize().length,
+        });
         const entry = id == null ? null : st.images[imageIdxById().get(id)];
         if (!entry || entry.filename === current()?.image) return;
         assignCurrent({ remote: host(), image: entry.filename });

@@ -17,14 +17,14 @@ export function cardState(judgment, current = false, { surface = "card", unseen 
   const archive = surface === "rail" && kind === "archive";
   const active = Object.fromEntries(treatments.map((t) => [t.name, judgment?.[t.field] === t.value]));
   const treatment = treatments.find((t) => active[t.name]);
-  const color = archive ? "var(--foreground-bright)" : treatment?.color ?? (current ? "var(--foreground-bright)"
+  const color = treatment?.color ?? (archive || current ? "var(--foreground-bright)"
     : surface === "rail" ? "var(--foreground-dim)" : "var(--focused-background)");
   return {
     current,
     unseen: surface === 'rail' && unseen,
     archive,
     active,
-    treatment: archive ? "archive" : treatment?.name ?? (current ? "current" : "none"),
+    treatment: treatment?.name ?? (archive ? "archive" : current ? "current" : "none"),
     style: {
       "--card-color": color,
       "--card-glow-color": current ? color : "var(--focused-background)",

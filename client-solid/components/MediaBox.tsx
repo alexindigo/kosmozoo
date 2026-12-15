@@ -20,6 +20,7 @@ export function MediaBox(props) {
   const [duration, setDuration] = createSignal(0), [muted, setMuted] = createSignal(false), [loop, setLoop] = createSignal(false);
   const [surface, setSurface] = createSignal(null);
   const [audioFace, setAudioFace] = createSignal(null);
+  const [archiveFace, setArchiveFace] = createSignal(null);
   const [allocation, setAllocation] = createSignal({ width: 0, height: 0 });
   const [natural, setNatural] = createSignal(null);
   const [stillAttempt, setStillAttempt] = createSignal({ state: "idle" });
@@ -124,10 +125,19 @@ export function MediaBox(props) {
   }));
   createEffect(() => props.onPhase?.(phase()));
   createEffect(() => {
-    const native=surface(), element=props.kind==='audio'?audioFace():native, resource=source(), state=phase(), register=props.registerExposure;
+    const register = props.registerExposure;
     // Display geometry/zoom and presentation changes reissue the mechanical
     // observation, not a read acknowledgment. Native load lifetime stays intact.
     geometry(); transform(); props.active;
+    if (archive()) {
+      const element = archiveFace(), resource = props.identity ?? props.alt;
+      if (!element || !box || !register || resource == null) return;
+      onCleanup(register({ element, clip: box, resource,
+        valid: () => archive() && archiveFace() === element,
+        ready: () => props.active !== false }));
+      return;
+    }
+    const native=surface(), element=props.kind==='audio'?audioFace():native, resource=source(), state=phase();
     if(!element||!box||!register||resource==null)return;
     const retire=register({element,clip:box,resource,
       valid:()=>source()===resource&&surface()===native&&native.getAttribute('src')===resource,
@@ -190,7 +200,7 @@ export function MediaBox(props) {
     class={`media-box ${props.workbench ? "media-stage" : "imgwrap"} ic-${phase()}`}
     data-kind={props.kind ?? "image"} style={!props.workbench ? { height: `${geometry().height}px` } : undefined} onClick={props.still || archive() ? undefined : click}>
     <Show when={archive()} fallback={nativeDisplay()}>
-      <div class="media-archive-face" onClick={props.onSelect}>
+      <div class="media-archive-face" ref={setArchiveFace} onClick={props.onSelect}>
         <ArchiveLabel name={props.alt} summary={props.archiveSummary} />
       </div>
     </Show>
