@@ -30,7 +30,7 @@ COPY dev/check-release-version.sh dev/qualify-image.sh dev/qualification-result.
 COPY Dockerfile .dockerignore VERSION LICENSE LICENSE.GPL ./
 COPY .github/workflows/ci.yml .github/workflows/docker.yml .github/workflows/
 COPY packaging/linux/render-resources.mjs packaging/linux/PUBLICATION.md packaging/linux/LICENSING.md packaging/linux/
-COPY packaging/linux/resources/kosmozoo-engine.service.in packaging/linux/resources/kosmozoo.desktop.in packaging/linux/resources/THIRD_PARTY_NOTICES.txt packaging/linux/resources/NOTICE-SOURCES.json packaging/linux/resources/
+COPY packaging/linux/resources/kosmozoo-engine.service.in packaging/linux/resources/kosmozoo.desktop.in packaging/linux/resources/THIRD_PARTY_NOTICES.txt packaging/linux/resources/NOTICE-SOURCES.json packaging/linux/resources/provenance.json packaging/linux/resources/
 COPY docs/executable.md docs/executable.md
 COPY tests/ tests/
 COPY plugins/ plugins/

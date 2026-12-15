@@ -229,4 +229,8 @@ Deno.test("image qualification: workflows qualify before login/publication and r
   assert(dockerfile.includes("deno test --frozen --cached-only --allow-all tests/t_*.mjs"));
   assert(dockerfile.indexOf("build.mjs \\") < dockerfile.indexOf("deno test"));
   assert(dockerfile.indexOf("deno test") < dockerfile.indexOf("FROM system AS runtime"));
+  const builderBeforeTests = dockerfile.slice(dockerfile.indexOf("FROM system AS builder\n"), dockerfile.indexOf("deno test"));
+  assert(builderBeforeTests.split("\n").some(line => line.startsWith("COPY ") &&
+    line.trim().split(/\s+/).slice(1, -1).includes("packaging/linux/resources/provenance.json")),
+    "The Docker builder must copy packaging/linux/resources/provenance.json before deno test");
 });
