@@ -37,30 +37,41 @@ function outputNames(outputs) {
   return names;
 }
 
-export function makeGenerationTimes() {
+export function makeGenerationTimes({ maxPrompts = 2000 } = {}) {
   const prompts = new Map(), outputs = new Map();
+
+  function removeProducer(name, id) {
+    const { producers } = outputs.get(name);
+    producers.delete(id);
+    if (!producers.size) outputs.delete(name);
+  }
+
   return {
     observe(history) {
       for (const [id, entry] of Object.entries(history)) {
         if (!object(entry)) continue;
-        // Replace this prompt's own evidence, retaining distinct producers so an
-        // ambiguous reused output name can never silently pick a newest job.
-        for (const name of prompts.get(id) ?? []) {
-          const producers = outputs.get(name);
-          producers.delete(id);
-          if (!producers.size) outputs.delete(name);
-        }
         const names = outputNames(entry.outputs), ms = executionTime(id, entry.status);
+        for (const name of prompts.get(id) ?? []) {
+          if (!names.has(name)) removeProducer(name, id);
+        }
         prompts.set(id, names);
         for (const name of names) {
-          if (!outputs.has(name)) outputs.set(name, new Map());
-          outputs.get(name).set(id, ms);
+          if (!outputs.has(name)) outputs.set(name, { producers: new Map(), ambiguous: false });
+          const output = outputs.get(name);
+          output.producers.set(id, ms);
+          // A surviving producer cannot become unambiguous by eviction.
+          if (output.producers.size > 1) output.ambiguous = true;
+        }
+        if (prompts.size > maxPrompts) {
+          const [oldest, oldNames] = prompts.entries().next().value;
+          for (const name of oldNames) removeProducer(name, oldest);
+          prompts.delete(oldest);
         }
       }
     },
     read(name) {
-      const producers = outputs.get(name);
-      return producers?.size === 1 ? producers.values().next().value : null;
+      const output = outputs.get(name);
+      return output && !output.ambiguous ? output.producers.values().next().value : null;
     },
     clear() { prompts.clear(); outputs.clear(); },
   };

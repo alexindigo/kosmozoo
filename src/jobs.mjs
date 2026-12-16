@@ -4,6 +4,15 @@ import { isFolderHost } from "./backings/index.mjs";
 import { bounded } from "./backings/inventory.mjs";
 import { WorkflowProgress, ProgressConnection } from "./workflow-progress.mjs";
 
+const STARTUP_HISTORY_LIMIT = 64;
+const MAX_HISTORY_WINDOW = 256;
+const MAX_SEEN_TERMINAL_IDS = 2000;
+
+function rememberBounded(set, value, maxSize) {
+  set.add(value);
+  if (set.size > maxSize) set.delete(set.values().next().value);
+}
+
 const clean = (text) => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 
 export function operationProgress(text, changedFrom = 0) {
@@ -94,8 +103,11 @@ const emptySnapshot = (epoch) => ({
 export class Jobs {
   #listeners = new Set();
   constructor({ hosts, client, onFinish = () => {}, clock = Date.now,
-    setTimer = setTimeout, clearTimer = clearTimeout, epoch = () => crypto.randomUUID() }) {
-    Object.assign(this, { hosts, client, onFinish, clock, setTimer, clearTimer, epoch });
+    setTimer = setTimeout, clearTimer = clearTimeout, epoch = () => crypto.randomUUID(),
+    startupHistoryLimit = STARTUP_HISTORY_LIMIT, maxHistoryWindow = MAX_HISTORY_WINDOW,
+    maxSeenIds = MAX_SEEN_TERMINAL_IDS }) {
+    Object.assign(this, { hosts, client, onFinish, clock, setTimer, clearTimer, epoch,
+      startupHistoryLimit, maxHistoryWindow, maxSeenIds });
     this.monitors = new Map();
     this.running = false;
     this.reconcile();
@@ -246,14 +258,14 @@ export class Jobs {
       if (!entry.terminal) return;
       monitor.tracked.delete(entry.id);
       if (monitor.seen.has(entry.id)) return;
-      monitor.seen.add(entry.id);
+      rememberBounded(monitor.seen, entry.id, this.maxSeenIds);
       if (!baseline) { s.terminalRevision++; notifications++; }
     };
     try {
       // Retained history baseline precedes queue discovery, so startup cannot
       // replay old outputs as new finishes.
       if (!monitor.baseline) {
-        const history = await client.history(options);
+        const history = await client.history({ ...options, maxItems: this.startupHistoryLimit });
         if (!alive()) return;
         for (const entry of history) terminal(entry, true);
         monitor.boundary = history.filter((e) => e.terminal).at(-1)?.id ?? null;
@@ -264,12 +276,13 @@ export class Jobs {
       for (const id of [...queue.running, ...queue.pending]) {
         if (!monitor.seen.has(id)) monitor.tracked.add(id);
       }
-      let limit = 64, history;
+      let limit = Math.min(STARTUP_HISTORY_LIMIT, this.maxHistoryWindow), history;
       while (true) {
         history = await client.history({ ...options, maxItems: limit });
         if (!alive()) return;
-        if ((monitor.boundary && history.some((e) => e.id === monitor.boundary)) || history.length < limit) break;
-        limit *= 2;
+        if ((monitor.boundary && history.some((e) => e.id === monitor.boundary)) ||
+            history.length < limit || limit >= this.maxHistoryWindow) break;
+        limit = Math.min(limit * 2, this.maxHistoryWindow);
       }
       const gap = !!monitor.boundary && !history.some((e) => e.id === monitor.boundary);
       if (gap && !s.historyGap) { s.resyncRevision++; notifications++; }

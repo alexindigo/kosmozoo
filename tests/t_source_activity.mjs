@@ -59,10 +59,10 @@ Deno.test("activity: history expands beyond latest 64 to previous completion bou
   const r = rig(), d = r.data["one:8188"];
   d.history = [done("boundary")];
   await r.jobs.tick();
-  d.history.push(...Array.from({ length: 270 }, (_, i) => done(`new-${i}`)));
+  d.history.push(...Array.from({ length: 200 }, (_, i) => done(`new-${i}`)));
   await r.jobs.tick();
-  assertEquals(r.jobs.snapshot("a").terminalRevision, 270);
-  assertEquals(r.calls.filter((c) => c.address === "one:8188" && c.method === "history").slice(-4).map((c) => c.options.maxItems), [64, 128, 256, 512]);
+  assertEquals(r.jobs.snapshot("a").terminalRevision, 200);
+  assertEquals(r.calls.filter((c) => c.address === "one:8188" && c.method === "history").slice(-3).map((c) => c.options.maxItems), [64, 128, 256]);
   assertEquals(r.jobs.snapshot("a").historyGap, false);
   await r.jobs.stop();
 });
@@ -70,9 +70,10 @@ Deno.test("activity: history expands beyond latest 64 to previous completion bou
 Deno.test("activity: an empty startup history still reconciles every finish in a burst larger than the first window", async () => {
   const r = rig(), d = r.data["one:8188"];
   await r.jobs.tick();
-  d.history = Array.from({ length: 270 }, (_, i) => done(`first-${i}`));
+  d.history = Array.from({ length: 200 }, (_, i) => done(`first-${i}`));
   await r.jobs.tick();
-  assertEquals(r.jobs.snapshot("a").terminalRevision, 270);
+  assertEquals(r.jobs.snapshot("a").terminalRevision, 200);
+  assertEquals(r.calls.filter((c) => c.address === "one:8188" && c.method === "history").slice(-3).map((c) => c.options.maxItems), [64, 128, 256]);
   assertEquals(r.jobs.snapshot("a").historyGap, false);
   await r.jobs.stop();
 });
