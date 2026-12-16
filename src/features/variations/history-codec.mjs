@@ -40,6 +40,17 @@ function dataTree(value, seen = new Set(), path = "recipe") {
   }
   seen.delete(value);
 }
+
+export function compactHistoryMetadata(domain, metadata) {
+  const compact = cloneJsonValue(metadata);
+  if (compact && typeof compact === "object" && (domain === "images" || Array.isArray(compact.files))) {
+    delete compact.files;
+    delete compact.schema?.options;
+    delete compact.contract?.choices?.values;
+  }
+  return compact;
+}
+
 export function encodeHistoryRecipe(snapshot, runId) {
   if (!historyId(runId)) throw problemError(variationProblem("history-id", { runId, operation: "encode" }));
   dataTree(snapshot);
@@ -76,7 +87,7 @@ export function encodeHistoryRecipe(snapshot, runId) {
           return [name, definition.type === "image-set" ? imageSet(value, path) : cloneJsonValue(value)];
         }));
       };
-      return [id, { metadata: cloneJsonValue(entry.metadata), values: project(entry.values, "values"), baseline: project(entry.baseline, "baseline"), touched: cloneJsonValue(entry.touched) }];
+      return [id, { metadata: compactHistoryMetadata(domain, entry.metadata), values: project(entry.values, "values"), baseline: project(entry.baseline, "baseline"), touched: cloneJsonValue(entry.touched) }];
     }))];
   }));
   return { format: HISTORY_FORMAT, recipe: freezeRecipe(recipe), resources: freezeRecipe(resources), files };

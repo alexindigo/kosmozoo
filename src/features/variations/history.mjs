@@ -5,7 +5,7 @@ import { imageDims } from "../../extractor.mjs";
 import { validEntryName } from "../../backings/index.mjs";
 import { validOrigin, sameOrigin, sourceOrigin, validContext } from "../../source-origin.mjs";
 import { cloneJsonValue, parseExactJson, stringifyExactJson, resourceReference, parameterCurrent } from "../../parameters.mjs";
-import { historyId, decodeHistoryRecipe } from "./history-codec.mjs";
+import { historyId, decodeHistoryRecipe, compactHistoryMetadata } from "./history-codec.mjs";
 import { imageIdentity, snapshotDraft, validImageSet, pexelsFileName } from "./recipe-model.mjs";
 import { admitResourceTransfer } from "./compile.mjs";
 import { parameterIndex } from "./shared.mjs";
@@ -386,7 +386,13 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
       for (const key of Object.keys(body)) if (!["runId", "format", "cohortMode", "targets", "recipe", "resources", "destination", "inputScaling"].includes(key)) throw reject("history-request", { runId: body.runId, field: key, detail: "Unknown history capture field" });
       const inputScaling = captureInputScaling(body.inputScaling);
       if (body.destination !== undefined && (!validOrigin(body.destination) || body.destination.kind !== "comfy")) throw reject("destination-invalid", { destination: body.destination?.source });
-      const recipe = decodeHistoryRecipe({ format: 1, recipe: body.recipe });
+      const decoded = decodeHistoryRecipe({ format: 1, recipe: body.recipe });
+      // Normalize older clients' capture payloads before Store hashes the recipe.
+      const recipe = Object.fromEntries(Object.entries(decoded).map(([domain, rows]) => [
+        domain, Object.fromEntries(Object.entries(rows).map(([id, entry]) => [
+          id, { ...entry, metadata: compactHistoryMetadata(domain, entry.metadata) },
+        ])),
+      ]));
       const resources = cloneJsonValue(body.resources), ids = new Set();
       for (const r of resources) {
         if (!/^image-\d+$/.test(r.id) || ids.has(r.id) || !["upload", "input", "reference", "pexels", "server-path", "archive"].includes(r.kind) || typeof r.name !== "string" || !r.name) throw reject("history-request", { runId: body.runId, field: r.name ?? r.id, detail: `Invalid saved resource descriptor (ID ${r.id}${ids.has(r.id) ? " is duplicated" : ""}, kind ${r.kind})` });
