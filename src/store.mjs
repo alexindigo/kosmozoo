@@ -11,6 +11,7 @@
 // onto the three tables.
 
 import { Database } from "@db/sqlite";
+import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import { copyFile, readFile, rename } from "node:fs/promises";
 import { CorruptStateError } from "./state.mjs";
@@ -22,9 +23,11 @@ import { RUN_LOG_LAYOUT, runLogRecipeHash, runLogTargetDigest, runLogTargetMatch
 import { decodeLegacySnapshot, legacyAdmission, LegacyConversionError, legacyCheckProvenance, legacyEffectAddress,
   legacyJson, legacyObject, legacySealedTarget, legacyTargetRef, legacyTargetResource, requireLegacy,
   validLegacyOrigin } from "./features/variations/legacy-snapshot.mjs";
+import { matchesParameterCondition, normalizeFilter } from "../client/js/feed-filter-model.mjs";
 
 const SCHEMA_VERSION = 15;
 const CORE_JUDGMENT_FIELDS = new Set(["vote", "favorite", "bookmark", "notes"]);
+const MAX_META_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 // @db/sqlite int64 reads already return Number for safe INTEGERs. Keep the
 // Store's number-only contract for every row/tuple, including migration reads;
@@ -41,14 +44,41 @@ function numericRow(row) {
 }
 
 function prepare(db, sql, { rawJson = false } = {}) {
-  const statement = db.prepare(sql);
-  if (rawJson) statement.disableParseJson();
+  function openStatement() {
+    const statement = db.prepare(sql);
+    if (rawJson) statement.disableParseJson();
+    return statement;
+  }
+  const statement = openStatement();
   return {
     run: (...args) => statement.run(...args),
     get: (...args) => numericRow(statement.get(...args)),
     all: (...args) => statement.all(...args).map(numericRow),
     value: (...args) => numericRow(statement.value(...args)),
+    *iterate(...params) {
+      // The driver only resets iter() when exhausted. An iteration-local
+      // statement releases the read snapshot even when the caller stops early.
+      const cursor = openStatement();
+      try {
+        for (const row of cursor.iter(...params)) yield numericRow(row);
+      } finally {
+        cursor.finalize();
+      }
+    },
   };
+}
+
+function decodeStoredMetadata(raw) {
+  try { return JSON.parse(raw); } catch { return undefined; }
+}
+
+function collectMetadataItem(items, row, remaining) {
+  remaining -= Buffer.byteLength(row.meta);
+  if (remaining >= 0) {
+    const meta = decodeStoredMetadata(row.meta);
+    if (meta !== undefined) Object.defineProperty(items, row.name, { value: meta, enumerable: true });
+  }
+  return remaining;
 }
 
 const MIGRATIONS = [
@@ -540,6 +570,17 @@ const STATEMENTS = {
        c.bytes, c.meta
      FROM entry e LEFT JOIN content c ON c.hash = e.hash
      WHERE e.collection = ? AND e.kind = ?`,
+  entriesForReconcile: `SELECT name, hash, stamp, output_revision, state FROM entry WHERE collection = ? AND kind = ?`,
+  entriesForListing: `SELECT e.name, e.hash, e.stamp, e.output_revision, e.state, e.hidden, e.vote, e.favorite, e.bookmark, e.notes, e.plugin_fields,
+       COALESCE(c.width, e.width) AS width, COALESCE(c.height, e.height) AS height, c.bytes,
+       CASE WHEN c.meta IS NOT NULL THEN 1 ELSE 0 END AS has_meta,
+       CASE WHEN lower(e.name) LIKE '%.zip' THEN c.meta ELSE NULL END AS meta
+     FROM entry e LEFT JOIN content c ON c.hash = e.hash
+     WHERE e.collection = ? AND e.kind = ?`,
+  parameterMatches: `SELECT e.name, e.hash, c.meta
+     FROM entry e LEFT JOIN content c ON c.hash = e.hash
+     WHERE e.collection = ? AND e.kind = 'output' AND e.state <> 'gone' AND e.hidden IS NOT 1
+       AND (e.hash IS NULL OR c.meta IS NOT NULL)`,
   entryInsertSeen: "INSERT OR IGNORE INTO entry (collection, name, kind, state, first_seen, last_seen) VALUES (?, ?, 'output', 'seen', ?, ?)",
   entryGone: "UPDATE entry SET state = 'gone', last_seen = ? WHERE collection = ? AND name = ? AND kind = 'output'",
   entryHide: "UPDATE entry SET hidden = 1, last_seen = ? WHERE collection = ? AND name = ? AND kind = 'output'",
@@ -636,9 +677,11 @@ export class Store {
   // cursors receive a full snapshot; no delivery history enters the schema.
   #metaFloor = 0;
   #metaChanges = new Map();
+  #maxMetaResponseBytes;
 
-  static async open(stateDir, { settings, feedbackPath } = {}) {
+  static async open(stateDir, { settings, feedbackPath, maxMetaResponseBytes = MAX_META_RESPONSE_BYTES } = {}) {
     const s = new Store();
+    s.#maxMetaResponseBytes = maxMetaResponseBytes;
     const dbPath = join(stateDir, "metadata.db");
     s.#db = new Database(dbPath, { int64: true });
     try {
@@ -1435,16 +1478,24 @@ export class Store {
     const v = this.metaVersion;
     if (since !== null && Number(since) === v) return { v, changed: false };
     const cursor = since === null || since === "" ? NaN : Number(since);
+    const items = {};
+    let remaining = this.#maxMetaResponseBytes;
     if (!Number.isSafeInteger(cursor) || cursor < this.#metaFloor || cursor > v) {
-      return { v, changed: true, items: this.metaForHost(host), dims: this.dimsForHost(host) };
+      for (const row of this.#q.metaForHost.iterate(host)) {
+        remaining = collectMetadataItem(items, row, remaining);
+        if (remaining < 0) break;
+      }
+      const dims = this.dimsForHost(host);
+      return remaining < 0 ? { v, changed: true, reset: true, items: {}, dims } : { v, changed: true, items, dims };
     }
-    const items = {}, dims = {};
+    const dims = {};
     for (const change of this.#metaChanges.values()) {
       if (change.collection !== host || Math.max(change.meta, change.dims) <= cursor) continue;
       const row = this.entryJoined(host, change.name);
       if (!row) continue;
       if (change.meta > cursor && row.meta !== null) {
-        try { items[row.name] = JSON.parse(row.meta); } catch { /* corrupt row skipped */ }
+        remaining = collectMetadataItem(items, row, remaining);
+        if (remaining < 0) return { v, changed: true, reset: true, items: {}, dims: this.dimsForHost(host) };
       }
       if (change.dims > cursor && row.width != null && row.height != null) {
         dims[row.name] = { width: row.width, height: row.height };
@@ -1705,6 +1756,25 @@ export class Store {
     return this.#q.entriesForCollection.all(collection, kind);
   }
 
+  entriesForReconcile(collection, kind = "output") {
+    return this.#q.entriesForReconcile.all(collection, kind);
+  }
+
+  entriesForListing(collection, kind = "output") {
+    return this.#q.entriesForListing.all(collection, kind);
+  }
+
+  parameterMatches(collection, condition) {
+    const filter = normalizeFilter(condition);
+    const names = [];
+    let pending = 0;
+    for (const row of this.#q.parameterMatches.iterate(collection)) {
+      if (row.hash === null) pending++;
+      else if (matchesParameterCondition(decodeStoredMetadata(row.meta), filter)) names.push(row.name);
+    }
+    return { names, pending };
+  }
+
   // --- metadata (sqlite-backed, re-derivable) ----------------------------
 
   // extraction state for one image: pending (not walked yet) vs done — done
@@ -1726,14 +1796,6 @@ export class Store {
     this.#q.metaPut.run(hash, meta ? JSON.stringify(meta) : null, hasWorkflow ? 1 : 0, ext, Date.now(),
       graph ? stringifyExactJson(graph) : null);
     this.#bumpMeta(host, filename, hash, { meta: true, dims: false });
-  }
-
-  metaForHost(host) {
-    const out = {};
-    for (const row of this.#q.metaForHost.all(host)) {
-      try { out[row.name] = JSON.parse(row.meta); } catch { /* skip corrupt */ }
-    }
-    return out;
   }
 
   metaFresh(host, minExt) {

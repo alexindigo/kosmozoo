@@ -363,7 +363,10 @@ Deno.test("listing envelope: its metadata version continues the delta stream wit
     await rig.store.metaPut("local", "a.png", { seed: 1 }, { ext: 1 });
     const listing = await get("/api/collections/local/entries?inventory=1");
     assertEquals(listing.metaVersion, rig.store.metaVersion);
-    assertEquals(listing.entries.find(entry => entry.name === "a.png").meta, { seed: 1 });
+    const listed = listing.entries.find(entry => entry.name === "a.png");
+    assertEquals([listed.meta, listed.hasMeta], [null, true], "pre-listing graphs are omitted from inventory");
+    const legacy = await get("/api/collections/local/entries");
+    assertEquals(legacy.find(entry => entry.name === "a.png").meta, { seed: 1 });
     assertEquals(await get(`/api/collections/local/meta?since=${listing.metaVersion}`), { v: listing.metaVersion, changed: false, pending: 0 });
     await rig.store.ingestFile("local", "b.png", "bb".repeat(32), 1);
     await rig.store.metaPut("local", "b.png", { seed: 2 }, { ext: 1 });

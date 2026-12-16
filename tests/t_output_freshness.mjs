@@ -224,7 +224,8 @@ Deno.test("failed verification withholds replacement facts, without losing the o
       assertEquals(row.hash, original.hash);
       assertEquals(row.judgment, { vote: "down" });
       assertEquals(row.outputRevision, revision);
-      const { arrivalSeq: _arrivalSeq, ...facts } = row;
+      const { arrivalSeq: _arrivalSeq, hasMeta, ...facts } = row;
+      assertEquals(hasMeta, original.meta !== null);
       assertEquals(await get(`/${name}`), facts);
       const catalogue = await get(`?catalogue=images-v1&origin=${encodeURIComponent(JSON.stringify(listing.origin))}`);
       assertEquals(catalogue.files.map(row => [row.name, row.hash, row.judgment]), listing.entries.map(row => [row.name, row.hash, row.judgment]));

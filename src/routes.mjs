@@ -127,7 +127,7 @@ export function makeRouter(ctx) {
   // One joined row (entry ⟕ content, judgment columns included) → the wire
   // shape. No further queries: the listing maps rows from ONE statement, and
   // a name with no row is a fresh entry (state 'seen').
-  const entryShape = (name, row = null, observation = null) => {
+  const entryShape = (name, row = null, observation = null, skinny = false) => {
     const r = row;
     // Unverified source facts may not describe the old hash/feedback pair.
     const matched = !r?.hash || !observation?.stamp || observation.stamp === r.stamp;
@@ -149,6 +149,7 @@ export function makeRouter(ctx) {
       outputRevision: r?.output_revision ?? 0,
       state: r?.state ?? "seen",
       meta,
+      ...(skinny ? { hasMeta: !!r?.has_meta } : {}),
       extracted: r?.hash != null,
       judgment,
       // dims: content (ingested) wins; the entry's own columns carry the
@@ -301,12 +302,14 @@ export function makeRouter(ctx) {
     // The rows below reflect every metadata write up to this version: a reader
     // that accepted this listing continues the delta stream from it.
     const metaVersion = ctx.store.metaVersion;
-    const rows = new Map(ctx.store.entriesForCollection(id).map((r) => [r.name, r]));
+    const skinny = url.searchParams.get("inventory") === "1";
+    const recorded = skinny ? ctx.store.entriesForListing(id) : ctx.store.entriesForCollection(id);
+    const rows = new Map(recorded.map((r) => [r.name, r]));
     const visible = list.filter((f) => {
       const r = rows.get(f.name);
       return !r || (r.state !== "gone" && r.hidden !== 1);
     });
-    const entries = visible.map((f) => entryShape(f.name, rows.get(f.name), f));
+    const entries = visible.map((f) => entryShape(f.name, rows.get(f.name), f, skinny));
     // Do not let the candidate's timestamp change the old bytes' feed rank.
     const incompleteChronology = visible.some((f, i) => f.modified && !entries[i].modified);
     if (incompleteChronology) entries.sort(compareInventory);
@@ -314,7 +317,7 @@ export function makeRouter(ctx) {
     const arrivals = ctx.store.arrivals.inventory(id);
     for (const entry of entries) entry.arrivalSeq = arrivals?.sequences[entry.name] ?? null;
     const items = url.searchParams.get('arrivals') === 'items-v1';
-    return Response.json(url.searchParams.get("inventory") === "1"
+    return Response.json(skinny
       ? { revision: inventory.revision, generation: inventory.generation, coverage: inventory.coverage, subfolders: inventory.subfolders,
           folders: inventory.folders, unavailable: inventory.unavailable, skipped: inventory.skipped,
           chronology: incompleteChronology ? { ...inventory.chronology, complete: false } : inventory.chronology, metaVersion,
@@ -585,6 +588,15 @@ export function makeRouter(ctx) {
   });
 
   // --- metadata channel -------------------------------------------------------------
+
+  add("GET", "/api/collections/<id>/parameter-matches", function parameterMatches(_req, { id }, url) {
+    if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
+    return Response.json(ctx.store.parameterMatches(id, {
+      parameter: url.searchParams.get("parameter") ?? "",
+      parameterMode: url.searchParams.get("mode") ?? "present",
+      parameterValue: url.searchParams.get("value") ?? "",
+    }));
+  });
 
   const versionedMetadata = (url, id, result) => {
     if (url.searchParams.get("outputVersions") !== "1") return result;

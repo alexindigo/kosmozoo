@@ -61,7 +61,7 @@ import { entryNames } from "./entry-names.js";
 import { makeWheelArbiter } from "../lib/wheel-arbiter.js";
 import { makeSourceDiscovery, knownCapabilities, enrichCapabilities } from "./source-discovery.js";
 import { observeNativeMagnification } from "../lib/native-magnification.js";
-import { emptyFilter, normalizeFilter, filterConditions, parameterNames } from "/js/feed-filter-model.mjs";
+import { emptyFilter, normalizeFilter, filterConditions, hasParameterCondition, parameterNames, registryParameterNames } from "/js/feed-filter-model.mjs";
 import { isContentHash } from "/shared/content-hash.mjs";
 import { sameOrigin, sourceOrigin } from "/shared/source-origin.mjs";
 import { validItemArrivals } from '/js/api.mjs';
@@ -162,6 +162,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const [nativeViewport, setNativeViewport] = createSignal({ magnified: false, rect: null });
   const nativeMagnification = () => nativeViewport().magnified;
   const [acquisitionRevision, setAcquisitionRevision] = createSignal(0);
+  const [listedMetadata, setListedMetadata] = createSignal(null);
   let sourceSession = null, selectionGeneration = 0, disposed = false;
   const settingsPersistence = makeSettingsPersistence({
     save: (ns, patch) => api.setSettings(ns, patch),
@@ -195,6 +196,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     setSt("metaPending", 0);
     sourceSession = { id, address: hostsView()[id]?.address, source: sourceRecords.get(id), generation: ++selectionGeneration,
       loading: true, requested: 1, completed: 0, refreshTask: null, retryTimer: null, errors: 0 };
+    setListedMetadata(null);
     acquisition.setContext(sourceSession);
     metadata.setContext(sourceSession);
     inlineTargets.clear();
@@ -206,12 +208,44 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const [currentStack, setCurrentStack] = createSignal([]); // trail, oldest first
   const [filter, setFilter] = createSignal(emptyFilter());
   const filterSummary = createMemo(() => filterConditions(filter()).map(c => c.label));
-  const visibilityPredicate = createMemo(() => compileVisibility({ prefs: st.judgmentPrefs, filter: filter() }));
+  const parameterCondition = createMemo(() => {
+    const { parameter, parameterMode, parameterValue } = filter();
+    const condition = { parameter, parameterMode, parameterValue };
+    return hasParameterCondition(condition) ? condition : null;
+  }, null, { equals: (a, b) => a?.parameter === b?.parameter && a?.parameterMode === b?.parameterMode && a?.parameterValue === b?.parameterValue });
+  const parameterQuery = createMemo(() => {
+    const listed = listedMetadata(), condition = parameterCondition();
+    return condition && listed && api.parameterMatches && ownsSession(listed.owner) ? { ...listed, condition } : null;
+  }, null, { equals: (a, b) => a?.owner === b?.owner && a?.condition === b?.condition && a?.version === b?.version });
+  const [parameterReply, setParameterReply] = createSignal(null);
+  const acceptedParameterMatch = createMemo(() => {
+    const query = parameterQuery(), reply = parameterReply();
+    return query && reply?.query.owner === query.owner && reply.query.condition === query.condition ? reply : null;
+  });
+  const emptyMatches = new Set();
+  const visibility = createMemo(previous => {
+    const owner = listedMetadata()?.owner, query = parameterQuery(), reply = acceptedParameterMatch();
+    // A first match reply replaces one same-source projection with another.
+    // Emptying the feed in between would clamp its scroll offset and let
+    // scroll settle select a different entry even when current still matches.
+    if (query && !reply && previous?.owner === owner) return previous;
+    return { owner, predicate: compileVisibility({
+      prefs: st.judgmentPrefs, filter: filter(),
+      parameterMatches: query ? reply?.names ?? emptyMatches : undefined,
+    }) };
+  });
   // Catalogue reads belong to the open menu's reactive lifetime. A closed
   // filter must not walk the inventory on every background metadata landing.
-  const filterParameters = () => parameterNames(st.images);
+  const filterParameters = () => [...new Set([...parameterNames(st.images), ...registryParameterNames(st.nodesRegistry)])].sort();
+  function filterLoading() {
+    if (!parameterCondition()) return 0;
+    const query = parameterQuery(), reply = acceptedParameterMatch();
+    if (query) return reply?.query === query ? reply.pending : Math.max(1, reply?.pending ?? 0);
+    return folderView().filter(i => !st.images[i].meta && !st.images[i].extracted).length;
+  }
   const [selectedFolder, setSelectedFolder] = createSignal("");
   let sourceBrowse, browseRevision = 0, browseTarget = { folder: "", current: undefined, filter: "" };
+  let parameterBrowse = null;
   let sourceSelection;
   const [selectionRevision, setSelectionRevision] = createSignal(0);
   const selectionChanged = () => setSelectionRevision(value => value + 1);
@@ -273,7 +307,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return out;
   });
   const view = createMemo(() => {
-    const matches = visibilityPredicate();
+    const matches = visibility().predicate;
     const out = [];
     for (const i of folderView()) {
       const img = st.images[i];
@@ -380,9 +414,21 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // so the removed entry still has a position in the newest-first feed.
   let lastFeedDirection = 1; // Older until the first actual movement.
   function guardCurrentVisibility(v = view()) {
+    if (st.inventory.loading || sourceSession?.pendingBrowse) return;
+    if (parameterQuery() && !acceptedParameterMatch()) return;
+    if (parameterBrowse) {
+      const { owner, revision, target } = parameterBrowse;
+      parameterBrowse = null;
+      if (ownsSession(owner) && revision === browseRevision) {
+        untrack(() => {
+          restoreBrowse(batch(() => applyBrowseTarget(target)));
+          mirrorCurrentHash();
+        });
+        return;
+      }
+    }
     const c = current();
     if (!c?.image || c.remote !== host()) return;
-    if (st.inventory.loading || sourceSession?.pendingBrowse) return;
     if (!st.images.length) return;
     const idx = findByFile(c.image);
     // Track view/current, not preference or the scrolling direction.
@@ -822,6 +868,37 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // --- shared acquisition and metadata lane -----------------------------------
   const acquisition = makeAcquisition();
   createEffect(() => {
+    const query = parameterQuery();
+    if (!query) {
+      setParameterReply(null);
+      return;
+    }
+    const key = Symbol("parameter-matches"), controller = new AbortController();
+    let retry, delay = 1000;
+    const valid = () => !controller.signal.aborted && parameterQuery() === query && ownsSession(query.owner);
+    async function readParameterMatches() {
+      try {
+        const reply = await acquisition.submit({ key, resourceClass: "control", priority: "foreground", valid,
+          run: ({ priority }) => api.parameterMatches(query.owner.id, query.condition, { priority, signal: controller.signal }) });
+        if (!valid() || reply?.retired) return;
+        if (!Array.isArray(reply?.names) || !Number.isSafeInteger(reply.pending) || reply.pending < 0) {
+          throw new Error("Invalid parameter matches");
+        }
+        setParameterReply({ query, names: new Set(reply.names), pending: reply.pending });
+      } catch {
+        if (!valid()) return;
+        retry = setTimeout(readParameterMatches, delay);
+        delay = Math.min(delay * 2, 8000);
+      }
+    }
+    onCleanup(() => {
+      clearTimeout(retry);
+      controller.abort();
+      acquisition.cancel(key);
+    });
+    untrack(readParameterMatches);
+  });
+  createEffect(() => {
     const active = feedActivity() !== "settled" || resizing();
     untrack(() => acquisition.setGesture(active));
   });
@@ -831,6 +908,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     nodes: options => api.nodes(options), status: options => api.prefetch(options),
     priorityFor: item => item.priority === "background" ? "background" : acquisition.priority(item.id),
     setPending: value => setSt("metaPending", value),
+    setVersion: version => {
+      const listed = listedMetadata();
+      if (listed && listed.version !== version) setListedMetadata({ owner: listed.owner, version });
+    },
     setNodes: registry => setSt("nodesRegistry", registry),
     setStatus: value => setSt("scraper", reconcile(value)),
     // The identities a reply may publish into: every entry, or the named ones.
@@ -851,7 +932,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       if (snapshot.get(name) !== `${image.outputRevision}:${image.hash ?? ""}` ||
           outputRevision != null && outputRevision !== image.outputRevision) return false;
       let graphChanged = false;
-      if (meta && !image.meta) { setSt("images", idx, { meta, extracted: true }); graphChanged = true; }
+      if (meta && !image.meta) { setSt("images", idx, { meta, hasMeta: true, extracted: true }); graphChanged = true; }
       if (dims?.width && dims?.height && !(image.width && image.height)) {
         setSt("images", idx, { width: dims.width, height: dims.height });
       }
@@ -859,14 +940,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     },
     // A shown entry's own record, fenced by the content identity it was read
     // for: a listing that knows different content refuses it.
-    adopt(name, record, owner, identity, recordRevision) {
+    adopt(name, record, owner, identity, recordRevision, refresh) {
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
       if (record.outputRevision != null && record.outputRevision !== image.outputRevision) return false;
       if ((image.hash ?? "") !== identity || image.hash && record.hash && record.hash !== image.hash) return false;
       const patch = {};
-      if (record.meta && !image.meta) patch.meta = record.meta;
+      if (refresh || !image.meta) {
+        if (record.meta || refresh) patch.meta = record.meta ?? null;
+        patch.hasMeta = !!record.meta;
+      }
       if ((record.meta || record.extracted) && !image.extracted) patch.extracted = true;
       if (Object.hasOwn(record, "generationTimeMs")) Object.assign(patch, { generationTimeMs: record.generationTimeMs, generationTimeRevision: recordRevision });
       if (record.width && record.height && !(image.width && image.height)) Object.assign(patch, { width: record.width, height: record.height });
@@ -919,8 +1003,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // Parameter filtering needs metadata for candidates outside the filtered feed.
   // Retain that demand through the same bounded acquisition/metadata owner.
   createEffect(() => {
-    const parameter = filter().parameter, indices = folderView(), loading = st.inventory.loading;
-    if (parameter && !loading) untrack(() => {
+    const condition = parameterCondition(), indices = folderView(), loading = st.inventory.loading;
+    if (condition && !loading) untrack(() => {
       if (ownsSession(sourceSession)) requestBackgroundDimensions(sourceSession, indices.map(i => st.images[i]), "full");
     });
   });
@@ -999,10 +1083,13 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const sameContent = live && outputRevision === live.outputRevision && !(e.hash && live.hash && e.hash !== live.hash);
         if (live && !sameContent) changedContent.push(id);
         const enriched = sameContent ? live : null;
+        const meta = enriched?.meta && enriched.meta !== start?.meta ? enriched.meta : e.meta ?? enriched?.meta ?? null;
         return {
           id, host: name, filename: e.name, outputRevision,
           size: e.size ?? enriched?.size ?? null, hash: e.hash ?? enriched?.hash ?? null, state: e.state,
-          meta: enriched?.meta && enriched.meta !== start?.meta ? enriched.meta : e.meta ?? enriched?.meta ?? null,
+          meta,
+          hasMeta: !!(meta || (enriched && start && enriched.hasMeta !== start.hasMeta
+            ? enriched.hasMeta : e.hasMeta ?? enriched?.hasMeta)),
           extracted: e.extracted || !!enriched?.extracted,
           generationTimeMs: enriched?.generationTimeMs,
           generationTimeRevision: enriched?.generationTimeRevision,
@@ -1025,10 +1112,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       s.inventoryReady = true;
       s.pendingBrowse = false;
+      if (Number.isSafeInteger(inventory.metaVersion) && inventory.metaVersion >= 0 &&
+          (!listedMetadata() || inventory.metaVersion > listedMetadata().version)) {
+        setListedMetadata({ owner: s, version: inventory.metaVersion });
+      }
       setSt("inventory", { revision: inventory.revision, coverage: inventory.coverage,
         folders: inventory.folders, subfolders: inventory.subfolders, skipped: inventory.skipped, loading: false });
       const c = current();
-      if (!c || c.remote === name) idx = applyBrowseTarget(wasReady ? { ...browseTarget, ...liveBrowseTarget() } : browseTarget);
+      if (!c || c.remote === name) {
+        const pending = parameterBrowse?.owner === s && parameterBrowse.revision === browseRevision;
+        idx = applyBrowseTarget(pending ? parameterBrowse.target : wasReady ? { ...browseTarget, ...liveBrowseTarget() } : browseTarget);
+      }
       if (wasReady) setFeedMergeNonce((n) => n + 1);
       s.acceptedArrivalSeq = inventory.arrivals?.sequence ?? null;
       if (floor != null) railArrivals.stage(st.images
@@ -1083,6 +1177,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   function applyBrowseTarget(target) {
     let idx = target.current ? findByFile(target.current) : -1;
     if (target.explicit && idx >= 0 && !inFolder(st.images[idx].filename, selectedFolder())) setSelectedFolder("");
+    if (target.current !== null && parameterQuery() && !acceptedParameterMatch()) {
+      parameterBrowse = { owner: sourceSession, revision: browseRevision, target };
+      assignCurrent(idx >= 0 ? { remote: host(), image: st.images[idx].filename } : null, { intent: false, persist: false });
+      return -1;
+    }
     const visible = view();
     if (target.current === null) idx = -1;
     else if (idx < 0 || !visible.includes(idx)) idx = visible[0] ?? -1;
@@ -1223,7 +1322,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const read = judgments.beginRead(name);
     try {
       const prevIds = new Set(st.images.map((i) => i.id));
-      const before = new Map(st.images.map((i) => [i.id, { meta: i.meta, width: i.width, height: i.height }]));
+      const before = new Map(st.images.map((i) => [i.id, { meta: i.meta, hasMeta: i.hasMeta, width: i.width, height: i.height }]));
       const inventory = inventoryReply(await api.inventory(name), hostsView()[name]?.kind), entries = inventory.entries;
       if (!ownsSession(s)) return false;
       acceptInventory(s, inventory, read, before);
@@ -1998,6 +2097,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     sizes_.dispose();
     players.dispose();
     metadata.dispose();
+    setListedMetadata(null);
     acquisition.dispose();
     clearTimeout(sourceSession?.retryTimer);
     for (const record of sourceRecords.values()) record.freshness.retire();
@@ -3216,7 +3316,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     feedFilter: filter,
     filterSummary,
     filterParameters,
-    filterLoading: () => filter().parameter ? folderView().filter(i => !st.images[i].meta && !st.images[i].extracted).length : 0,
+    filterLoading,
     filterTotal: () => folderView().length,
     hostMenuOpen,
     menuOpen,

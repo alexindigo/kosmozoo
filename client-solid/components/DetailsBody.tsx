@@ -70,7 +70,7 @@ export function DetailsBody() {
     <div class="info-body metabody">
       <Show when={im()} fallback={<div class="info-none">No image selected.</div>}>
         <Show
-          when={im()?.meta || im()?.extracted !== false}
+          when={im()?.meta || (!im()?.hasMeta && im()?.extracted !== false)}
           fallback={<div class="info-none">loading metadata…</div>}
         >
           <Show

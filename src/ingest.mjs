@@ -378,7 +378,7 @@ export class Ingest {
   // One bounded reconciliation pass per accepted inventory candidate. Stamps
   // are already present; never stat unchanged entries or wait for extraction.
   async reconcileInventory(token, snapshot, current) {
-    const recorded = new Map(this.#store.entriesForCollection(token.id).map(row => [row.name, row]));
+    const recorded = new Map(this.#store.entriesForReconcile(token.id).map(row => [row.name, row]));
     const changed = snapshot.items.filter(({ name, stamp }) => {
       const row = recorded.get(name);
       return stamp && row?.hash && stamp !== row.stamp && row.state !== "gone";

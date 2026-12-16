@@ -74,10 +74,11 @@ Deno.test("picker feeds API: opt-in images-v1 preserves legacy shapes and fences
   let current = origin, reads = 0, gate = null;
   const files = ["nested/a.png", "down.png", "movie.mp4", "sound.wav", "hidden.png", "gone.png"].map(name => ({ name, size: 1 }));
   const inventory = Object.assign(async () => { reads++; if (gate) await gate.promise; return { items: files }; }, { capture: () => current, isCurrent: token => token === current });
+  const recorded = () => [{ name: "hidden.png", hidden: 1 }, { name: "gone.png", state: "gone" }, { name: "down.png", vote: "down" }];
   const router = makeRouter({ hosts: { c: origin.address }, inventory,
     sourceActivity: { source: () => ({ ...current, sourceVersion: { epoch: "e", incarnation: current.incarnation } }) },
     backings: { backingFor: () => ({ list: async () => { reads++; if (gate) await gate.promise; return files; } }) },
-    store: { entriesForCollection: () => [{ name: "hidden.png", hidden: 1 }, { name: "gone.png", state: "gone" }, { name: "down.png", vote: "down" }], arrivals: { inventory: () => null } } });
+    store: { entriesForCollection: recorded, entriesForListing: recorded, arrivals: { inventory: () => null } } });
   const get = (query, expected = origin) => router.handle(new Request(`http://x/api/collections/c/entries?${query}`, { headers: expected ? { "X-Kosmozoo-Origin": JSON.stringify(expected) } : {} }));
   for (const kind of ["input", "output"]) {
     const response = await get(`kind=${kind}&catalogue=images-v1`); assertEquals(response.status, 200);

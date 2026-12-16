@@ -83,6 +83,10 @@ export const api = {
   nodes: (options) => req("GET", "/api/nodes", undefined, options),
   setPrefetch: (kv) => req("POST", "/api/prefetch", kv),
   meta: (collection, since, options) => req("GET", `/api/collections/${enc(collection)}/meta?since=${since}&outputVersions=1`, undefined, options),
+  parameterMatches: (collection, { parameter, parameterMode, parameterValue }, options) => {
+    const query = new URLSearchParams({ parameter, mode: parameterMode, value: parameterValue });
+    return req("GET", `/api/collections/${enc(collection)}/parameter-matches?${query}`, undefined, options);
+  },
   want: (collection, files, options = {}) => req("POST", `/api/collections/${enc(collection)}/want?outputVersions=1`, { files, ...options }, options),
   // one shown entry's record: {name, hash, extracted, meta, width, height}
   entryMeta: (collection, name, options) => req("GET", `${entryUrl(collection, name)}/meta`, undefined, options),
