@@ -6,12 +6,16 @@ const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { E2E_ENGINE: engine, E2E_FAKE: fake, E2E_EVIDENCE: evidence } = process.env;
 const sizes = [[1440, 900], [600, 800]];
 const filename = 'reference-workflow-with-a-long-filename-for-the-recorded-values-and-run-rejection-regression_00001_.png';
-const recordedFile = 'reference-workflow-with-a-recorded-device_00001_.png';
+const conflictFile = 'reference-workflow-with-an-invalid-device_00001_.png';
+const recordedFile = 'reference-workflow-with-a-recorded-gain_00001_.png';
 const graph = {
-  9: { class_type: 'Text', inputs: { value: 'Mountain observatory at dusk' } },
-  42: { class_type: 'CLIPLoader', inputs: { device: 'cuda' } },
+  9: { class_type: 'Text', inputs: { value: 'Mountain observatory at dusk', gain: 1, clip: ['42', 0] } },
+  42: { class_type: 'CLIPLoader', inputs: { device: 'cpu' } },
   66: { class_type: 'SaveImage', inputs: { filename_prefix: 'reference', images: ['9', 0] } },
 };
+const autoResolve = '.vz-auto-resolve';
+const deviceConflict = '[data-catalogue-id="42.device"].vz-conflict';
+const devicePick = '[data-enum-id="42.device"] .vz-enum-picked .vz-enum-opt-name';
 const heading = 'Run rejected: 1 of 1 jobs sent';
 const reason = 'Controlled sibling rejection';
 
@@ -19,12 +23,13 @@ async function publish() {
   const response = await fetch(`${fake}/__test/activity`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10000),
     body: JSON.stringify({ captureEnqueue: true, enqueueGate: { after: 1, reject: 1 }, objectInfo: {
-      Text: { input: { required: { value: ['STRING', { multiline: true }] } } },
-      CLIPLoader: { input: { required: { device: [['default', 'cpu']] } } },
+      Text: { input: { required: { value: ['STRING', { multiline: true }], gain: ['FLOAT', { max: 1 }], clip: ['CLIP'] } } },
+      CLIPLoader: { input: { optional: { device: [['default', 'cpu'], { advanced: true }] } }, output: ['CLIP'] },
       SaveImage: { output_node: true, input: {} },
     }, publish: [
-      { name: recordedFile, fixture: 'flux-basic.png', graph, mtime: 2000000001 },
-      { name: filename, fixture: 'flux-basic.png', graph: { ...graph, 42: { ...graph[42], inputs: { device: 'cpu' } } }, mtime: 2000000002 },
+      { name: conflictFile, fixture: 'flux-basic.png', graph: { ...graph, 42: { ...graph[42], inputs: { device: 'cuda' } } }, mtime: 2000000000 },
+      { name: recordedFile, fixture: 'flux-basic.png', graph: { ...graph, 9: { ...graph[9], inputs: { ...graph[9].inputs, gain: 2 } } }, mtime: 2000000001 },
+      { name: filename, fixture: 'flux-basic.png', graph, mtime: 2000000002 },
     ] }),
   });
   assert(response.ok, `publish source: ${response.status}`);
@@ -44,7 +49,25 @@ async function openAndEdit(page, name) {
   await page.evaluate(`(async () => ${store}.handles.invoke('variations.open', { ids: [${JSON.stringify(`fake:${name}`)}] }))()`);
   await addParameter(page, '9.value');
   await type(page, '[data-text-id="9.value"] .vz-text-values', 'Mountain observatory under the northern lights');
-  await settledCount(page, 1, { and: '!document.querySelector(".vz-run")?.disabled' });
+}
+
+async function readyToRun(page, and = 'true') {
+  await settledCount(page, 1, { and: `document.querySelector('.vz-run:enabled') && (${and})` });
+}
+
+async function reloadEditor(page) {
+  await page.send('Page.reload', { ignoreCache: true });
+  await page.poll('!document.querySelector(".vz-panel")');
+}
+
+async function resolveDevice(page) {
+  await settledCount(page, undefined, { and: `!!document.querySelector(${JSON.stringify(deviceConflict)})` });
+  assert(await page.evaluate(`!!document.querySelector('.vz-run:disabled')`), 'same-host cuda blocks Run');
+  await page.poll(`document.querySelector(${JSON.stringify(autoResolve)})?.checkVisibility()`);
+  await page.clickAt(autoResolve);
+  await readyToRun(page, `document.querySelector(${JSON.stringify(devicePick)})?.textContent.trim() === 'default' &&
+    !document.querySelector(${JSON.stringify(deviceConflict)}) && !document.querySelector(${JSON.stringify(autoResolve)})`);
+  console.log('Same-host cuda blocked Run; Auto resolve selected default and enabled Run');
 }
 
 function statusGeometry(needles) {
@@ -94,23 +117,29 @@ async function sample(page, [width, height], state, needles) {
   let stage = 'enabling page-error collection';
   try {
     const errors = await collectPageErrors(page);
+    stage = 'resolving the same-host closed-list conflict';
+    await openAndEdit(page, conflictFile);
+    await resolveDevice(page);
+
     stage = 'opening the recorded workflow';
+    await reloadEditor(page);
     await openAndEdit(page, recordedFile);
+    await readyToRun(page);
     for (const size of sizes) {
       const at = size.join('x');
       stage = `sampling the recorded notice at ${at}`;
-      const view = samples[`recorded-${at}`] = await sample(page, size, 'recorded', ['kept from the original workflow', 'cuda']);
+      const view = samples[`recorded-${at}`] = await sample(page, size, 'recorded', ['kept from the original workflow', 'gain']);
       check(view.runEnabled, `${at}: recorded value must not disable Run`);
       check(view.rows.filter(row => row.includes('kept from the original workflow')).length === 1, `${at}: expected one recorded notice`);
-      check(Object.values(view.visible).every(Boolean), `${at}: recorded notice and cuda must be visible`);
+      check(Object.values(view.visible).every(Boolean), `${at}: recorded notice and gain must be visible`);
     }
 
     // Use a clean editor and a valid destination value for the rejection.
     // The fake's HTTP 400 is a genuine refusal: one request sent, none accepted.
     stage = 'opening and running the rejection workflow';
-    await page.send('Page.reload', { ignoreCache: true });
-    await page.poll('!document.querySelector(".vz-panel")');
+    await reloadEditor(page);
     await openAndEdit(page, filename);
+    await readyToRun(page);
     await page.clickAt('.vz-run');
     await page.poll(`document.querySelector('.vz-messages')?.title.includes(${JSON.stringify(reason)}) && !document.querySelector('.vz-submitting')`, 30000);
     for (const size of sizes) {

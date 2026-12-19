@@ -5,7 +5,7 @@ import { makeVariationRecipe } from "../client-solid/features/variations/recipe.
 import { numericDefaults, editorDomain } from "../client-solid/features/variations/graph.mjs";
 import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
 import { parameterCurrent, parseExactJson, stringifyExactJson } from "../src/parameters.mjs";
-import { closestChoices, destinationConflicts, destinationUnchecked, inspectDestinationGraph } from "../src/features/variations/destination.mjs";
+import { closestChoices, defaultChoiceSuggestion, destinationConflicts, destinationUnchecked, inspectDestinationGraph } from "../src/features/variations/destination.mjs";
 import { sourceOrigin } from "../src/source-origin.mjs";
 import { graphCompatibility } from "../src/features/variations/graph-compatibility.mjs";
 import { objectInfoView } from "../src/backings/comfy.mjs";
@@ -20,11 +20,19 @@ Deno.test("destination: closest choices rank similar model names and omit weak m
   assertEquals(closestChoices(huge, [huge + 1n, "x"]), [huge + 1n], "exact integers never throw");
 });
 
+Deno.test("destination: defaults must be members of the closed list", () => {
+  assertEquals(defaultChoiceSuggestion({ schema: { default: "cpu" } }, ["default", "cpu"]), ["cpu"]);
+  assertEquals(defaultChoiceSuggestion({ schema: { default: { mode: "cpu" } } }, [{ mode: "cpu" }]), [{ mode: "cpu" }]);
+  assertEquals(defaultChoiceSuggestion({}, ["default", "cpu"]), ["default"]);
+  assertEquals(defaultChoiceSuggestion({ schema: { default: "absent" } }, ["default", "cpu"]), ["default"]);
+  assertEquals(defaultChoiceSuggestion({ schema: { default: "absent" } }, ["cpu"]), []);
+});
+
 Deno.test("destination: conflicts are only missing classes and values outside a declared closed list", () => {
   const graph = { a: { class_type: "Ckpt", inputs: { ckpt: "x.safetensors", ok: "y.safetensors" } },
     b: { class_type: "Fancy", inputs: { value: 1 } }, c: { class_type: "Free", inputs: { text: "anything" } } };
   const parameters = [
-    { id: "a.ckpt", key: "ckpt", nodeIds: ["a"], valueKind: "string", schema: { status: "known", type: "COMBO", options: ["y.safetensors"] } },
+    { id: "a.ckpt", key: "ckpt", nodeIds: ["a"], valueKind: "string", schema: { status: "known", type: "COMBO", options: ["y.safetensors"], default: "y.safetensors" } },
     { id: "a.ok", key: "ok", nodeIds: ["a"], valueKind: "string", schema: { status: "known", type: "COMBO", options: ["y.safetensors"] } },
     { id: "b.value", nodeIds: ["b"], valueKind: "number", currentValue: 1, schema: { status: "unavailable" } },
     { id: "c.text", nodeIds: ["c"], valueKind: "string", currentValue: "anything", schema: { status: "unavailable" } },
@@ -34,7 +42,7 @@ Deno.test("destination: conflicts are only missing classes and values outside a 
   assertEquals(Object.keys(conflicts).sort(), ["a.ckpt", "b.value"]);
   assertEquals(conflicts["a.ckpt"].kind, "value");
   assertEquals(conflicts["a.ckpt"].model, true);
-  assertEquals(conflicts["a.ckpt"].suggestions, [], "no similar name, no suggestion");
+  assertEquals(conflicts["a.ckpt"].suggestions, [], "a model with no similar name does not fall back to its declared default");
   assertEquals(conflicts["a.ckpt"].choices, ["y.safetensors"]);
   assertEquals(conflicts["b.value"], { kind: "node", type: "Fancy" });
   assertEquals(destinationUnchecked(parameters, conflicts), ["c.text"], "unknown declarations are separate from known conflicts");
@@ -118,16 +126,16 @@ Deno.test("destination: cohort admission checks required classes after output na
   assertEquals([required.count, required.problem.code], [0, "missing-class"], stringifyExactJson(required));
 });
 
-Deno.test("recorded values: saved HTTP Run enqueues unchanged cuda only at the recorded origin", async () => {
+Deno.test("destination: same-host closed-list conflicts block HTTP Run while recorded bounds do not", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-recorded-values-" });
   const filename = "source_00001_.png", id = `a:${filename}`;
   const graph = { "459:453": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
     "459:477": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
-    n: { class_type: "Sampler", inputs: { cfg: 3, clip1: ["459:453", 0], clip2: ["459:477", 0] } },
+    n: { class_type: "Sampler", inputs: { cfg: 3, strength: 12, clip1: ["459:453", 0], clip2: ["459:477", 0] } },
     save: { class_type: "SaveImage", inputs: { images: ["n", 0], filename_prefix: "source" } } };
   const bytes = testPng(8, 9, undefined, graph);
   const info = { SaveImage: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
-    Sampler: { input: { required: { cfg: ["FLOAT", { min: 0, max: 10, step: 1 }] } } },
+    Sampler: { input: { required: { cfg: ["FLOAT", { min: 0, max: 10, step: 1 }], strength: ["FLOAT", { max: 10 }] } } },
     CLIPLoader: { input: { optional: { device: [["default", "cpu"], { advanced: true }] } } } };
   const jobs = { a: [], b: [] };
   const servers = Object.keys(jobs).map(source => Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
@@ -158,8 +166,21 @@ Deno.test("recorded values: saved HTTP Run enqueues unchanged cuda only at the r
     const a = probe.context.origin, b = sourceOrigin("b", collections.b);
     const target = { id, host: "a", filename, origin: a, context: probe.context };
     const reviewed = await call(`/probe/${encodeURIComponent(id)}?destination=${encodeURIComponent(JSON.stringify(a))}`);
-    assertEquals(reviewed.data.destination.recorded.numbers.count, 2);
-    const raw = recipeFor(probe);
+    const remote = await call(`/probe/${encodeURIComponent(id)}?destination=${encodeURIComponent(JSON.stringify(b))}`);
+    assertEquals(reviewed.status, 200);
+    assertEquals(remote.status, 200);
+    const deviceIds = ["459:453.device", "459:477.device"];
+    const { conflicts, recorded } = reviewed.data.destination;
+    assertEquals(Object.keys(conflicts).sort(), deviceIds);
+    for (const id of deviceIds) {
+      const { kind, current, choices } = conflicts[id];
+      assertEquals({ kind, current, choices }, { kind: "value", current: "cuda", choices: ["default", "cpu"] });
+    }
+    assertEquals([recorded.code, recorded.numbers.count], ["destination-recorded", 1]);
+    assertEquals(deviceIds.map(id => conflicts[id].suggestions[0]), ["default", "default"]);
+    assertEquals(remote.data.destination.conflicts, conflicts, "cross-host non-model choices get the same fallback");
+    assertEquals(remote.data.destination.recorded, undefined);
+    const raw = recipeFor(reviewed.data);
     for (const [field, value] of Object.entries({ enabled: true, mode: "range", min: "4", max: "5", rawIncrement: "1" })) raw.write("numeric", "n.cfg", field, value);
     const prepare = async destination => {
       const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(raw.capture(), runId);
@@ -167,18 +188,32 @@ Deno.test("recorded values: saved HTTP Run enqueues unchanged cuda only at the r
       assertEquals(capture.status, 200, stringifyExactJson(capture));
       const prepared = await call(`/history/${runId}/prepare`, {});
       assertEquals(prepared.status, 200, stringifyExactJson(prepared));
-      return { runId, ...prepared.data };
+      const detail = await call(`/history/${runId}`);
+      assertEquals(detail.status, 200, stringifyExactJson(detail));
+      return { runId, ...prepared.data, admission: detail.data.admission[0] };
     };
     const run = (plan, destination) => call(`/history/${plan.runId}/targets/0/run`, { destination, manifestDigest: plan.manifestDigest });
+    const blocked = await prepare(a);
+    const blockedRun = await run(blocked, a);
+    assertEquals([blocked.admittedTotal, blocked.admission.problem.code, blockedRun.status, blockedRun.data.problem.code],
+      [0, "value-choice", 409, "history-admission"]);
+    assertEquals(jobs.a, []);
+    for (const id of deviceIds) {
+      raw.write("enums", id, "enabled", true);
+      raw.write("enums", id, "picks", ["default"]);
+    }
     const local = await prepare(a);
     assertEquals(local.admittedTotal, 2, stringifyExactJson(local));
     const submitted = await run(local, a);
     assertEquals(submitted.data.effectCounts?.confirmed, 2, stringifyExactJson(submitted));
-    assertEquals(jobs.a.map(({ prompt }) => [prompt.n.inputs.cfg, prompt["459:453"].inputs.device, prompt["459:477"].inputs.device]),
-      [[4, "cuda", "cuda"], [5, "cuda", "cuda"]]);
+    assertEquals(jobs.a.map(({ prompt }) => [prompt.n.inputs.cfg, prompt.n.inputs.strength,
+      prompt["459:453"].inputs.device, prompt["459:477"].inputs.device]),
+      [[4, 12, "default", "default"], [5, 12, "default", "default"]]);
     const cross = await prepare(b);
     assertEquals(cross.admittedTotal, 0, stringifyExactJson(cross));
-    assertEquals((await run(cross, b)).status, 409);
+    const crossRun = await run(cross, b);
+    assertEquals([cross.admission.problem.code, crossRun.status, crossRun.data.problem.code],
+      ["value-bound", 409, "history-admission"]);
     assertEquals(jobs.b, []);
   } finally {
     if (engine) { await engine.ctx.jobs.stop(); await engine.ctx.inventory.stop(); engine.ctx.store.close(); }

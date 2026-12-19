@@ -2,7 +2,7 @@
 // target image came from. Its own object_info is the authority for what can run
 // there; the workflow and images come from the target (or its saved archive).
 import { sameOrigin, validOrigin } from "../../source-origin.mjs";
-import { parameterContract, stringifyExactJson } from "../../parameters.mjs";
+import { parameterContract, sameJsonValue, stringifyExactJson } from "../../parameters.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
 import { isModelFile, modelIdentity } from "./model-identity.mjs";
 import { variationProblem } from "./problems.mjs";
@@ -31,6 +31,13 @@ export function closestChoices(current, values, limit = 3) {
   return rankedChoices(current, values, false, limit).map(entry => entry.value);
 }
 
+export function defaultChoiceSuggestion(parameter, choices) {
+  const defaultValue = parameter?.schema?.default;
+  if (defaultValue !== undefined && choices.some(choice => sameJsonValue(choice, defaultValue))) return [defaultValue];
+  if (choices.some(choice => sameJsonValue(choice, "default"))) return ["default"];
+  return [];
+}
+
 function rankedChoices(current, values, model, limit = 3) {
   const key = value => text(value).toLowerCase().split(/[\\/]/).at(-1).replace(/\.[a-z0-9]{2,12}$/, "").slice(0, 160);
   const wanted = key(current);
@@ -57,8 +64,9 @@ export function destinationConflicts(parameters, facts) {
     if (!choice) continue; // Non-choice conflicts are reported by tuple admission, not as picker suggestions.
     const { value: current, choices } = choice.issue;
     const model = choices.length > 0 && choices.every(isModelFile);
-    const suggestions = model ? rankedChoices(current, choices, true).map(({ value, counterpart }) => ({ value, counterpart }))
+    const ranked = model ? rankedChoices(current, choices, true).map(({ value, counterpart }) => ({ value, counterpart }))
       : closestChoices(current, choices);
+    const suggestions = !model && !ranked.length ? defaultChoiceSuggestion(parameter, choices) : ranked;
     conflicts[parameter.id] = { kind: "value", current, choices, ...(model ? { model } : {}), suggestions };
   }
   return conflicts;

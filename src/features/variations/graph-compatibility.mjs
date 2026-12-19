@@ -56,6 +56,10 @@ export function missingGraphClasses(graph, schema = {}) {
     .filter(type => installed ? !installed.has(type) : missing.has(type)).sort();
 }
 
+export function allowsSameOriginRecorded(issue) {
+  return !!issue && issue.code !== "value-choice";
+}
+
 export function graphCompatibility(graph, destinationSchema, provenance = {}, writes = []) {
   const { recordedGraph, origin, destination } = provenance;
   const local = sameOrigin(origin, destination), touched = new Set(writes.map(({ nodeId, key }) => paramId(nodeId, key)));
@@ -70,7 +74,7 @@ export function graphCompatibility(graph, destinationSchema, provenance = {}, wr
       if (isGraphLink(value)) continue;
       const id = paramId(nodeId, key);
       const declaration = inputDeclaration(node, key, destinationSchema), issue = literalIssue(value, declaration);
-      const recorded = issue && original && original.class_type === node.class_type && !touched.has(id) &&
+      const recorded = allowsSameOriginRecorded(issue) && original && original.class_type === node.class_type && !touched.has(id) &&
         Object.hasOwn(original.inputs ?? {}, key) && sameJsonValue(value, original.inputs[key]) &&
         unchangedBranch(key, node, original, destinationSchema, declaration);
       facts.push({ status: !issue ? "ok" : recorded ? "recorded" : "conflict", nodeId, key, id, type, value, issue });

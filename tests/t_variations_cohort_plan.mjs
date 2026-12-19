@@ -29,22 +29,41 @@ Deno.test("cohort planner: each target owns its current tuple; mixed zero/valid 
     [[0, "no-work"], [1, null], [1, null]]);
 });
 
-Deno.test("graph compatibility parity: the plan and final compile admit the same recorded values", async () => {
+Deno.test("graph compatibility parity: same-host closed choices block until resolved; recorded bounds are admitted", async () => {
   const { recipe } = await fixture();
-  const schema = objectInfoView({ KSampler: { input: { required: { denoise: ["FLOAT", { min: 0, max: 1, step: .01 }] } }, output: ["LATENT"] },
+  const schema = objectInfoView({ KSampler: { input: { required: {
+    denoise: ["FLOAT", { min: 0, max: 1, step: .01 }], cfg: ["FLOAT", { max: 10 }],
+  } }, output: ["LATENT"] },
     CLIPLoader: { input: { optional: { device: [["default", "cpu"], { advanced: true }] } }, output: ["CLIP"] },
     SaveImage: { input: { required: { filename_prefix: ["STRING", {}] } }, output_node: true } });
   const graph = { "459:453": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
     "459:477": { class_type: "CLIPLoader", inputs: { device: "cuda" } },
-    n: { class_type: "KSampler", inputs: { denoise: .5, clip1: ["459:453", 0], clip2: ["459:477", 0] } },
+    n: { class_type: "KSampler", inputs: { denoise: .5, cfg: 12, clip1: ["459:453", 0], clip2: ["459:477", 0] } },
     save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["n", 0] } } };
   const rig = typedRunRig({ graph, schema });
   const catalogue = await rig.probe(), origin = catalogue.context.origin;
-  const [plan] = planCohort({ targets: [{ host: "fake", filename: "source_00001_.png", graph, catalogue, schema, origin }],
-    cohortMode: "single", recipe, destination: origin });
-  const final = await rig.run(await rig.request({}, { "n.denoise": { enabled: true, min: .9, max: .9, increment: .01 } }));
+  const subject = { targets: [{ host: "fake", filename: "source_00001_.png", graph, catalogue, schema, origin }],
+    cohortMode: "single", recipe, destination: origin };
+  const ranges = { "n.denoise": { enabled: true, min: .9, max: .9, increment: .01 } };
+  const [blockedPlan] = planCohort(subject);
+  const blockedFinal = await rig.run(await rig.request({}, ranges));
+  assertEquals([blockedPlan.count, blockedFinal.status, blockedFinal.data.submitted, rig.bytes.length], [0, 400, 0, 0]);
+  assertEquals([blockedPlan.problem.code, blockedFinal.data.problem.code], ["value-choice", "value-choice"]);
+
+  const choices = {};
+  for (const id of ["459:453.device", "459:477.device"]) {
+    const device = catalogue.parameters.find(p => p.id === id);
+    recipe.enums[id] = { metadata: { ...device, label: "Device" }, values: { enabled: true, picks: ["default"] } };
+    choices[id] = { enabled: true, values: ["default"] };
+  }
+  const [plan] = planCohort(subject);
+  const final = await rig.run(await rig.request(choices, ranges));
   assertEquals([plan.count, final.data.submitted], [1, 1]);
   assertEquals([plan.problem, final.data.problem ?? null], [null, null]);
+  assertEquals(plan.notices.find(notice => notice.code === "destination-recorded")?.numbers.count, 1);
+  const { prompt } = JSON.parse(rig.bytes[0]);
+  assertEquals([prompt["459:453"].inputs.device, prompt["459:477"].inputs.device, prompt.n.inputs.cfg],
+    ["default", "default", 12]);
 });
 
 Deno.test("graph compatibility parity: valid, mixed, and fully excluded dynamic branches", async () => {
