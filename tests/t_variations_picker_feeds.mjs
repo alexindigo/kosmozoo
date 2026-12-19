@@ -145,7 +145,7 @@ Deno.test("picker feeds: cached judgment projection follows live prefs and optim
   editor.dispose();
 });
 
-Deno.test("picker feeds: only PNG, JPEG and GIF are candidates; input collision evidence stays complete", async () => {
+Deno.test("picker feeds: PNG, JPEG, GIF, WebP and AVIF are candidates; input collision evidence stays complete", async () => {
   const listing = ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.avif", "g.bmp", "h.svg", "icons.zip"];
   const rig = editorRig({ inputList: async (_host, origin, root) => ({ origin, root,
     files: root === "output" ? [...listing.map(name => ({ name, judgment: null })), { name: "down.png", judgment: { vote: "down" } }] : listing }) });
@@ -153,10 +153,10 @@ Deno.test("picker feeds: only PNG, JPEG and GIF are candidates; input collision 
   for (const root of ["input", "output"]) {
     await editor.loadSourceInputs(context.origin, true, root);
     const result = editor.sourceInputs(context.origin, root);
-    assertEquals(result.files, ["a.png", "b.JPG", "c.jpeg", "d.gif"]);
+    assertEquals(result.files, ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.avif"]);
     assertStrictEquals(editor.sourceInputs(context.origin, root).files, result.files, "unchanged discovery retains its list identity");
     // Excluded types are not reported as hidden; a hidden down-vote still is.
-    assertEquals(result.notices.map(notice => notice.numbers), root === "output" ? [{ visible: 4, listed: 5, hidden: 1, invalid: 0 }] : []);
+    assertEquals(result.notices.map(notice => notice.numbers), root === "output" ? [{ visible: 6, listed: 7, hidden: 1, invalid: 0 }] : []);
   }
   assertEquals(editor.rows("images")[id].files, listing);
   editor.dispose();
