@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, removeRecordedImage } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { canonicalEntryUrl, recordEntryRead, assertExactEntryReads, installEntryReplyHold } = require('./entry-read-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, OTHER = process.env.E2E_FAKE2, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`, TARGET = 'responsiveness-target.png';
 const option = name => `.vz-input-option[data-input-name=${JSON.stringify(name)}]`;
@@ -43,19 +44,26 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     assert(await evaluate(`document.activeElement.matches('.vz-input-list')`), 'opening focuses the grid, not search');
     await page.clickAt('.vz-input-tabs [data-value="another"]');
     await page.poll(`!!document.querySelector(${JSON.stringify(option(names[0]))})`);
-    // Only membership byte reads are held. Native thumbnail/peek loads retain
-    // their real display/acquisition path, independent of selected membership.
-    await evaluate(`(()=>{const original=window.fetch;window.pickReads=[];window.pickFrames=[];window.pickActive=0;window.pickMax=0;
-      window.fetch=(...args)=>{const url=String(args[0]);if(!url.includes('/another/entries/')||!url.includes('/bytes')||url.includes('intent='))return original(...args);
-        const name=decodeURIComponent(url.split('/entries/')[1].split('/bytes')[0]);window.pickActive++;window.pickMax=Math.max(window.pickMax,window.pickActive);
-        return new Promise((resolve,reject)=>window.pickReads.push({name,release:async(fail=false)=>{try{resolve(fail?new Response(JSON.stringify({error:'controlled byte failure'}),{status:503,headers:{'Content-Type':'application/json'}}):await original(...args))}catch(e){reject(e)}finally{window.pickActive--}}}));};
+    const network = new Map(), expected = [];
+    const record = event => { const { method, params } = JSON.parse(event.data); recordEntryRead(network, method, params, 'selection'); };
+    page.ws.addEventListener('message', record);
+    await page.send('Network.enable');
+    const held = await installEntryReplyHold(page);
+    const expectBurn = async name => {
+      const url = canonicalEntryUrl(await evaluate(`document.querySelector(${JSON.stringify(option(name) + ' img')}).src`));
+      const metadata = await fetch(url, { method: 'HEAD' });
+      assert.equal(metadata.status, 200);
+      expected.push({ phase: 'selection', caller: 'readBurnItem', url, bytes: Number(metadata.headers.get('content-length')) });
+    };
+    // Advisory replies stay held while membership and native previews remain usable.
+    await evaluate(`(()=>{window.pickFrames=[];
       document.addEventListener('click',event=>{const tile=event.target.closest('.vz-input-option');if(!tile||!tile.dataset.inputName.startsWith('rapid-'))return;
-        const name=tile.dataset.inputName;requestAnimationFrame(()=>window.pickFrames.push({name,selected:tile.getAttribute('aria-selected'),pending:!!tile.closest('.vz-thumbnail').querySelector('.vz-thumbnail-acquiring'),search:document.activeElement.matches('.vz-input-search')}));},true);return true})()`);
-    for (const name of names) await page.clickAt(option(name));
+         const name=tile.dataset.inputName;requestAnimationFrame(()=>window.pickFrames.push({name,selected:tile.getAttribute('aria-selected'),pending:!!tile.closest('.vz-thumbnail').querySelector('.vz-thumbnail-acquiring'),search:document.activeElement.matches('.vz-input-search')}));},true);return true})()`);
+    for (const name of names) { await expectBurn(name); await page.clickAt(option(name)); }
     await page.poll(`window.pickFrames.length===10`);
     proof.firstFrame = await evaluate('window.pickFrames');
     assert(proof.firstFrame.every(row => row.selected === 'true' && !row.pending && !row.search), JSON.stringify(proof.firstFrame));
-    assert.equal(await evaluate('window.pickReads.length'), 0);
+    assert((await held.snapshot()).every(read => !read.released));
     proof.indicators = await evaluate(`(()=>{const tile=document.querySelector('.vz-input-option[aria-selected=true]'),check=tile.querySelector('.vz-input-selected svg path');return{check:check?.getAttribute('d'),pending:!!tile.closest('.vz-thumbnail').querySelector('.vz-thumbnail-acquiring')}})()`);
     assert(proof.indicators.check, 'selected check must contain icon geometry');
     assert.equal(proof.indicators.pending,false);
@@ -66,14 +74,25 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     await space('keyUp'); await page.poll(`!document.querySelector('.vz-peek:popover-open')`);
     await page.poll(`document.querySelectorAll('.vz-image-tile').length===10&&!document.querySelector('.vz-image-check')`, 30000);
     proof.order = await evaluate(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName)`);
-    assert.deepEqual(proof.order, names); assert.equal(await evaluate('window.pickMax'), 0);
-    await page.clickAt(option('fail.png')); await page.clickAt(option('cancel.png')); await page.clickAt(option('cancel.png'));
+    assert.deepEqual(proof.order, names);
+    await expectBurn('fail.png'); await page.clickAt(option('fail.png'));
+    await page.poll('window.__entryReplyHold.snapshot().length===11');
+    await expectBurn('cancel.png'); await page.clickAt(option('cancel.png'));
+    await page.poll('window.__entryReplyHold.snapshot().length===12');
+    await page.clickAt(option('cancel.png'));
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option('cancel.png'))}).getAttribute('aria-selected')`), 'false');
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option('fail.png'))}).getAttribute('aria-selected')`),'true');
-    assert.equal(await evaluate('window.pickReads.length'),0,'selection never enters the failing/held byte transport');
+    assert((await held.snapshot()).every(read => !read.released), 'membership changed before any advisory reply was released');
     await page.clickAt(option('fail.png'));
     await page.poll(`document.querySelectorAll('.vz-image-tile').length===10`);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName)`), names);
+    await page.poll('window.__entryReplyHold.snapshot().every(read=>read.ready)');
+    await held.release();
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName)`), names, 'retired advisory replies cannot restore removed selections');
+    proof.entryReads = assertExactEntryReads(network, expected);
+    await held.restore();
+    page.ws.removeEventListener('message', record);
     // Hover geometry is unchanged for picker and picked tiles, with the same
     // high-contrast outline. The input remains ordinary text when clicked.
     const geometry = async selector => evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}),r=el.getBoundingClientRect(),s=getComputedStyle(el);return{rect:[r.x,r.y,r.width,r.height],outline:s.outlineStyle,width:s.outlineWidth,color:s.outlineColor}})()`);
@@ -130,6 +149,6 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     assert(!await evaluate(`document.activeElement.matches('.vz-input-search')`));
     assert.deepEqual(errors, []);
     fs.writeFileSync(`${E}/picker-responsiveness-proof.json`, JSON.stringify({ ...proof, pageErrors: errors }, null, 2));
-    console.log('PASS picker responsiveness: first-frame references 10/10, zero acquisition reads, click order, cancellation, no search autofocus, text Space, hover geometry, unloaded/failed-thumbnail peek -> decoded image');
+    console.log('PASS picker responsiveness: first-frame references 10/10 before advisory replies, exact qualified burn reads, click order, cancellation, no search autofocus, text Space, hover geometry, unloaded/failed-thumbnail peek -> decoded image');
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
