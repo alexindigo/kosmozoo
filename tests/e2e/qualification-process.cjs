@@ -5,10 +5,11 @@ const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { checkSignal } = require('./qualification-stack.cjs');
 
-// Launchers use 30s acquisition, 5s HTTP, 600s jobs and 5/8s stop;
+// Jobs allow steady output for 45 minutes, but fail after 10 minutes idle.
+// Launchers use 30s acquisition, 5s HTTP and the documented 30s stop;
 // restart-identity permits 90s recovery. CDP uses 3s shutdown escalation.
 const defaults = Object.freeze({ commandMs: 30000, probeMs: 5000, readyMs: 90000,
-  jobMs: 600000, stopSeconds: 8, termMs: 3000, killMs: 3000, tickMs: 100 });
+  jobMs: 2700000, idleMs: 600000, stopSeconds: 30, termMs: 3000, killMs: 3000, tickMs: 100 });
 const clock = { setTimeout, clearTimeout };
 const labelKey = 'org.kosmozoo.qualification.acquisition';
 
@@ -26,6 +27,28 @@ function deadline(signal, ms, timers = clock) {
   const timer = timers.setTimeout(() => controller.abort(new Error('Operation deadline exceeded')), ms);
   return { signal: controller.signal, abort: reason => controller.abort(reason),
     close() { timers.clearTimeout(timer); signal?.removeEventListener('abort', abort); } };
+}
+
+function progressDeadline(signal, { idleMs, outerMs, readProgress, tickMs = 1000 }, timers = clock) {
+  positive(idleMs, 'idle deadline'); positive(tickMs, 'progress tick');
+  const scope = deadline(signal, outerMs, timers);
+  let previous = readProgress(), idle, tick;
+  function stalled() { scope.abort(new Error('Job produced no new output before idle deadline')); }
+  function observe() {
+    if (scope.signal.aborted) return;
+    try {
+      const current = readProgress();
+      if (current !== previous) {
+        previous = current;
+        timers.clearTimeout(idle);
+        idle = timers.setTimeout(stalled, idleMs);
+      }
+      tick = timers.setTimeout(observe, tickMs);
+    } catch (error) { scope.abort(error); }
+  }
+  idle = timers.setTimeout(stalled, idleMs);
+  tick = timers.setTimeout(observe, tickMs);
+  return { ...scope, close() { timers.clearTimeout(idle); timers.clearTimeout(tick); scope.close(); } };
 }
 
 function waitTick({ signal, ms = defaults.tickMs } = {}, timers = clock) {
@@ -53,16 +76,21 @@ function requireCommand(result) {
 
 // File descriptors avoid pipe buffering and retain all output on disk. The
 // caller supplies exclusive log paths and an explicit CLI environment.
-async function runCommand(spec, { signal, timeoutMs = defaults.commandMs } = {}, ports = {}) {
+async function runCommand(spec, { signal, timeoutMs = defaults.commandMs, idleMs } = {}, ports = {}) {
   const io = ports.fs ?? fs, launch = ports.spawn ?? spawn, timers = ports.timers ?? clock;
   checkSignal(signal);
   positive(timeoutMs, 'command timeout');
   const termMs = positive(spec.termMs ?? defaults.termMs, 'TERM grace');
   const killMs = positive(spec.killMs ?? defaults.killMs, 'KILL join');
   const out = io.openSync(spec.stdout, 'wx', 0o600);
-  let err;
+  let err, progress;
   try {
     err = io.openSync(spec.stderr, 'wx', 0o600);
+    if (idleMs !== undefined) {
+      progress = progressDeadline(signal, { idleMs, outerMs: timeoutMs,
+        readProgress: () => `${io.fstatSync(out).size}:${io.fstatSync(err).size}` }, timers);
+      signal = progress.signal;
+    }
     return await new Promise((resolve, reject) => {
       const result = { command: spec.command, args: [...spec.args], stdout: spec.stdout, stderr: spec.stderr,
         code: null, signal: null, closed: false };
@@ -108,7 +136,7 @@ async function runCommand(spec, { signal, timeoutMs = defaults.commandMs } = {},
         if (signal?.aborted) abort();
       } catch (error) { result.error = error.message; result.closed = true; finish(error.message); }
     });
-  } finally { io.closeSync(out); if (err !== undefined) io.closeSync(err); }
+  } finally { progress?.close(); io.closeSync(out); if (err !== undefined) io.closeSync(err); }
 }
 
 function text(value, name) {
@@ -256,11 +284,11 @@ function createProcessAdapter(options, ports = {}) {
   for (const [key, value] of Object.entries(budgets)) positive(value, key);
   const admitted = new Map(), acquisitions = [], commands = [];
   let serial = 0;
-  async function cli(spec, args, { signal, timeoutMs = budgets.commandMs } = {}) {
+  async function cli(spec, args, { signal, timeoutMs = budgets.commandMs, idleMs } = {}) {
     const prefix = path.join(spec.logDir, String(++serial).padStart(5, '0') + '-' + args[0]);
     const input = { command: options.docker ?? 'docker', args, cwd: options.cwd, env: options.env,
       stdout: prefix + '.stdout', stderr: prefix + '.stderr', termMs: budgets.termMs, killMs: budgets.killMs };
-    try { const result = await command(input, { signal, timeoutMs }, { fs: io, timers }); commands.push(result); return result; }
+    try { const result = await command(input, { signal, timeoutMs, idleMs }, { fs: io, timers }); commands.push(result); return result; }
     catch (error) { if (error.result) commands.push(error.result); throw error; }
   }
   function output(result, stream = 'stdout') { return io.readFileSync(result[stream], 'utf8'); }
@@ -322,15 +350,36 @@ function createProcessAdapter(options, ports = {}) {
     if (record.original) throw record.original;
     requireCommand(await cli(record.spec, ['start', id], { signal }));
   }
-  async function wait(id, { signal, timeoutMs = budgets.jobMs } = {}) {
+  async function wait(id, { signal, timeoutMs } = {}) {
     const { spec } = await checked(id, signal);
-    const result = await cli(spec, ['wait', id], { signal, timeoutMs });
-    return waitResult(result, output(result));
+    if (timeoutMs !== undefined || spec.kind !== 'job') {
+      const result = await cli(spec, ['wait', id], { signal, timeoutMs: timeoutMs ?? budgets.jobMs });
+      return waitResult(result, output(result));
+    }
+    const scope = deadline(signal, budgets.jobMs, timers);
+    let watcherFailure;
+    const watcher = cli(spec, ['logs', '--follow', '--timestamps', id],
+      { signal: scope.signal, timeoutMs: budgets.jobMs, idleMs: budgets.idleMs })
+      .then(requireCommand).catch(error => {
+        if (!scope.signal.aborted || (error.result && !error.result.closed)) {
+          watcherFailure = error; scope.abort(error);
+        }
+      });
+    try {
+      const result = await cli(spec, ['wait', id], { signal: scope.signal, timeoutMs: budgets.jobMs });
+      return waitResult(result, output(result));
+    } finally {
+      scope.abort(new Error('Job wait ended'));
+      await watcher;
+      scope.close();
+      if (watcherFailure) throw watcherFailure;
+    }
   }
   async function restart(id, { signal } = {}) {
     const { spec, original } = await checked(id, signal);
     if (original) throw original;
-    requireCommand(await cli(spec, ['restart', '--time', String(budgets.stopSeconds), id], { signal }));
+    requireCommand(await cli(spec, ['restart', '--time', String(budgets.stopSeconds), id],
+      { signal, timeoutMs: budgets.commandMs + budgets.stopSeconds * 1000 }));
   }
   async function ready(id, spec, { signal } = {}) {
     const scope = deadline(signal, spec.readyMs ?? budgets.readyMs, timers);
@@ -384,7 +433,8 @@ function createProcessAdapter(options, ports = {}) {
     const initial = await attempt('inspect', () => checked(id));
     if (initial) {
       if (initial.state.State?.Running) {
-        await attempt('stop', async () => requireCommand(await cli(record.spec, ['stop', '--time', String(budgets.stopSeconds), id])));
+        await attempt('stop', async () => requireCommand(await cli(record.spec, ['stop', '--time', String(budgets.stopSeconds), id],
+          { timeoutMs: budgets.commandMs + budgets.stopSeconds * 1000 })));
         await attempt('wait', () => wait(id, { timeoutMs: budgets.commandMs }));
       } else if (record.spec.kind === 'service' && !record.original && initial.state.State?.Status !== 'created') {
         failures.push({ stage: 'service', message: `Unexpected service exit: ${initial.state.State?.ExitCode}` });
@@ -414,6 +464,6 @@ function createProcessAdapter(options, ports = {}) {
     ...restartPorts(options.restartDirectory, { fs: io, timers }) };
 }
 
-module.exports = { defaults, labelKey, positive, deadline, waitTick, commandFailure, requireCommand, runCommand,
+module.exports = { defaults, labelKey, positive, deadline, progressDeadline, waitTick, commandFailure, requireCommand, runCommand,
   createArguments, exists, missingContainer, containerIdentity, waitResult, httpObservation, readyInstance,
   requestIdentity, sameRequest, restartPorts, createProcessAdapter };

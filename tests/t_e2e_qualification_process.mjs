@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
 const require = createRequire(import.meta.url);
-const { labelKey, positive, deadline, waitTick, runCommand, requireCommand, createArguments, exists,
+const { labelKey, positive, deadline, progressDeadline, waitTick, runCommand, requireCommand, createArguments, exists,
   missingContainer, containerIdentity, waitResult, httpObservation, readyInstance, requestIdentity,
   sameRequest, restartPorts, createProcessAdapter } = require("./e2e/qualification-process.cjs");
 const { OwnedStack, runOwnedScenario, restartFiles } = require("./e2e/qualification-stack.cjs");
@@ -204,6 +204,32 @@ Deno.test("deadlines and tick cancellation clear owned timers without elapsed-ti
   assertEquals(timers.pending.size, 0);
   const next = waitTick({ ms: 19 }, timers); timers.fire(19); await next;
   assertEquals(timers.pending.size, 0);
+});
+
+Deno.test("job progress extends idle waiting, a stall aborts, and the outer guard remains", () => {
+  for (const ending of ["stall", "outer", "cancel"]) {
+    const timers = fakeTimers(), controller = new AbortController();
+    let bytes = 0;
+    const scope = progressDeadline(controller.signal,
+      { idleMs: 600000, outerMs: 2700000, readProgress: () => bytes, tickMs: 1000 }, timers);
+    const originalIdle = [...timers.pending].find(([, timer]) => timer.ms === 600000)[0];
+    for (let i = 0; i < 20; i++) {
+      bytes++; timers.fire(1000);
+      assert(!scope.signal.aborted);
+      assertEquals([...timers.pending.values()].filter(timer => timer.ms === 600000).length, 1);
+    }
+    assert(!timers.pending.has(originalIdle));
+    timers.fire(1000); // No output does not reset idle.
+    if (ending === "stall") {
+      timers.fire(600000);
+      assert(scope.signal.reason.message.includes("no new output"));
+    } else if (ending === "outer") {
+      timers.fire(2700000);
+      assert(scope.signal.reason.message.includes("deadline exceeded"));
+    } else controller.abort(new Error("cancel"));
+    assert(scope.signal.aborted);
+    scope.close(); assertEquals(timers.pending.size, 0);
+  }
 });
 
 Deno.test("existing cidfiles and containers are preserved; daemon errors never authorize creation", async () => {
