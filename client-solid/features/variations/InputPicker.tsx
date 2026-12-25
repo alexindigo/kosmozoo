@@ -310,11 +310,13 @@ function InputOptions(props) {
                 class={"vz-input-option" + (active() === index() ? " vz-input-active" : "")}
                 {...memory} {...peek} onFocus={event => { setActive(index()); memory.onFocus(event); if (props.byteCounts) badge.probe(); }}
                  onClick={() => { setActive(index()); props.onToggle(name); }}>
-                {picture}
-                <ThumbnailJudgments markers={markers()} />
-                <Show when={props.byteCounts}><SizeBadge badge={badge} /></Show>
-                <Show when={name === props.current}><span class="vz-image-same" aria-hidden="true" /></Show>
-                 <Show when={selected(name)}><span class="vz-input-selected" aria-hidden="true" innerHTML={iconSvg("check")} /></Show>
+                 {picture}
+                 <span class="vz-input-overlay">
+                   <ThumbnailJudgments markers={markers()} />
+                   <Show when={props.byteCounts}><SizeBadge badge={badge} /></Show>
+                   <Show when={name === props.current}><span class="vz-image-same" aria-hidden="true" /></Show>
+                   <Show when={selected(name)}><span class="vz-input-selected" aria-hidden="true" innerHTML={iconSvg("check")} /></Show>
+                 </span>
               </button>} />;
             }}</For>
           </div>

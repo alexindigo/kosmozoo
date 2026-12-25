@@ -1165,6 +1165,10 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-input-option:hover, .vz-image-tile:hover { outline: 2px solid var(--foreground); outline-offset: -2px; }
 .vz-input-list:focus-visible { outline: 2px solid var(--secondary); outline-offset: -2px; }
 .vz-input-option:focus-visible { outline-offset: -4px; }
+/* One layer owns every picker mark above the picture, including beside the
+   stable scrollbar gutter. Its grid preserves the original shared-cell layout. */
+.vz-input-overlay { position: absolute; inset: 0; display: grid; z-index: 1; transform: translateZ(0); pointer-events: none; }
+.vz-input-overlay .vz-size-badge { z-index: auto; transform: none; pointer-events: auto; }
 .vz-input-option .vz-image-same, .vz-input-selected { grid-area: 1 / 1; margin: 4px; padding: 1px 4px; border-radius: 3px; background: var(--backdrop); }
 .vz-input-option .vz-image-same { align-self: stretch; justify-self: stretch; margin: 0; padding: 0;
   background: transparent; border: 2px solid var(--attention); border-radius: inherit; pointer-events: none; }
