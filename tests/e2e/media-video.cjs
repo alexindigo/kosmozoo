@@ -145,7 +145,8 @@ module.exports = async ({ page, ENGINE, KZ, check, capture, control }) => {
     await capture(page,'video-viewer-full');
     await page.evaluate(`(async()=>{const s=${KZ};for(const anchor of [...s.state.anchors])s.actions.anchors.remove(anchor.name);s.actions.ui.setWorkspace('anchors')})()`);
     await page.poll(`(async()=>!${KZ}.state.diffPair().b)()`);
-    check('video without B stays Full and omits unavailable comparison choices',await page.evaluate(`(async()=>${KZ}.state.diff.mode==='full'&&!document.querySelector('#diffModes')&&!document.querySelector('#diffCtl button'))()`));
+    check('video without B stays Full and omits unavailable comparison choices',await page.evaluate(`(async()=>${KZ}.state.diff.mode==='full'&&!document.querySelector('#diffModes')&&!document.querySelector('#diffCtl .dz-sidebtn, #diffAlignment, #diffCtl .dz-active-op, #diffCtl .dz-threshold, #diffCtl .dz-mask-op'))()`));
+    check('Full video retains the permitted entry feedback controls',await page.evaluate(`['down','up','favorite','bookmark','download'].every(name=>!!document.querySelector('#diffCtl .viewer-feedback .'+name))`));
     await page.evaluate(`(async()=>${KZ}.actions.ui.setWorkspace('details'))()`);
     await invoke('workbench.pickInput',{source:'fake',file:'canny.png'});
     await invoke('workbench.mode',{mode:'two-up'});

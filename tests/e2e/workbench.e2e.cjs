@@ -53,7 +53,8 @@ if (require.main === module) (async () => {
   const page = await CDP.launch(9333, { windowSize: "1600,1200" });
   const pageErrors = await collectPageErrors(page);
 
-  await page.goto(ENGINE + "/");
+  await page.goto(ENGINE + "/#fake");
+  await page.readySource("fake");
   await page.poll("!!document.querySelector('.card')", 20000);
   // the window is populated (no fixed settle sleep — poll the render)
   await page.poll("document.querySelectorAll('.card').length > 3", 10000);
@@ -400,7 +401,8 @@ if (require.main === module) (async () => {
     const r = await page.evaluate(
       "fetch('/api/collections/fixture-dir/entries/logo.svg/bytes').then(r => r.headers.get('Content-Type'))");
     check("folder bytes map octet-stream to the right type", r === "image/svg+xml", r ?? "none");
-    // metadata pipeline works off the folder too (scraper extracted from the PNG)
+      // metadata pipeline works off the folder too (scraper extracted from the PNG)
+    await page.evaluate(`(async()=>${KZ}.handles.invoke('entry.navigate',{source:'fixture-dir',file:'flux-basic.png'}))()`);
     await page.poll(`(async () => {
       const img = ${KZ}.state.images.find(i => i.filename === 'flux-basic.png');
       return img && img.meta && img.meta.seed === 999;

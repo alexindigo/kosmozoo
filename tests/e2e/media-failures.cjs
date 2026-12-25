@@ -46,7 +46,8 @@ module.exports = async ({ page, ENGINE, KZ, check, capture, control }) => {
       const errors = await collectPageErrors(viewer);
       try {
         await viewer.send('Emulation.setDeviceMetricsOverride',{width:1400,height:1000,deviceScaleFactor:1,mobile:false});
-        await viewer.goto(ENGINE+'/');
+        await viewer.goto(ENGINE+'/#fake');
+        await viewer.readySource('fake');
         await viewer.poll(`!!document.querySelector('.card')`,20000);
         await viewer.evaluate(`(async()=>{const s=${KZ};await s.actions.hosts.select('fake');s.actions.ui.setWorkspace('details');s.actions.folders.select('failure-viewer');s.actions.ui.setFilter('e2e-viewer-failure');await s.actions.ui.refresh();s.handles.invoke('workbench.openPair',{left:{source:'fake',file:${JSON.stringify(name)}}})})()`);
         await viewer.poll(`!!document.querySelector('.dz-a .media-failure')`,15000);
