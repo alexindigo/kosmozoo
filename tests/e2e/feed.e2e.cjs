@@ -121,7 +121,8 @@ async function railMotion(page) {
   const { observeSources, healthyTraffic } = require('./source-traffic.cjs');
   const sourceTraffic = await observeSources(page);
 
-  await page.goto(ENGINE + "/");
+  await page.goto(ENGINE + "/#fake");
+  await page.readySource("fake");
   await page.poll("!!document.querySelector('.card')", 20000);
 
   // deterministic substrate: the fake collection, every entry dimmed
