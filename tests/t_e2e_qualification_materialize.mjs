@@ -335,6 +335,67 @@ function observedResponse(events, label, body, status = 200) {
     async json() { this.bodyUsed = true; events.push("read:" + label); return body; } };
 }
 
+Deno.test("setup GET and JSON retry a timed out or failed probe within one overall budget", async () => {
+  for (const kind of ["http", "json-equals"]) for (const failure of ["slow", "connection"]) {
+    const timers = testTimers(), events = []; let calls = 0;
+    const adapter = createSetupAdapter({}, { timers, async fetch(_url, options) {
+      calls++;
+      assert([...timers.scheduled.values()].some(timer => timer.ms === (kind === "http" ? 90000 : 240000)));
+      if (calls === 1) {
+        if (failure === "connection") throw new Error("connection closed");
+        timers.expire(5000);
+        assert(options.signal.aborted);
+        return observedResponse(events, "slow", { dimsPending: 0 });
+      }
+      return observedResponse(events, "good", { dimsPending: 0 });
+    } });
+    await adapter.afterReady({ setup: { afterReady: [{ kind, url: "http://service/slow",
+      ...(kind === "json-equals" ? { field: "dimsPending", value: 0 } : {}) }] } });
+    assertEquals(calls, 2);
+    assertEquals(timers.scheduled.size, 0);
+  }
+});
+
+Deno.test("persistent setup connection failure reports URL and last observation at the total deadline", async () => {
+  for (const kind of ["http", "json-equals"]) {
+    const timers = testTimers(); let calls = 0;
+    const adapter = createSetupAdapter({}, { timers, async fetch() {
+      if (++calls === 2) timers.expire(kind === "http" ? 90000 : 240000);
+      throw new Error("connection refused");
+    } });
+    const error = await assertRejects(() => adapter.afterReady({ setup: { afterReady: [
+      { kind, url: "http://service/persistent", field: "dimsPending", value: 0 },
+    ] } }), Error, "http://service/persistent");
+    assert(error.message.includes("connection refused"));
+    assertEquals(calls, 2); assertEquals(timers.scheduled.size, 0);
+  }
+});
+
+Deno.test("setup POST gets the readiness budget but is never replayed after a connection failure", async () => {
+  const timers = testTimers(); let calls = 0;
+  const adapter = createSetupAdapter({}, { timers, async fetch() {
+    calls++;
+    assert(![...timers.scheduled.values()].some(timer => timer.ms === 5000));
+    assert([...timers.scheduled.values()].some(timer => timer.ms === 90000));
+    throw new Error("reply lost");
+  } });
+  await assertRejects(() => adapter.afterReady({ setup: { afterReady: [
+    { kind: "http", method: "POST", url: "http://service/mutate" },
+  ] } }), Error, "reply lost");
+  assertEquals(calls, 1); assertEquals(timers.scheduled.size, 0);
+});
+
+Deno.test("setup JSON wrong status fails immediately rather than polling", async () => {
+  const timers = testTimers(), events = []; let calls = 0;
+  const adapter = createSetupAdapter({}, { timers, async fetch() {
+    calls++; return observedResponse(events, "bad", {}, 503);
+  } });
+  await assertRejects(() => adapter.afterReady({ setup: { afterReady: [
+    { kind: "json-equals", url: "http://service/drain", field: "dimsPending", value: 0 },
+  ] } }), Error, "503");
+  assertEquals(calls, 1); assertEquals(timers.scheduled.size, 0);
+});
+
 Deno.test("afterReady primes then drains the actual field then pauses once, disposing each response", async () => {
   const events = [], timers = testTimers(); let polls = 0;
   const adapter = createSetupAdapter({}, { timers, async fetch(url, options) {

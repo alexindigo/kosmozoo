@@ -102,8 +102,11 @@ Deno.test("source snapshots reject symlinks and nonregular input files", async (
 
 Deno.test("build recipes preserve config/lock/cwd, exact image, readonly inputs and removable output child", async () => {
   await withTree((descriptor, options, io) => {
-    const recipe = materializeBuild(descriptor, options, io), [deps, build] = recipe.specs;
+    const recipe = materializeBuild(descriptor, options, io), [deps, setup, build] = recipe.specs;
+    assertEquals(recipe.specs.map(spec => spec.role), ["deps", "setup", "build"]);
     assertEquals(deps.args, ["task", "--config=/work/deno.json", "deps"]);
+    assertEquals(setup.args, ["task", "--config=/work/deno.json", "setup"]);
+    assertEquals(setup.cwd, "/work");
     assertEquals(deps.cwd, "/work"); assertEquals(build.cwd, "/work/runtime/build");
     assertEquals(build.args, ["run", "--frozen", "--cached-only", "--allow-all", "--config=/work/deno.json", "--lock=/work/deno.lock", "/work/build.mjs"]);
     for (const spec of recipe.specs) {
@@ -142,12 +145,13 @@ Deno.test("invalid build inputs, images, user, CLI environment and ownership fai
   });
 });
 
-Deno.test("owned build joins deps before build and receipts contain actual output bytes", async () => {
+Deno.test("owned build joins deps then writable SQLite setup before build and measures output bytes", async () => {
   await withTree(async (descriptor, options, io) => {
     const process = fakeProcess(), receipt = await buildTree(descriptor, options, { fs: io, process });
-    assertEquals(receipt.status, "PASS"); assertEquals(receipt.jobs, [{ role: "deps", code: 0 }, { role: "build", code: 0 }]);
+    assertEquals(receipt.status, "PASS"); assertEquals(receipt.jobs, [{ role: "deps", code: 0 }, { role: "setup", code: 0 }, { role: "build", code: 0 }]);
     assertEquals(receipt.cleanup, { remaining: [], unresolved: [], unjoined: [] });
-    assert(process.calls.indexOf("remove:owned-deps") < process.calls.indexOf("create:build"));
+    assert(process.calls.indexOf("remove:owned-deps") < process.calls.indexOf("create:setup"));
+    assert(process.calls.indexOf("remove:owned-setup") < process.calls.indexOf("create:build"));
     const output = receipt.outputs.find(item => item.path.endsWith("/main.js"));
     assertEquals(output.sha256, sha256(Buffer.from("compiled actual bytes:main.js")));
     assertEquals(output.bytes, Buffer.byteLength("compiled actual bytes:main.js"));
@@ -162,6 +166,18 @@ Deno.test("deps failure prevents build and retains exit plus exact-ID cleanup", 
     const receipt = await buildTree(descriptor, options, { fs: io, process });
     assertEquals(receipt.status, "FAIL"); assertEquals(receipt.jobs, [{ role: "deps", code: 19 }]);
     assert(!process.calls.includes("create:build")); assert(process.calls.includes("remove:owned-deps"));
+  });
+});
+
+Deno.test("SQLite setup failure prevents build and preserves its exit and cleanup", async () => {
+  await withTree(async (descriptor, options, io) => {
+    const process = fakeProcess({ wait(spec) { return { code: spec.role === "setup" ? 23 : 0 }; } });
+    const receipt = await buildTree(descriptor, options, { fs: io, process });
+    assertEquals(receipt.status, "FAIL");
+    assertEquals(receipt.jobs, [{ role: "deps", code: 0 }, { role: "setup", code: 23 }]);
+    assert(!process.calls.includes("create:build"));
+    assert(process.calls.includes("remove:owned-setup"));
+    assertEquals(receipt.cleanup, { remaining: [], unresolved: [], unjoined: [] });
   });
 });
 
@@ -214,7 +230,7 @@ Deno.test("dirty input changes during successful jobs invalidate the build recei
     const receipt = await buildTree(descriptor, options, { fs: io, process });
     assertEquals(receipt.status, "FAIL"); assertEquals(receipt.sourceIdentity, before.sourceIdentity);
     assert(receipt.failures.some(item => item.stage === "source-stability"));
-    assertEquals(receipt.jobs.map(job => job.code), [0, 0]);
+    assertEquals(receipt.jobs.map(job => job.code), [0, 0, 0]);
   });
 });
 
@@ -229,7 +245,7 @@ Deno.test("successful job exits cannot hide standalone unresolved or unjoined di
       return { code: 0 };
     } });
     const receipt = await buildTree(descriptor, options, { fs: io, process });
-    assertEquals(receipt.status, "FAIL"); assertEquals(receipt.jobs.map(job => job.code), [0, 0]);
+    assertEquals(receipt.status, "FAIL"); assertEquals(receipt.jobs.map(job => job.code), [0, 0, 0]);
     assertEquals(receipt.failures, []); assertEquals(receipt.cleanup[mode].length, 1);
   });
 });

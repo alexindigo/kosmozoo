@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { paths, denoSpec } = require('./qualification-profile.cjs');
 const { validateOwnedPlan, checkSignal } = require('./qualification-stack.cjs');
-const { httpObservation, deadline, waitTick, createArguments } = require('./qualification-process.cjs');
+const { httpObservation, deadline, waitTick, createArguments, defaults } = require('./qualification-process.cjs');
 
 function absolute(value) {
   if (typeof value !== 'string' || !path.isAbsolute(value) || /[\0\r\n,]/.test(value) ||
@@ -320,6 +320,36 @@ function performSetup(io, metadata, step) {
   throw new Error(`Unknown setup kind: ${step.kind}`);
 }
 
+async function waitSetupStep(step, options, ports, signal) {
+  const retryable = (step.method ?? 'GET') === 'GET';
+  const budget = step.kind === 'json-equals' ? 240000 : (options.readyMs ?? defaults.readyMs);
+  const scope = deadline(signal, budget, ports.timers);
+  let last = 'no reply';
+  try {
+    for (;;) {
+      checkSignal(scope.signal);
+      let observation;
+      try {
+        observation = await httpObservation(step, { signal: scope.signal,
+          timeoutMs: retryable ? (options.probeMs ?? defaults.probeMs) : budget }, ports);
+      } catch (error) {
+        last = error.message;
+        checkSignal(scope.signal);
+        if (!retryable) throw error;
+      }
+      if (observation) {
+        last = `HTTP ${observation.status}` + (step.field ? ` ${step.field}=${JSON.stringify(observation.body?.[step.field])}` : '');
+        if (observation.status !== (step.status ?? 200)) throw new Error('Unexpected HTTP status');
+        if (observation.ready) return;
+        if (!retryable) throw new Error('Required response value missing');
+      }
+      await waitTick({ signal: scope.signal, ms: options.tickMs ?? defaults.tickMs }, ports.timers);
+    }
+  } catch (error) {
+    throw new Error(`Required HTTP setup failed: ${step.method ?? 'GET'} ${step.url}: ${error.message}; last observed: ${last}`, { cause: error });
+  } finally { scope.close(); }
+}
+
 function createSetupAdapter(options = {}, ports = {}) {
   const io = ports.fs ?? fs;
   async function prepare(plan, { signal } = {}) {
@@ -341,16 +371,7 @@ function createSetupAdapter(options = {}, ports = {}) {
     for (const step of plan.setup.afterReady) {
       checkSignal(signal);
       if (!['http', 'json-equals'].includes(step.kind)) throw new Error(`Unknown after-ready kind: ${step.kind}`);
-      const scope = deadline(signal, step.kind === 'json-equals' ? 240000 : (options.probeMs ?? 5000), ports.timers);
-      try {
-        for (;;) {
-          checkSignal(scope.signal);
-          const observation = await httpObservation(step, { signal: scope.signal, timeoutMs: options.probeMs ?? 5000 }, ports);
-          if (observation.ready) break;
-          if (step.kind === 'http') throw new Error(`Required HTTP setup failed: ${step.method ?? 'GET'} ${step.url} (${observation.status})`);
-          await waitTick({ signal: scope.signal, ms: options.tickMs ?? 100 }, ports.timers);
-        }
-      } finally { scope.close(); }
+      await waitSetupStep(step, options, ports, signal);
     }
   }
   return { prepare, afterReady };
@@ -358,4 +379,4 @@ function createSetupAdapter(options = {}, ports = {}) {
 
 module.exports = { absolute, within, identity, sourceExcluded, discoverSourceBindings, sourceMounts, scenarioLayout,
   inputMounts, sharedMounts, fixturePreparation, artifactMounts, artifactEngine, validateArtifactEngine, materializeSpec, outputDirectories, materializeProfile,
-  resolveContainerPath, rejectSymlinkAncestors, ownedDirectory, copySetupFile, sameMount, prepareMountTargets, prepareMountpoints, performSetup, createSetupAdapter };
+  resolveContainerPath, rejectSymlinkAncestors, ownedDirectory, copySetupFile, sameMount, prepareMountTargets, prepareMountpoints, performSetup, waitSetupStep, createSetupAdapter };

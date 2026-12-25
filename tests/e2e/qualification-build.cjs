@@ -129,6 +129,7 @@ function materializeBuild(descriptor, options, io = fs) {
   const externalWritable = options.denoCache === undefined ? [] : [callerCacheDescriptor(options.denoCache, layout, mounts, options.runRoot, io)];
   if (externalWritable.length) mounts[mounts.findIndex(mount => mount.target === '/work/.deno')] = externalWritable[0];
   const specs = [preparationSpec(layout, options, mounts, 'deps', 'deno', ['task', '--config=/work/deno.json', 'deps'], '/work'),
+    preparationSpec(layout, options, mounts, 'setup', 'deno', ['task', '--config=/work/deno.json', 'setup'], '/work'),
     preparationSpec(layout, options, mounts, 'build', 'deno', ['run', '--frozen', '--cached-only', '--allow-all',
       '--config=/work/deno.json', '--lock=/work/deno.lock', '/work/build.mjs'], '/work/runtime/build')];
   return { layout, mounts, specs, externalWritable, assets: path.join(layout.directories.runtime, 'build/client-solid-dist'),

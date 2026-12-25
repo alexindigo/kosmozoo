@@ -230,7 +230,7 @@ function validateBuild(record, expected, io) {
   if (!cleanReceipt(record) || !digest(record.sourceIdentity) || record.sourceRoot !== expected.sourceRoot ||
       record.assets !== expected.assets || record.denoCache !== expected.denoCache || !Array.isArray(record.outputs) || !record.outputs.length ||
       !Array.isArray(record.jobs) || record.jobs.some(job => job.code !== 0 || job.signal || job.error) ||
-      !['deps', 'build'].every(role => record.jobs.some(job => job.role === role && job.code === 0))) throw new Error('Matching successful build receipt required');
+      !['deps', 'setup', 'build'].every(role => record.jobs.some(job => job.role === role && job.code === 0))) throw new Error('Matching successful build receipt required');
   checkedPath(io, record.sourceRoot, 'directory'); checkedPath(io, record.assets, 'directory'); checkedPath(io, record.denoCache, 'directory');
   const paths = new Set();
   for (const output of record.outputs) {

@@ -267,7 +267,7 @@ function build(root, assets, cache) {
   fs.mkdirSync(cache, { recursive: true });
   return { status: "PASS", sourceRoot: root, sourceIdentity: "c".repeat(64), assets, denoCache: cache,
     outputs: ["index.html", "main.js"].map(name => readMeasured(fs, path.join(assets, name)).observation),
-    jobs: [{ role: "deps", code: 0 }, { role: "build", code: 0 }], cleanup: clean() };
+    jobs: [{ role: "deps", code: 0 }, { role: "setup", code: 0 }, { role: "build", code: 0 }], cleanup: clean() };
 }
 Deno.test("capability and build receipts require exact identities, successful jobs, clean ownership and real outputs", async () => {
   const id = imageId("b"), record = capability(id);
@@ -280,7 +280,9 @@ Deno.test("capability and build receipts require exact identities, successful jo
     const receipt = build(root, path.join(root, "assets"), path.join(root, "cache"));
     validateBuild(receipt, receipt, fs);
     for (const changes of [{ sourceIdentity: "tag" }, { sourceRoot: root + "/wrong" }, { assets: root + "/wrong" }, { denoCache: root + "/wrong" },
-      { jobs: [{ role: "deps", code: 0 }, { role: "build", code: 1 }] }, { cleanup: { ...clean(), remaining: ["container"] } },
+      { jobs: [{ role: "deps", code: 0 }, { role: "setup", code: 0 }, { role: "build", code: 1 }] },
+      { jobs: [{ role: "deps", code: 0 }, { role: "build", code: 0 }] },
+      { cleanup: { ...clean(), remaining: ["container"] } },
       { outputs: receipt.outputs.slice(0, 1) }]) assertThrows(() => validateBuild({ ...receipt, ...changes }, receipt, fs));
     write(path.join(receipt.assets, "main.js"), "changed"); assertThrows(() => validateBuild(receipt, receipt, fs), Error, "byte identity");
   });
