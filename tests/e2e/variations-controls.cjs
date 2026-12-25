@@ -19,7 +19,9 @@ const graph = {
   '4': { class_type: 'UNETLoader', inputs: { unet_name: model } },
   '5': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'dpmpp_2m' } },
   '7': { class_type: 'KSampler', inputs: { model: ['4', 0], sampler: ['5', 0], steps: 20, seed: 42 } },
-  '8': { class_type: 'SaveImage', inputs: { images: ['7', 0], filename_prefix: 'misty-ridge' } },
+  '8': { class_type: 'SaveImage', inputs: { images: ['9', 0], filename_prefix: 'misty-ridge' } },
+  '9': { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['10', 0] } },
+  '10': { class_type: 'VAELoader', inputs: { vae_name: 'ae.safetensors' } },
 };
 const row = '[data-param-key="7.steps"]';
 const modelRow = '[data-enum-id="4.unet_name"]';

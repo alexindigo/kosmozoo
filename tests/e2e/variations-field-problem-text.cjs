@@ -65,7 +65,9 @@ test('Variations conflict text uses the field scope while its hint retains the f
     '2': { class_type: 'CLIPLoader', inputs: { clip_name: sourceClip } },
     '3': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: 'Synthetic fixture' } },
     '4': { class_type: 'KSampler', inputs: { model: ['1', 0], positive: ['3', 0], seed: 42, steps: 25 } },
-    '5': { class_type: 'SaveImage', inputs: { images: ['4', 0], filename_prefix: 'fixture' } },
+    '5': { class_type: 'SaveImage', inputs: { images: ['6', 0], filename_prefix: 'fixture' } },
+    '6': { class_type: 'VAEDecode', inputs: { samples: ['4', 0], vae: ['7', 0] } },
+    '7': { class_type: 'VAELoader', inputs: { vae_name: 'ae.safetensors' } },
   };
   await Promise.all([
     fixture(FAKE, [sourceClip], names.map(name => ({ name, fixture: 'bulk', width: 256, height: 320,

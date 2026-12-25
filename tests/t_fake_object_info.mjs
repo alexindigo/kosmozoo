@@ -3,6 +3,8 @@ import { Agent, request } from "node:http";
 import process from "node:process";
 import { metaFromBytes } from "../src/extractor.mjs";
 import { objectInfo } from "../src/backings/comfy.mjs";
+import { fixtureGraphs } from "./helpers/fixture-graphs.mjs";
+import { publicationGraphError } from "./helpers/publication-graph.mjs";
 
 // Historical ComfyUI frontend prompts retain this widget input, absent from backend INPUT_TYPES.
 const RECORDED_UNDECLARED_INPUTS = new Set(["LoadImage.upload"]);
@@ -70,6 +72,18 @@ Deno.test("default fake object_info declares every stock fixture graph class", a
   try {
     ({ servers } = await import("./fake-comfy.mjs"));
     const info = await getObjectInfo(client, `http://127.0.0.1:${servers[0].addr.port}`);
+    const fixtureProblems = [];
+    for (const directory of ["e2e", "helpers"]) {
+      for await (const entry of Deno.readDir(new URL(`./${directory}/`, import.meta.url))) {
+        if (!entry.isFile || !/\.(cjs|mjs)$/.test(entry.name)) continue;
+        const source = await Deno.readTextFile(new URL(`./${directory}/${entry.name}`, import.meta.url));
+        for (const fixture of fixtureGraphs(source)) {
+          const problem = publicationGraphError(fixture, info);
+          if (problem) fixtureProblems.push(`${directory}/${entry.name}:${fixture.line}: ${problem}`);
+        }
+      }
+    }
+    assertEquals(fixtureProblems, [], "browser scenario and helper fixture links match publication declarations");
     for (const [name, inputs, output] of [
       ["FluxGuidance", ["conditioning", "guidance"], ["CONDITIONING"]],
       ["RandomNoise", ["noise_seed"], ["NOISE"]],
@@ -105,6 +119,7 @@ Deno.test("default fake object_info declares every stock fixture graph class", a
       const bytes = await Deno.readFile(new URL("./fixtures/" + entry.name, import.meta.url));
       const [, , graph] = await metaFromBytes(bytes, entry.name);
       if (!graph) continue;
+      assertEquals(publicationGraphError({ graph }, info), null, entry.name);
       graphs++;
       for (const node of Object.values(graph)) {
         classes.add(node.class_type);
