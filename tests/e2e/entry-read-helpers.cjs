@@ -7,6 +7,14 @@ function canonicalEntryUrl(url) {
   return address.href;
 }
 
+function entryReadCallers(stack) {
+  const names = [];
+  for (let current = stack; current; current = current.parent) {
+    names.push(...(current.callFrames ?? []).map(frame => frame.functionName));
+  }
+  return names;
+}
+
 function recordEntryRead(network, method, params, phase) {
   const request = network.get(params?.requestId);
   if (method === 'Network.requestWillBeSent' &&
@@ -17,7 +25,8 @@ function recordEntryRead(network, method, params, phase) {
     const entry = { id: params.requestId, url, method: verb, type: params.type };
     if (verb === 'GET' && params.type !== 'Image') {
       entry.phase = phase;
-      entry.callers = params.initiator?.stack?.callFrames.map(frame => frame.functionName) ?? [];
+      entry.callers = entryReadCallers(params.initiator?.stack);
+      entry.initiator = params.initiator;
     }
     network.set(params.requestId, entry);
   } else if (request && method === 'Network.responseReceived') {
@@ -29,6 +38,17 @@ function recordEntryRead(network, method, params, phase) {
     request.settled = 'failed';
     request.error = params.errorText;
   }
+}
+
+async function waitForEntryReads(network, expected, { timeout = 10000, now = Date.now,
+  wait = () => new Promise(resolve => setTimeout(resolve, 20)) } = {}) {
+  const until = now() + timeout;
+  while (now() < until) {
+    const gets = [...network.values()].filter(request => request.type !== 'Image' && request.method === 'GET');
+    if (gets.length >= expected.length && gets.every(request => request.settled)) return assertExactEntryReads(network, expected);
+    await wait();
+  }
+  throw new Error('Entry reads did not settle: ' + JSON.stringify([...network.values()]));
 }
 
 function assertExactEntryReads(network, expected) {
@@ -102,4 +122,4 @@ async function holdNativeEntryReplies(cdp, origin, count = 4) {
   };
 }
 
-module.exports = { canonicalEntryUrl, recordEntryRead, assertExactEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies };
+module.exports = { canonicalEntryUrl, entryReadCallers, recordEntryRead, assertExactEntryReads, waitForEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies };

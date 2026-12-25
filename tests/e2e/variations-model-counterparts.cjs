@@ -5,6 +5,7 @@ const { test } = require('node:test');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
 const { addParameter, settledCount, variationInvoker } = require('./variation-add-helpers.cjs');
+const { observeVariationReplies } = require('./recipe-helpers.cjs');
 
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:19910';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:19914';
@@ -36,6 +37,10 @@ async function fixture(host, unets, clips, publish = []) {
   const objectInfo = await response.json();
   objectInfo.UNETLoader.input.required.unet_name[0] = unets;
   objectInfo.CLIPLoader.input.required.clip_name[0] = clips;
+  objectInfo.VAELoader = { input: { required: { vae_name: [['fixture-vae.safetensors'], {}] } },
+    output: ['VAE'], output_name: ['VAE'], output_is_list: [false], category: 'loaders' };
+  objectInfo.VAEDecode = { input: { required: { samples: ['LATENT', {}], vae: ['VAE', {}] } },
+    output: ['IMAGE'], output_name: ['IMAGE'], output_is_list: [false], category: 'latent' };
   const update = await fetch(`${host}/__test/activity`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: q({ objectInfo, publish }), signal: AbortSignal.timeout(5000) });
   assert(update.ok, `fake fixture publication: ${await update.text()}`);
@@ -129,11 +134,14 @@ test('Variations model counterparts on two fake hosts', async t => {
         '2': { class_type: 'CLIPLoader', inputs: { clip_name: sourceClip } },
         '3': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: 'Synthetic fixture' } },
         '4': { class_type: 'KSampler', inputs: { model: ['1', 0], positive: ['3', 0], seed: 42, steps: 25 } },
-        '5': { class_type: 'SaveImage', inputs: { images: ['4', 0], filename_prefix: 'fixture' } },
+        '5': { class_type: 'SaveImage', inputs: { images: ['6', 0], filename_prefix: 'fixture' } },
+        '6': { class_type: 'VAEDecode', inputs: { samples: ['4', 0], vae: ['7', 0] } },
+        '7': { class_type: 'VAELoader', inputs: { vae_name: 'fixture-vae.safetensors' } },
       } }]),
     fixture(ANOTHER, [turbo], [clipVariant, targetClip]),
   ]);
   const cdp = await CDP.launch(9374, { windowSize: '1440,900' });
+  const replies = await observeVariationReplies(cdp);
   try {
     const errors = await collectPageErrors(cdp);
     // Start at the published entry, not whichever tracked image tops the feed.
@@ -161,6 +169,10 @@ test('Variations model counterparts on two fake hosts', async t => {
       await settledCount(cdp, 1, { and: `!${el(run)}.disabled && !${el(reason)} && ${text(picked(modelRow))}===${q(turbo)}` });
       await reveal(cdp, run, 'end');
       await screenshot(cdp, `step-warning-${size}`);
+      fs.writeFileSync(path.join(evidence, `step-warning-${size}-transport.json`), JSON.stringify({
+        replies: await replies.snapshot(),
+        visible: await cdp.evaluate(`({messages:${text('.vz-messages')},count:${text('.vz-count')},disabled:${el(run)}.disabled})`),
+      }, null, 2));
       await t.test(`${size}: the admitted Turbo job shows a step advisory in the burn slot`, async () => {
         assert.equal(await cdp.evaluate(text(warning)), warningText, 'the final 25-step Turbo job must warn');
         assert(await cdp.evaluate(`!${el(run)}.disabled && !${el('.vz-image-burn')}`), 'advisory does not block Run or add a tile badge');
@@ -174,6 +186,7 @@ test('Variations model counterparts on two fake hosts', async t => {
     }
     assert.deepEqual(errors, [], 'no uncaught page errors');
   } finally {
+    replies.close();
     await cdp.close();
   }
 });

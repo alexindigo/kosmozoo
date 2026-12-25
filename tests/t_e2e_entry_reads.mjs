@@ -1,6 +1,6 @@
-import { assertEquals, assertThrows } from "jsr:@std/assert";
+import { assertEquals, assertThrows, assertRejects } from "jsr:@std/assert";
 import { createRequire } from "node:module";
-const { canonicalEntryUrl, recordEntryRead, assertExactEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies } = createRequire(import.meta.url)("./e2e/entry-read-helpers.cjs");
+const { canonicalEntryUrl, entryReadCallers, recordEntryRead, assertExactEntryReads, waitForEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies } = createRequire(import.meta.url)("./e2e/entry-read-helpers.cjs");
 const url = "http://engine/api/collections/fake/entries/a.png/bytes?kind=input&origin=fake&outputRevision=r1";
 
 function recorded(method = "GET", type = "Fetch", caller = "readBurnItem", address = url) {
@@ -12,6 +12,24 @@ function recorded(method = "GET", type = "Fetch", caller = "readBurnItem", addre
   return network;
 }
 const expected = [{ phase: "selected", url, bytes: 123, caller: "readBurnItem" }];
+
+Deno.test("entry attribution retains synchronous and asynchronous parent consumers", () => {
+  assertEquals(entryReadCallers(undefined), []);
+  assertEquals(entryReadCallers({ callFrames: [{ functionName: "readInput" }], parent: {
+    callFrames: [{ functionName: "readBurnItem" }], parent: { callFrames: [] },
+  } }), ["readInput", "readBurnItem"]);
+});
+
+Deno.test("entry accounting waits for lifecycle settlement but still rejects wrong reads", async () => {
+  const network = recorded();
+  delete network.get("one").settled;
+  let waits = 0;
+  await waitForEntryReads(network, expected, { wait() { waits++; network.get("one").settled = "finished"; } });
+  assertEquals(waits, 1);
+  await assertRejects(() => waitForEntryReads(recorded("GET", "Fetch", "wrong"), expected));
+  let clock = 0;
+  await assertRejects(() => waitForEntryReads(new Map(), expected, { timeout: 2, now: () => clock++, wait() {} }), Error, "did not settle");
+});
 
 Deno.test("entry reads preserve qualified identity and remove only transport priority and refresh", () => {
   assertEquals(canonicalEntryUrl(url + "&priority=visible&_r=1"), url);
