@@ -68,7 +68,6 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
   let acceptance = "confirmed", delay = 0, gate = null, orderedGate = null, bodyGate = null, disposed = false;
   let orderedForwardTail = Promise.resolve();
   function orderedForwardTurn() {
-    if (!orderedGate) return null;
     const previous = orderedForwardTail, turn = Promise.withResolvers();
     orderedForwardTail = turn.promise;
     return { previous, release: turn.resolve };
@@ -228,9 +227,9 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
     if (request.method === "POST" && url.pathname === "/api/upload/image") return upload(request, url);
     const prompt = request.method === "POST" && url.pathname === "/api/prompt";
     const mode = acceptance, replyDelay = delay, heldReply = orderedGate;
-    // Recording a large cloned body must not let a later small request overtake
-    // it at the upstream fake. Order turns at handler entry; release on upstream
-    // receipt, before the independently held downstream reply.
+    // Every prompt takes a forwarding turn, independently of the reply gate.
+    // Neither cloned-body reading nor concurrent upstream connections may
+    // reorder handler arrivals. Release on upstream receipt, before any held reply.
     const turn = prompt ? orderedForwardTurn() : null;
     let record = null;
     try {
