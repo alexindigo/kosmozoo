@@ -133,11 +133,18 @@ export function projectInspection(r, name) {
 const capturedInputs = recipe => Object.entries(recipe).filter(([domain]) => domain !== "naming" && domain !== "seed")
   .flatMap(([domain, rows]) => Object.entries(rows).map(([id, entry]) => ({ id, domain, entry })));
 
+function requiresRecallDeclaration(entry) {
+  // Dormant fields already undeclared at capture (for example LoadImage.upload)
+  // stay untouched; lost declarations and older records still require proof.
+  const status = entry.metadata?.schema?.status;
+  return !status || status === "known" || entry.values.enabled;
+}
+
 export function missingRecallDeclaration(catalogue, recipe) {
   const parameters = parameterIndex(catalogue.parameters);
-  return capturedInputs(recipe).find(({ id, domain }) => {
+  return capturedInputs(recipe).find(({ id, domain, entry }) => {
     const p = parameters.get(id);
-    return !p || p.schema.status !== "known" || editorDomain(p) !== domain;
+    return !p || editorDomain(p) !== domain || p.schema.status !== "known" && requiresRecallDeclaration(entry);
   })?.id ?? null;
 }
 

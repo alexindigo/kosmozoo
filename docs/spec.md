@@ -583,6 +583,7 @@ archived graph and raw recipe supply a restore-only view of the saved values.
 This view supplies no executable declarations. Run stays blocked until a usable
 destination catalogue is available; an incompatible destination cannot replace
 the restored view. Normal log recall does not read legacy snapshots.
+An unchanged, disabled row that was already undeclared when saved does not require a current declaration; enabled rows, lost declarations and older rows without a saved declaration status still do.
 
 List items add `summary.destinationSources`: the captured explicit Run destination's
 name, or distinct captured target-origin names in cohort order for legacy Runs.
