@@ -8,6 +8,14 @@ import { containsSequence } from '/js/api.mjs';
 export const sameSourceIdentity = (record, source) => !!source && source.address === record.address &&
   source.incarnation === record.incarnation && source.sourceVersion?.epoch === record.epoch;
 
+function projectHost(host, reachability) {
+  if (host.stale === undefined)
+    return reachability === undefined ? host : { ...host, online: reachability };
+  // A known inventory outage fills an unknown/offline registry observation,
+  // but cannot mask authoritative registry recovery.
+  return reachability === false && host.online !== true ? { ...host, online: false } : host;
+}
+
 export function makeSourceRegistry({ createRecord, onRetire, judgmentPrefs = () => undefined }) {
   const members = new Map();
   const [membership, setMembership] = createSignal(0);
@@ -19,10 +27,7 @@ export function makeSourceRegistry({ createRecord, onRetire, judgmentPrefs = () 
     const unseen = makeUnseenItems({ changed: () => setUnseenRevision(n => n+1) });
     const attention = createMemo(() => { unseenRevision(); return unseen.attention(judgmentPrefs()); });
     let inventorySequence = null;
-    // Inventory still owns its session outage. Only legacy hosts borrow that
-    // reachability for display; it cannot mask authoritative registry recovery.
-    const host = createMemo(() => state.host.stale !== undefined || state.reachability === undefined
-      ? state.host : { ...state.host, online: state.reachability });
+    const host = createMemo(() => projectHost(state.host, state.reachability));
     return { ...createRecord(id, source),
       streamRegistry: false,
       get registryHost() { return state.host; },
