@@ -1,10 +1,11 @@
 import { assertEquals, assertMatch } from "jsr:@std/assert";
-import { planCohort, countingTarget } from "../src/features/variations/cohort-plan.mjs";
+import { planCohort, countingTarget, planTarget } from "../src/features/variations/cohort-plan.mjs";
 import { MAX_JOBS_PER_IMAGE } from "../src/features/variations/shared.mjs";
 import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mjs";
 import { editorRig } from "./helpers/variation-editor.mjs";
 import { typedRunRig } from "./helpers/typed-run.mjs";
 import { objectInfoView } from "../src/backings/comfy.mjs";
+import { imageIdentity } from "../src/features/variations/recipe-model.mjs";
 
 function fixture() {
   const rig = editorRig();
@@ -197,6 +198,73 @@ Deno.test("cohort planner: a file reuses a prior selected local reference by byt
   assertEquals([...counted.resourceIdentities.values()], ["next.png", "next.png"]);
   const planned = planCohort({ targets: [counted], cohortMode: "single", recipe });
   assertEquals(planned[0].count, 1, JSON.stringify(planned));
+});
+
+async function currentReferenceFixture({ destination = "fake", roots = ["input"], second = false } = {}) {
+  const { recipe, target } = await fixture();
+  target.catalogue = structuredClone(target.catalogue);
+  const image = target.catalogue.parameters.find(p => p.id === "image.image");
+  Object.assign(image, { current: "origin.png", currentValue: "origin.png [input]", currentRoot: "input" });
+  target.graphResources = { "image.image": "current" };
+  recipe.images["image.image"].values = { enabled: true,
+    items: roots.map(root => ({ kind: "reference", value: root === "input" ? "origin.png" : `origin.png [${root}]` })) };
+  if (second) {
+    const other = { ...image, id: "other.image", nodeId: "other", nodeIds: ["other"], currentValue: "origin.png" };
+    target.catalogue.parameters.push(other);
+    recipe.images["other.image"] = { ...structuredClone(recipe.images["image.image"]), metadata: other };
+    target.graphResources["other.image"] = "current-other";
+  }
+  const encoded = encodeHistoryRecipe(recipe, crypto.randomUUID());
+  const resources = [
+    { id: "current", host: "fake", root: "input", name: "origin.png", value: "origin.png [input]", hash: "a".repeat(64) },
+    ...(second ? [{ id: "current-other", host: "fake", root: "input", name: "origin.png", value: "origin.png", hash: "a".repeat(64) }] : []),
+    ...encoded.resources.map(resource => ({ ...resource, host: destination,
+      hash: (destination === "fake" && resource.root === "input" ? "a" : "b").repeat(64) })),
+  ];
+  const counted = countingTarget(target, encoded.recipe, resources, { source: destination }, 0);
+  return { recipe: structuredClone(encoded.recipe), target, counted, destination: { source: destination } };
+}
+
+Deno.test("cohort planner: plain reselection of annotated current excludes only the unchanged tuple", async () => {
+  const { recipe, counted: target, destination } = await currentReferenceFixture();
+  recipe.numeric["n.denoise"].values.enabled = false;
+  const [unchanged] = planCohort({ targets: [target], cohortMode: "single", recipe, destination });
+  assertEquals([unchanged.count, unchanged.problem?.code, unchanged.counts.excluded], [0, "no-work", 1]);
+  recipe.numeric["n.denoise"].values.enabled = true;
+  const planned = planTarget({ target, cohortMode: "single", recipe, destination, resourceIdentities: target.resourceIdentities });
+  assertEquals(planned.count, 1);
+  assertEquals(planned.compiled.payload.imageParams["image.image"].values, ["origin.png [input]"]);
+});
+
+Deno.test("cohort planner: root identity and per-input current spelling survive reselection", async () => {
+  const { recipe, counted: target, destination } = await currentReferenceFixture({ roots: ["input", "output", "temp"], second: true });
+  const planned = planTarget({ target, cohortMode: "single", recipe, destination, resourceIdentities: target.resourceIdentities });
+  assertEquals(planned.count, 9);
+  assertEquals(planned.compiled.payload.imageParams["image.image"].values, ["origin.png [input]", "origin.png [output]", "origin.png [temp]"]);
+  assertEquals(planned.compiled.payload.imageParams["other.image"].values, ["origin.png", "origin.png [output]", "origin.png [temp]"]);
+});
+
+Deno.test("cohort planner: destination-local names never alias a transferred current image", async () => {
+  const { recipe, counted: target, destination } = await currentReferenceFixture({ destination: "other" });
+  recipe.numeric["n.denoise"].values.enabled = false;
+  assertEquals(target.currentIdentities["image.image"], { resource: "a".repeat(64) });
+  const planned = planTarget({ target, cohortMode: "single", recipe, destination, resourceIdentities: target.resourceIdentities });
+  assertEquals(planned.count, 1);
+  assertEquals(planned.compiled.payload.imageParams["image.image"].values, ["origin.png"]);
+});
+
+Deno.test("cohort planner: assignment aliases retain the first selected burn resource", async () => {
+  const { recipe, counted: target, destination } = await currentReferenceFixture();
+  const items = recipe.images["image.image"].values.items;
+  const alias = { ...items[0], resourceId: "image-999" };
+  items.push(alias);
+  target.resourceIdentities.set(imageIdentity(alias), "origin.png [input]");
+  target.graph = {};
+  const planned = planTarget({ target, cohortMode: "single", recipe, destination,
+    resourceIdentities: target.resourceIdentities, includeBurn: true });
+  assertEquals(planned.count, 1);
+  assertEquals(planned.compiled.payload.imageParams["image.image"].values, ["origin.png [input]"]);
+  assertEquals(planned.burn.groups.map(group => group.bindings), [[items[0].resourceId]]);
 });
 
 Deno.test("cohort planner: adding images retains the exact count across the per-image limit", async () => {

@@ -5,6 +5,24 @@ import * as variations from "../src/features/variations/shared.mjs";
 import { dependencyClosure, linkInputs, validateGraphLinks } from "../src/graph.mjs";
 import { serveStatic } from "../src/static.mjs";
 
+Deno.test("parameters: equivalent local references retain the exact current spelling only", () => {
+  const cases = [
+    ["photo.png", "photo.png [input]", "photo.png [input]"],
+    ["photo.png [input]", "photo.png", "photo.png"],
+    ["folder/photo.png", "folder/photo.png [input]", "folder/photo.png [input]"],
+    ["photo.png [output]", "photo.png [input]", "photo.png [output]"],
+    ["photo.png [temp]", "photo.png [output]", "photo.png [temp]"],
+    ["other.png", "photo.png [input]", "other.png"],
+    ["photo.png [custom]", "photo.png", "photo.png [custom]"],
+    ["photo.png", { resource: "transferred-current" }, "photo.png"],
+    [null, "photo.png", null],
+    [{ resource: "selected" }, "photo.png", { resource: "selected" }],
+  ];
+  for (const [value, current, expected] of cases) {
+    assertEquals(parameters.currentResourceValue(value, current), expected);
+  }
+});
+
 Deno.test("parameters: unsupported native exact JSON reports actionable compatibility guidance", () => {
   const parse = JSON.parse;
   try {

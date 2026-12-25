@@ -1,6 +1,6 @@
 // Effect-free, engine-owned admission. Every target supplies its own inspected
 // catalogue and resource identities. No result here is a graph/upload receipt.
-import { formatJsonValue, parameterCurrent, parameterContract } from "../../parameters.mjs";
+import { formatJsonValue, parameterCurrent, parameterContract, currentResourceValue } from "../../parameters.mjs";
 import { snapshotDraft, numericText, imageIdentity, hasSeedOverride } from "./recipe-model.mjs";
 import { compileRecipe, compileNumericOperation } from "./recipe-compile.mjs";
 import { admitResourceTransfer } from "./compile.mjs";
@@ -100,7 +100,7 @@ function burnEvidence(target, recipe, permutations, groupLimit, randomSeeds, par
   for (const [id, entry] of Object.entries(recipe.images)) if (entry.values.enabled) {
     const bindings = new Map();
     for (const item of entry.values.items) {
-      const identity = target.resourceIdentities?.get(imageIdentity(item));
+      const identity = currentResourceValue(target.resourceIdentities?.get(imageIdentity(item)), target.currentIdentities?.[id]);
       if (identity === undefined) continue;
       const key = formatJsonValue(identity);
       // Counting/compilation keep the first choice when aliases collapse.

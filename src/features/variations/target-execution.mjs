@@ -1,4 +1,4 @@
-import { cloneJsonValue, sameJsonValue, resourceReference, parameterCurrent, parseExactJson } from "../../parameters.mjs";
+import { cloneJsonValue, sameJsonValue, resourceReference, parameterCurrent, parseExactJson, currentResourceValue } from "../../parameters.mjs";
 import { validContext, sameOrigin } from "../../source-origin.mjs";
 import { submitPrompt } from "../../backings/comfy-submission.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
@@ -10,6 +10,20 @@ import { imageIdentity } from "./recipe-model.mjs";
 import { backendProblem, problemFrom } from "./problems.mjs";
 import { sha256 } from "../../cache.mjs";
 import { inputScalingClasses, inputScalingEnabled } from "./graph-edits.mjs";
+
+export function selectedImageChanges(imageBindings, permutation, integrity) {
+  return Object.fromEntries([...imageBindings].filter(([id]) => Object.hasOwn(permutation, id)).map(([id, choices]) => {
+    const binding = choices.get(permutation[id]);
+    if (!binding) throw integrity({ parameter: { id }, detail: "Selected image assignment has no resource binding" });
+    return [id, binding];
+  }));
+}
+
+export function validateImageAssignments(imageBindings, imageParams, integrity) {
+  for (const [id] of imageBindings) for (const value of imageParams[id]?.values ?? []) {
+    selectedImageChanges(imageBindings, { [id]: value }, integrity);
+  }
+}
 
 export function makeTargetExecution(app, { executeTarget, canonical, digest, reject, current, currentDestination,
   archivedTarget, archivedDimensions, descriptorOf, collect, throwInspection }) {
@@ -166,8 +180,9 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
         const resourceId = item.kind === "target" ? ref.resource_id : item.resourceId, receipt = receipts.get(resourceId);
         resourceValues.set(imageIdentity(item), receipt);
         if (!imageBindings.has(pid)) imageBindings.set(pid, new Map());
-        const choices = imageBindings.get(pid);
-        if (!choices.has(receipt.value)) choices.set(receipt.value, { resourceId, hash: receipt.hash });
+        const choices = imageBindings.get(pid), parameter = parameters.get(pid);
+        const value = currentResourceValue(receipt.value, graph[parameter.nodeIds[0]].inputs[parameter.key]);
+        if (!choices.has(value)) choices.set(value, { resourceId, hash: receipt.hash });
       }
       const inspection = throwInspection(await inspectSource(app, destination.source, target.filename, { origin: destination, graphHash: saved.hash }, { graph, hash: saved.hash }, inputScalingClasses(document.inputScaling)));
       // Keep this inspection's destination evidence; jobProjection checks it
@@ -177,6 +192,8 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
       const { plan, randomSeeds, inputScaling, count: actual } = planTarget({ target: { ...target, graph, schema: inspection, catalogue: projectInspection(inspection, target.filename), inputDims, provenance, baseWrites },
         cohortMode: row.cohort_mode, recipe: document.recipe, destination, resourceValues, inputScaling: document.inputScaling });
       if (count !== actual) throw reject("history-count", { ...where, numbers: { expected: count, actual } }, 409);
+      // Fail as preparation integrity, before plan/permutation claims or dispatch.
+      validateImageAssignments(imageBindings, plan.payload.imageParams, integrity);
       const body = { id: target.id, host: target.host, filename: target.filename, ...plan.payload, context: inspection.context,
         acknowledgement: { version: 2, runId: id, requestId } };
       planHash = await digest({ ...base, targetDigest: ref.target_digest, body, graph, bindings });
@@ -208,7 +225,7 @@ export function makeTargetExecution(app, { executeTarget, canonical, digest, rej
           const request = submitPrompt(inspection.backing, job, {
             isCurrent: () => app.backings.isCurrent(inspection.token) && app.backings.isCurrent(sourceToken),
             async beforeSend(body) {
-              const imageChanges = Object.fromEntries([...imageBindings].filter(([pid]) => Object.hasOwn(perm, pid)).map(([pid, choices]) => [pid, choices.get(perm[pid])]));
+              const imageChanges = selectedImageChanges(imageBindings, perm, integrity);
               const requestHash = await sha256(new TextEncoder().encode(body));
               await prepare(effectId, "permutation", { ...base, planHash, jobIndex, changes: perm, imageChanges, bindings, outputNames, proof,
                 ...(randomSeed === undefined ? {} : { randomSeed }), ...(inputScaling ? { inputScaling } : {}) }, leaseId, requestHash);

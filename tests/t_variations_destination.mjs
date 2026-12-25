@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { buildContext } from "../src/context.mjs";
 import { testPng } from "./helpers/png.mjs";
 import { makeVariationRecipe } from "../client-solid/features/variations/recipe.js";
@@ -11,6 +11,24 @@ import { graphCompatibility } from "../src/features/variations/graph-compatibili
 import { objectInfoView } from "../src/backings/comfy.mjs";
 import { projectInspection } from "../src/features/variations/inspection.mjs";
 import { planCohort } from "../src/features/variations/cohort-plan.mjs";
+import { selectedImageChanges, validateImageAssignments } from "../src/features/variations/target-execution.mjs";
+import { sourceImage } from "../src/features/variations/recipe-model.mjs";
+
+Deno.test("destination: image journal bindings reject missing assignments with parameter context", () => {
+  const binding = { resourceId: "first", hash: "a".repeat(64) };
+  const bindings = new Map([["load.image", new Map([["original.png [input]", binding]])]]);
+  const integrity = facts => Object.assign(new Error(facts.detail), { code: "history-integrity", ...facts });
+  assertEquals(selectedImageChanges(bindings, { "load.image": "original.png [input]" }, integrity), { "load.image": binding });
+  assertEquals(selectedImageChanges(bindings, { "n.seed": 6 }, integrity), {});
+  const error = assertThrows(() => selectedImageChanges(bindings, { "load.image": "missing.png" }, integrity),
+    Error, "Selected image assignment has no resource binding");
+  assertEquals([error.code, error.parameter], ["history-integrity", { id: "load.image" }]);
+  validateImageAssignments(bindings, { "load.image": { enabled: true, values: ["original.png [input]"] } }, integrity);
+  const preparation = assertThrows(() => validateImageAssignments(bindings,
+    { "load.image": { enabled: true, values: ["original.png [input]", "missing.png"] } }, integrity), Error,
+    "Selected image assignment has no resource binding");
+  assertEquals([preparation.code, preparation.parameter], ["history-integrity", { id: "load.image" }]);
+});
 
 Deno.test("destination: closest choices rank similar model names and omit weak matches", () => {
   assertEquals(closestChoices("models/flux1-dev.safetensors", ["flux1-dev-fp8.safetensors", "sdxl.safetensors", "flux1-schnell.safetensors"]),
@@ -233,12 +251,13 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
     const state = { jobs: [], uploads: [], inputs: new Map(name === "a" ? [["original.png", testPng(10, 10, [20, 50, 80, 255])]] : []),
       outputs: new Map(name === "a" ? [["source_00001_.png", testPng(20, 20, [10, 30, 70, 255], graph)]] : []) };
     const info = { SaveImage: { output_node: true, input: { required: { filename_prefix: ["STRING", {}], images: ["IMAGE", {}] } }, output: [] },
+      ImageScaleToMaxDimension: { input: { required: { image: ["IMAGE"], upscale_method: [["lanczos"]], largest_size: ["INT", { min: 1 }] } }, output: ["IMAGE"] },
       LoadImage: { input: { required: { image: [["original.png"], { image_upload: true }] } }, output: ["IMAGE"] },
       Ckpt: { input: { required: { ckpt_name: [ckpts, {}] } }, output: ["MODEL"] },
       Test: { input: { required: { seed: ["INT", {}], images: ["IMAGE", {}], model: ["MODEL", {}] } }, output: ["IMAGE"] } };
     state.server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async req => {
       const url = new URL(req.url);
-      if (url.pathname === "/api/object_info") return Response.json(Object.fromEntries(Object.entries(info).filter(([type]) => classes.includes(type))));
+      if (url.pathname === "/api/object_info") return Response.json(Object.fromEntries(Object.entries(info).filter(([type]) => classes.includes(type) || type === "ImageScaleToMaxDimension")));
       if (url.pathname === "/api/view") {
         const bytes = (url.searchParams.get("type") === "input" ? state.inputs : state.outputs).get(url.searchParams.get("filename"));
         return bytes ? new Response(bytes, { headers: { ETag: '"fixture"' } }) : new Response(null, { status: 404 });
@@ -259,6 +278,8 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
   serve("c", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt"] });
   serve("d", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt", "Test"] });
   serve("e", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt"] });
+  serve("f", { ckpts: ["flux1-dev.safetensors"], classes: ["SaveImage", "LoadImage", "Ckpt", "Test"] });
+  hosts.f.inputs.set("original.png", testPng(10, 10, [200, 50, 80, 255]));
   const env = { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`, KOZMOZOO_PLUGINS: `${dir}/no-plugins`,
     KOZMOZOO_HOSTS: Object.keys(hosts).map(name => `${name}=127.0.0.1:${hosts[name].server.addr.port}`).join(",") };
   const engine = await buildContext({ env, start: false });
@@ -499,6 +520,74 @@ Deno.test("destination: a saved Run materializes and queues only on the chosen C
       assertEquals([refreshed.data.state, refreshed.data.problem.code], ["rejected", "missing-class"]);
       assertEquals([hosts.d.uploads.length, hosts.d.jobs.length], [beforeRefresh[0] + 1, beforeRefresh[1]], "fresh absence prevents a prompt after the already completed upload");
     } finally { dBacking.objectInfo = dObjectInfo; }
+
+    // The same local resource may have a distinct exact spelling in each input.
+    const annotatedGraph = structuredClone(graph);
+    annotatedGraph.load.inputs.image = "original.png [input]";
+    annotatedGraph.second = { class_type: "LoadImage", inputs: { image: "original.png" } };
+    annotatedGraph.n.inputs.second = ["second", 0];
+    hosts.a.outputs.set("annotated_00001_.png", testPng(20, 20, [10, 30, 70, 255], annotatedGraph));
+    await engine.ctx.ingest.ensure("a", "annotated_00001_.png");
+    const annotated = (await call("GET", "/probe/a%3Aannotated_00001_.png")).data;
+    const annotatedTarget = { ...target, id: "a:annotated_00001_.png", filename: "annotated_00001_.png", context: annotated.context };
+    for (const [varied, destination, aliased = false] of [[false, annotated.context.origin], [true, annotated.context.origin], [false, originOf("f")], [false, dOrigin, true]]) {
+      const foreign = destination.source !== "a";
+      if (aliased) hosts.a.inputs.set("alias.png", hosts.a.inputs.get("original.png"));
+      const raw = recipeFor(annotated);
+      for (const id of ["load.image", "second.image"]) {
+        raw.write("images", id, "enabled", true);
+        raw.write("images", id, "items", (aliased ? ["original.png", "alias.png"] : ["original.png"]).map(value =>
+          foreign ? sourceImage(aliased ? annotated.context.origin : destination, value, "input") : { kind: "reference", value }));
+      }
+      if (varied) {
+        raw.write("numeric", "n.seed", "enabled", true);
+        raw.write("numeric", "n.seed", "mode", "value");
+        raw.write("numeric", "n.seed", "value", "6");
+      }
+      const id = crypto.randomUUID(), encoded = encodeHistoryRecipe(raw.capture(), id);
+      const body = { runId: id, format: 1, cohortMode: "single", targets: [annotatedTarget],
+        recipe: encoded.recipe, resources: encoded.resources, destination, inputScaling: { down: false, up: true } };
+      const host = hosts[destination.source], before = [host.jobs.length, host.uploads.length];
+      const preview = await call("POST", "/plan", body);
+      assertEquals(preview.status, 200, stringifyExactJson(preview));
+      assertEquals(preview.data[0].count, aliased ? 4 : varied || foreign ? 1 : 0, stringifyExactJson(preview));
+      if (varied) assertEquals(preview.data[0].burn.groups[0].bindings,
+        Object.values(encoded.recipe.images).filter(entry => entry.values.enabled).map(entry => entry.values.items[0].resourceId).sort(),
+        "burn evidence retains both selected resources after current-spelling normalization");
+      if (varied) assertEquals(preview.data[0].inputScaling, { skipped: {} }, "preview finds dimensions under each current spelling");
+      assertEquals((await call("POST", "/history", body)).status, 200);
+      const prepared = await call("POST", `/history/${id}/prepare`);
+      assertEquals(prepared.status, 200, stringifyExactJson(prepared));
+      assertEquals(prepared.data.admittedTotal, varied || foreign ? 1 : 0);
+      const result = await run(id, prepared.data, destination);
+      if (!varied && !foreign) {
+        assertEquals(result.status, 409);
+        assertEquals([host.jobs.length, host.uploads.length], before, "current-only reselection sends nothing");
+      } else {
+        assertEquals(result.data.effectCounts.confirmed, 1, stringifyExactJson(result));
+        assertEquals([host.jobs.length, host.uploads.length], [before[0] + 1, before[1] + (foreign ? 1 : 0)]);
+        const prompt = parseExactJson(host.jobs.at(-1)).prompt;
+        const firstValue = aliased ? host.uploads.at(-1) : foreign ? "original.png" : "original.png [input]";
+        const secondValue = aliased ? firstValue : "original.png";
+        assertEquals([prompt.load.inputs.image, prompt.second.inputs.image, prompt.n.inputs.seed],
+          [firstValue, secondValue, varied ? 6 : 5]);
+        const log = (await call("GET", `/history/${id}`)).data;
+        const effect = log.effects.find(effect => effect.kind === "permutation");
+        const journal = parseExactJson(engine.ctx.store.variationLogEffect(id, 0, "job-0").request_json);
+        for (const pid of ["load.image", "second.image"]) {
+          const resourceId = encoded.recipe.images[pid].values.items[0].resourceId;
+          assertEquals(journal.imageChanges[pid].resourceId, resourceId, "aliases retain the first selected resource in the journal");
+          assertEquals(journal.imageChanges[pid].hash, engine.ctx.store.variationResource(id, resourceId).hash);
+        }
+        assertEquals(effect.inputScaling.scaled.map(item => [item.nodeId, item.image, item.original, item.target]), [
+          ["load", firstValue, { width: 10, height: 10 }, { width: 1024, height: 1024 }],
+          ["second", secondValue, { width: 10, height: 10 }, { width: 1024, height: 1024 }],
+        ], "normalized image assignments retain dimensions for both graph inputs");
+        assertEquals(Object.values(prompt).filter(node => node.class_type === "ImageScaleToMaxDimension").length, 2);
+        if (foreign && !aliased) assertEquals(host.inputs.get(prompt.load.inputs.image), testPng(10, 10, [200, 50, 80, 255]),
+          "destination-local selection is not the different same-named source image");
+      }
+    }
   } finally {
     await engine.close();
     for (const host of Object.values(hosts)) await host.server.shutdown();

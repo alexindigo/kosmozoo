@@ -1,6 +1,6 @@
 // The sole raw-recipe compiler. Catalogue, evidence and receipts are injected;
 // this module owns no editor, mutable IO state or environment dependencies.
-import { parseExactJson, parameterCurrent, sameJsonValue } from "../../parameters.mjs";
+import { parseExactJson, parameterCurrent, sameJsonValue, currentResourceValue } from "../../parameters.mjs";
 import { compileDiscreteAxes, validateEditorValue, admitResourceTransfer } from "./compile.mjs";
 import { catalogueParams, templateValue, templateLabels, parseSemicolonList, expandTextAxes, uploadCandidate } from "./shared.mjs";
 import { recipeField, recipeDispositions, snapshotDraft, freezeRecipe,
@@ -103,7 +103,10 @@ export function compileRecipe(snapshot, { catalogue, target, batch = false, look
         // Their equality is supplied by the engine's resource membership owner.
         if (resourceIdentities?.has(imageIdentity(item))) {
           const identity = resourceIdentities.get(imageIdentity(item));
-          if (typeof identity === "string") { assigned.push(identity); estimate.push(identity); continue; }
+          if (typeof identity === "string") {
+            const value = currentResourceValue(identity, target.currentIdentities?.[id]);
+            assigned.push(value); estimate.push(value); continue;
+          }
           admitResourceTransfer(entry.metadata);
           estimate.push(identity);
           unresolved.push(imageIdentity(item));
@@ -113,7 +116,7 @@ export function compileRecipe(snapshot, { catalogue, target, batch = false, look
         const resolved = resourceValues.get(imageIdentity(item));
         if (!resolved && !preview && (state.pending || state.error)) throw new Error(state.error || "Checking image bytes; your work was kept.");
         let value;
-        if (resolved) value = resolved.value;
+        if (resolved) value = currentResourceValue(resolved.value, parameterCurrent(entry.metadata));
         else if (item.kind === "target") value = `${target.filename} [output]`;
         else if (state.sameCurrent) value = parameterCurrent(entry.metadata);
         else if (localImageReference(item, target)) value = imageReferenceValue(item);
