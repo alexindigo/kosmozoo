@@ -154,3 +154,9 @@ function clippedPreviewRect(rect, viewport, clippers) {
   return { left, top, right, bottom, width: Math.max(0, right-left), height: Math.max(0, bottom-top) };
 }
 exports.clippedPreviewRect = clippedPreviewRect;
+
+function previewPointer(rect) {
+  if (rect.width <= 0 || rect.height <= 0) throw new Error('Preview trigger has no visible area');
+  return { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+}
+exports.previewPointer = previewPointer;

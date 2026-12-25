@@ -126,6 +126,13 @@ Deno.test("preview diagnostic intersects viewport and independently clipping anc
   assertEquals(clippedPreviewRect({ left: 5, right: 10, top: 110, bottom: 120 }, viewport, []).height, 0);
 });
 
+Deno.test("preview pointer uses the visible intersection and rejects fully clipped triggers", () => {
+  const { previewPointer } = createRequire(import.meta.url)("./e2e/recipe-helpers.cjs");
+  assertEquals(previewPointer({ left: 20, right: 80, top: 50, bottom: 60, width: 60, height: 10 }), { x: 50, y: 55 });
+  assertThrows(() => previewPointer({ width: 0, height: 10 }), Error, "no visible area");
+  assertThrows(() => previewPointer({ width: 10, height: 0 }), Error, "no visible area");
+});
+
 Deno.test("disabled Run traversal requires its visible reason and reveals every enabled control", async () => {
   const controls = [{ index: 3, label: "Seed" }, { index: 6, label: "Downscale" }];
   let tabs = 0;

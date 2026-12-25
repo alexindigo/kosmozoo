@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { clippedPreviewRect } = require('./recipe-helpers.cjs');
+const { clippedPreviewRect, previewPointer } = require('./recipe-helpers.cjs');
 module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
   const first='select this exact sentence';
   const full=first+'\n\n  whitespace stays  \n'+('long_unbroken_'+ 'x'.repeat(200)+'\n').repeat(45);
@@ -75,7 +75,14 @@ module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
     await cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
     await cdp.evaluate('document.querySelector(".vz-body-scroll").scrollLeft=0');
     await cdp.mouse('mouseMoved',1,1);
-    const pointer = await move(trigger);
+    await cdp.evaluate(`document.querySelector('${trigger}').scrollIntoView({block:'nearest',inline:'nearest'})`);
+    const visible = await cdp.evaluate(`(()=>{const el=document.querySelector('${trigger}'),clippers=[];
+      for(let parent=el.parentElement;parent;parent=parent.parentElement){const s=getComputedStyle(parent);
+        clippers.push({box:parent.getBoundingClientRect().toJSON(),x:/auto|scroll|hidden|clip/.test(s.overflowX),y:/auto|scroll|hidden|clip/.test(s.overflowY)})}
+      return (${clippedPreviewRect})(el.getBoundingClientRect(),{width:innerWidth,height:innerHeight},clippers)})()`);
+    const pointer = previewPointer(visible);
+    assert(await cdp.evaluate(`document.querySelector('${trigger}').contains(document.elementFromPoint(${pointer.x},${pointer.y}))`), 'visible trigger receives the pointer hit');
+    await cdp.mouse('mouseMoved',pointer.x,pointer.y);
     try { await cdp.poll(`!!document.querySelector('${popup}')`); }
     catch (error) {
       const observation = await cdp.evaluate(`(async()=>{
@@ -105,7 +112,7 @@ module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
     assert(await cdp.evaluate(`!!document.elementFromPoint(${bridge.x},${bridge.y})?.closest('.value-preview')`),'gap belongs to the popup hover surface');
     await move(text);await new Promise(r=>setTimeout(r,350));
     assert(await cdp.evaluate(`!!document.querySelector('${popup}')&&document.querySelector('${trigger}').parentElement.matches(':hover')`));
-    geometry.push({...g,bridge});await shot(`preview-${width}x${height}`);
+    geometry.push({...g,bridge,visible,pointer});await shot(`preview-${width}x${height}`);
     await cdp.keyTrusted('Escape',{vk:27});
   }
   await cdp.send('Emulation.setDeviceMetricsOverride',{width:1600,height:1000,deviceScaleFactor:1,mobile:false});
