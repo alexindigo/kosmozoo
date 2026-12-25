@@ -206,7 +206,7 @@ for (const name of variationImports) imported[`variations-${name}.cjs`] = ['vari
 
 const helpers = [
   'capability-frame-gate.cjs', 'clear-errors-expectations.cjs', 'name-paint.cjs', 'ordered-fixture.cjs',
-  'cdp.cjs', 'paths.cjs', 'owned-fixtures.cjs', 'history-fixtures.cjs', 'image-picker-helpers.cjs', 'resource-readiness.cjs', 'disabled-controls.cjs', 'entry-read-helpers.cjs', 'video-fixture.cjs',
+  'cdp.cjs', 'paths.cjs', 'owned-fixtures.cjs', 'history-fixtures.cjs', 'image-picker-helpers.cjs', 'resource-readiness.cjs', 'disabled-controls.cjs', 'entry-read-helpers.cjs', 'video-fixture.cjs', 'background-entry.cjs',
   'loading-harness.cjs', 'recipe-helpers.cjs', 'variation-add-helpers.cjs', 'variation-capture-helpers.cjs',
   'variations-polish-fixture.cjs', 'run-transport.cjs', 'registry.cjs', 'qualification-stack.cjs', 'qualification-profile.cjs', 'qualification-process.cjs', 'qualification-materialize.cjs', 'qualification-prerequisites.cjs',
   'qualification-build.cjs', 'qualification-capabilities.cjs', 'qualification-source.cjs',

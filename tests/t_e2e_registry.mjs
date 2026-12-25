@@ -14,13 +14,14 @@ Deno.test("browser inventory accounts for 172 originals and every new source wit
   additions.push(...qualificationHelpers);
   for (const file of qualificationHelpers) assertEquals(roles.find(item => item.file === file).roles, ["helper"]);
   const releaseStack = ["archive-zip-feed.cjs", "archive-zip-fake.mjs", "../helpers/zip.mjs"];
-  additions.push("video-fixture.cjs");
+  additions.push("video-fixture.cjs", "background-entry.cjs");
   assertEquals(roles.filter(item => !additions.includes(item.file) && !releaseStack.includes(item.file)).length, 172);
   assertEquals(Object.keys(source).sort(), roles.map(item => item.file).sort());
   assertEquals(roles.find(item => item.file === "archive-zip-fake.mjs").roles, ["service"]);
   assertEquals(roles.find(item => item.file === "../helpers/zip.mjs").callers, ["archive-zip-fake.mjs", "archive-zip-feed.cjs"]);
   assertEquals(roles.find(item => item.file === "source-traffic.cjs").roles.sort(), ["helper", "imported"]);
   assertEquals(roles.find(item => item.file === "video-fixture.cjs").roles, ["helper"]);
+  assertEquals(roles.find(item => item.file === "background-entry.cjs").roles, ["helper"]);
   assertEquals(roles.find(item => item.file === "run-transport.cjs").roles, ["helper"]);
   assertEquals(roles.find(item => item.file === "qualification-source.cjs").roles, ["helper"]);
   assertEquals(roles.find(item => item.file === "qualify.cjs").roles, ["launcher"]);
