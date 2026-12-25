@@ -27,6 +27,27 @@ const MAX_INFLIGHT_PER_HOST = 4;
 const MAX_BACKGROUND_PER_HOST = MAX_INFLIGHT_PER_HOST - 1;
 const MAX_REVALIDATE_QUEUE_PER_HOST = 64;
 const OUTPUT_VERIFY_MS = 10_000;
+const SUPERSEDED = Symbol("output observation superseded");
+// undefined: no accepted inventory yet; null: an accepted absence.
+export function sameOutputObservation(before, after, reported) {
+  if (before === undefined) {
+    if (after === undefined) return true;
+    before = reported;
+  }
+  if (before == null || after == null) return before === after;
+  return before.stamp === after.stamp && before.size === after.size;
+}
+
+const outputIndexes = new WeakMap();
+function outputObservation(snapshot, name) {
+  if (snapshot == null) return undefined;
+  let index = outputIndexes.get(snapshot);
+  if (!index) {
+    index = new Map(snapshot.items.map(item => [item.name, item]));
+    outputIndexes.set(snapshot, index);
+  }
+  return index.get(name) ?? null;
+}
 const verifiedBytes = (r, stamp, size) => r.stamp === stamp &&
   (size == null || r.bytes.length === size) && (r.size == null || r.bytes.length === r.size);
 
@@ -306,11 +327,14 @@ export class Ingest {
     const key = `${token.incarnation}\u0000${collection}\u0000${name}\u0000${kind}${fresh ? "\u0000fresh" : ""}`;
     const existing = this.#inflight.get(key);
     if (existing) {
-      if (priority === "high") existing.upgrade?.();
+      if (priority === "high") {
+        existing.priority = "high";
+        existing.upgrade?.();
+      }
       return existing.promise;
     }
     const flight = { priority, promise: null, upgrade: null, token, fresh };
-    const run = () => this.#ensureInner(collection, name, kind, flight);
+    const run = () => this.#ensureOwned(collection, name, kind, flight);
     const p = (this.#lifetime ? this.#lifetime.run(`ingest ${collection}/${name}`, run) : run())
       .catch((error) => { if (error.code === "cancelled") return this.#cancelled(); throw error; })
       .finally(() => this.#inflight.delete(key));
@@ -319,11 +343,23 @@ export class Ingest {
     return p;
   }
 
+  async #ensureOwned(collection, name, kind, flight) {
+    while (this.#isCurrent(flight.token) && !flight.budget?.aborted) {
+      const result = await this.#ensureInner(collection, name, kind, flight);
+      if (result !== SUPERSEDED) return result;
+      if (flight.priority !== "high") return this.#cancelled();
+      // A superseded attempt may have filled the old hash's cache before its
+      // SQL fence refused publication. That cache cannot satisfy the retry.
+      flight.rechecking = true;
+    }
+    return this.#cancelled();
+  }
+
   async #ensureInner(collection, name, kind, flight) {
     const token = flight.token, addr = token.address;
     if (!addr) return { status: 404 };
     const info = this.#recorded(collection, name, kind);
-    if (!flight.fresh && info?.hash && await this.#cache.has(info.hash)) {
+    if (!flight.fresh && !flight.rechecking && info?.hash && await this.#cache.has(info.hash)) {
       if (!this.#isCurrent(token)) return this.#cancelled();
       const bytes = await this.#cache.get(info.hash);
       if (!this.#isCurrent(token)) return this.#cancelled();
@@ -333,31 +369,47 @@ export class Ingest {
         return { hash: info.hash, bytes, status: 200 };
       }
     }
-    const observed = kind === "output" ? this.#observedInventory(collection) : null;
-    const current = () => kind !== "output" || this.#observedInventory(collection) === observed;
+    const observed = kind === "output" ? outputObservation(this.#observedInventory(collection), name) : undefined;
+    let reported;
+    const current = () => kind !== "output" ||
+      sameOutputObservation(observed, outputObservation(this.#observedInventory(collection), name), reported);
+    const obsolete = () => !this.#isCurrent(token) || flight.budget?.aborted ? this.#cancelled() : SUPERSEDED;
     const expected = kind === "output" ? this.#store.outputVersion(collection, name) : info;
-    if (kind === "output" && expected?.hash) {
-      const stat = await this.#statGated(addr, name, kind, flight.priority, token, { flight });
-      const stamp = stat?.stamp;
-      if (!this.#isCurrent(token) || !current()) return this.#cancelled();
-      if (!stamp) return { status: 404 };
-      const result = await this.#verifyOutput(token, name, stamp, expected, current, flight.priority, { flight, size: stat.size });
-      if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
-      return result;
+    try {
+      if (kind === "output" && expected?.hash) {
+        const stat = await this.#statGated(addr, name, kind, flight.priority, token, { flight });
+        reported = stat;
+        const stamp = stat?.stamp;
+        if (!this.#isCurrent(token)) return this.#cancelled();
+        if (!current()) return obsolete();
+        if (!stamp) return { status: 404 };
+        flight.budget ??= AbortSignal.timeout(OUTPUT_VERIFY_MS);
+        const result = await this.#verifyOutput(token, name, stamp, expected, current, flight.priority,
+          { flight, size: stat.size, budget: flight.budget });
+        if (!current()) return obsolete();
+        if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
+        return result;
+      }
+      const item = observed;
+      const verifyStamp = item?.stamp;
+      const r = await this.#readGated(addr, name, kind, { verifyStamp }, flight.priority, flight, token);
+      reported = r;
+      if (!this.#isCurrent(token)) return this.#cancelled();
+      if (!current()) return obsolete();
+      if (r.status !== 200) return { status: r.status };
+      const bytes = r.bytes;
+      if (!this.#isCurrent(token)) return this.#cancelled();
+      if (verifyStamp && !verifiedBytes(r, verifyStamp, item.size)) return { status: 409 };
+      const stamp = r.stamp ?? null;
+      if (!this.#isCurrent(token)) return this.#cancelled();
+      const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current });
+      if (!this.#isCurrent(token)) return this.#cancelled();
+      return { hash, bytes, status: 200 };
+    } catch (error) {
+      if (error.code === "cancelled" && !current()) return obsolete();
+      if (flight.budget?.aborted) return this.#cancelled();
+      throw error;
     }
-    const item = observed?.items.find(item => item.name === name);
-    const verifyStamp = item?.stamp;
-    const r = await this.#readGated(addr, name, kind, { verifyStamp }, flight.priority, flight, token);
-    if (!this.#isCurrent(token)) return this.#cancelled();
-    if (r.status !== 200) return { status: r.status };
-    const bytes = r.bytes;
-    if (!this.#isCurrent(token)) return this.#cancelled();
-    if (verifyStamp && !verifiedBytes(r, verifyStamp, item.size)) return { status: 409 };
-    const stamp = r.stamp ?? null;
-    if (!this.#isCurrent(token)) return this.#cancelled();
-    const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current });
-    if (!this.#isCurrent(token)) return this.#cancelled();
-    return { hash, bytes, status: 200 };
   }
 
   // Raw-bytes path — the caller already has them (upload proxy, tests).
@@ -396,13 +448,17 @@ export class Ingest {
     }));
   }
 
-  #verifyOutput(token, name, stamp, expected, current, priority, { flight, budget, size } = {}) {
+  async #verifyOutput(token, name, stamp, expected, current, priority, { flight, budget, size } = {}) {
     if (expected.state === "gone") return { status: 404 };
     const key = `${token.incarnation}\0${name}\0${stamp}`;
     const prior = this.#outputChecks.get(key);
     if (prior?.valid()) {
       if (priority === "high") prior.flight.upgrade?.();
-      return budget ? bounded(() => prior.promise, { signal: budget }).catch(() => this.#cancelled()) : prior.promise;
+      const result = await (budget ? bounded(() => prior.promise, { signal: budget }).catch(() => this.#cancelled()) : prior.promise);
+      if (!result.cancelled || budget?.aborted || !current() || !this.#isCurrent(token)) return result;
+      // A cancelled owner cannot discharge a still-current waiter's obligation.
+      if (this.#outputChecks.get(key) === prior) this.#outputChecks.delete(key);
+      return this.#verifyOutput(token, name, stamp, expected, current, priority, { flight, budget, size });
     }
     const signal = AbortSignal.any([AbortSignal.timeout(OUTPUT_VERIFY_MS), budget, this.#lifetime?.signal].filter(Boolean));
     const valid = () => !signal.aborted && current() && this.#isCurrent(token);
@@ -550,11 +606,14 @@ export class Ingest {
     const addr = token?.address;
     if (!addr) return;
     if (!validEntryName(addr, name)) return;
-    const observed = kind === "output" ? this.#observedInventory(collection) : null;
-    const current = () => kind !== "output" || this.#observedInventory(collection) === observed;
+    const observed = kind === "output" ? outputObservation(this.#observedInventory(collection), name) : undefined;
+    let reported;
+    const current = () => kind !== "output" ||
+      sameOutputObservation(observed, outputObservation(this.#observedInventory(collection), name), reported);
     // Resource ownership begins before even the change-detector stat awaits.
     const expected = kind === "output" ? undefined : this.#recorded(collection, name, kind);
     const stat = await this.#statGated(addr, name, kind, "low", token, { signal });
+    reported = stat;
     const stamp = stat?.stamp ?? null;
     if (signal?.aborted || !this.#isCurrent(token)) return this.#cancelled();
     if (stamp == null) return; // gone/unreachable — keep what we have
