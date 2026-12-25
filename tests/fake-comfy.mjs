@@ -28,7 +28,7 @@ import { parseArgs } from "node:util";
 import { readdir, readFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { join, basename } from "node:path";
-import { loadImage, loadImageOutput, batchImagesNode } from "./helpers/comfy-object-info.mjs";
+import { loadImage, loadImageOutput, batchImagesNode, saveVideoDeclaration } from "./helpers/comfy-object-info.mjs";
 
 // the input dir: the node-referenced images the fixture graphs carry
 const FIXTURE_INPUT_IMAGES = ["canny.png", "ref.png"];
@@ -462,21 +462,27 @@ const handleRequest = async (req) => {
     const SCHEDULERS = [["simple", "sgm_uniform", "karras", "exponential"], {}];
     const def = (inputs) => ({ input: { required: inputs } });
     return Response.json({
-      FluxGuidance: def({ guidance: FLOAT }),
-      RandomNoise: def({ noise_seed: INT }),
-      BasicScheduler: def({ steps: INT, denoise: FLOAT, scheduler: SCHEDULERS }),
-      EmptyLatentImage: def({ width: INT, height: INT, batch_size: INT }),
-      UNETLoader: def({ unet_name: UNETS, weight_dtype: DTYPES }),
-      CLIPLoader: def({ clip_name: CLIPS, type: CLIPTYPES }),
-      VAELoader: def({ vae_name: VAES }),
-      LoraLoader: def({ lora_name: LORAS, strength_model: FLOAT, strength_clip: FLOAT }),
-      LoraLoaderModelOnly: def({ lora_name: LORAS, strength_model: FLOAT }),
-      KSamplerSelect: def({ sampler_name: SAMPLERS }),
-      KSampler: def({ seed: INT, steps: INT, cfg: FLOAT, denoise: FLOAT }),
+      FluxGuidance: { ...def({ conditioning: ["CONDITIONING", {}], guidance: FLOAT }), output: ["CONDITIONING"] },
+      RandomNoise: { ...def({ noise_seed: INT }), output: ["NOISE"] },
+      BasicScheduler: { ...def({ model: ["MODEL", {}], steps: INT, denoise: FLOAT, scheduler: SCHEDULERS }), output: ["SIGMAS"] },
+      EmptyLatentImage: { ...def({ width: INT, height: INT, batch_size: INT }), output: ["LATENT"] },
+      UNETLoader: { ...def({ unet_name: UNETS, weight_dtype: DTYPES }), output: ["MODEL"] },
+      CLIPLoader: { input: { required: { clip_name: CLIPS, type: CLIPTYPES },
+        optional: { device: [["default", "cpu"], {}] } }, output: ["CLIP"] },
+      VAELoader: { ...def({ vae_name: VAES }), output: ["VAE"] },
+      LoraLoader: { ...def({ model: ["MODEL", {}], clip: ["CLIP", {}], lora_name: LORAS,
+        strength_model: FLOAT, strength_clip: FLOAT }), output: ["MODEL", "CLIP"] },
+      LoraLoaderModelOnly: { ...def({ model: ["MODEL", {}], lora_name: LORAS, strength_model: FLOAT }), output: ["MODEL"] },
+      KSamplerSelect: { ...def({ sampler_name: SAMPLERS }), output: ["SAMPLER"] },
+      KSampler: { ...def({ model: ["MODEL", {}], seed: INT, steps: INT, cfg: FLOAT,
+        sampler_name: SAMPLERS, scheduler: SCHEDULERS, positive: ["CONDITIONING", {}],
+        negative: ["CONDITIONING", {}], latent_image: ["LATENT", {}], denoise: FLOAT }), output: ["LATENT"] },
       // the feature identifies output nodes by this flag (F4)
-      SaveImage: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
-      SaveVideo: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
-      SaveAudio: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
+      SaveImage: { output_node: true, input: { required: { images: ["IMAGE", {}], filename_prefix: ["STRING", {}] },
+        hidden: { prompt: "PROMPT", extra_pnginfo: "EXTRA_PNGINFO" } }, output: ["IMAGE"] },
+      SaveVideo: saveVideoDeclaration(),
+      SaveAudio: { output_node: true, input: { required: { audio: ["AUDIO", {}], filename_prefix: ["STRING", {}] },
+        hidden: { prompt: "PROMPT", extra_pnginfo: "EXTRA_PNGINFO" } }, output: ["AUDIO"] },
       // A real host's resource pickers: the input listing as of this request,
       // with upload semantics, plus the autogrow socket template.
       LoadImage: loadImage([...FIXTURE_INPUT_IMAGES, ...publishedInputs.keys()].filter(name => !name.includes("/"))),

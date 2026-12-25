@@ -2,6 +2,46 @@ import { assert, assertEquals } from "jsr:@std/assert";
 import { Agent, request } from "node:http";
 import process from "node:process";
 import { metaFromBytes } from "../src/extractor.mjs";
+import { objectInfo } from "../src/backings/comfy.mjs";
+
+// Historical ComfyUI frontend prompts retain this widget input, absent from backend INPUT_TYPES.
+const RECORDED_UNDECLARED_INPUTS = new Set(["LoadImage.upload"]);
+
+function graphDeclarationProblems(info, graph, label, exceptionsSeen = new Set()) {
+  const problems = [];
+  for (const node of Object.values(graph)) {
+    const declaration = info[node.class_type];
+    if (!declaration) { problems.push(`${label}: ${node.class_type}`); continue; }
+    const inputs = { ...declaration.input?.required, ...declaration.input?.optional };
+    for (const [name, value] of Object.entries(node.inputs ?? {})) {
+      const input = `${node.class_type}.${name}`;
+      if (!Object.hasOwn(inputs, name)) {
+        if (RECORDED_UNDECLARED_INPUTS.has(input)) exceptionsSeen.add(input);
+        else problems.push(`${label}: ${input}`);
+      }
+      if (!Array.isArray(value) || value.length !== 2 || !Object.hasOwn(graph, value[0]) || !Number.isInteger(value[1])) continue;
+      const output = info[graph[value[0]].class_type]?.output?.[value[1]];
+      if (!output) problems.push(`${label}: ${graph[value[0]].class_type} output ${value[1]}`);
+      else if (typeof inputs[name]?.[0] === "string" && inputs[name][0] !== output)
+        problems.push(`${label}: ${node.class_type}.${name} expects ${inputs[name][0]}, got ${output}`);
+    }
+  }
+  return problems;
+}
+
+Deno.test("fixture declaration audit rejects missing sockets and incompatible links", () => {
+  const graph = { a: { class_type: "Source", inputs: {} }, b: { class_type: "Sink", inputs: { images: ["a", 0] } } };
+  assertEquals(graphDeclarationProblems({ Source: { output: ["IMAGE"] }, Sink: { input: { required: { images: ["IMAGE", {}] } } } }, graph, "saved"), []);
+  assertEquals(graphDeclarationProblems({ Source: {}, Sink: {} }, graph, "saved"),
+    ["saved: Sink.images", "saved: Source output 0"]);
+  assertEquals(graphDeclarationProblems({ Source: { output: ["MASK"] }, Sink: { input: { required: { images: ["IMAGE", {}] } } } }, graph, "saved"),
+    ["saved: Sink.images expects IMAGE, got MASK"]);
+  const seen = new Set();
+  assertEquals(graphDeclarationProblems({ LoadImage: {} }, {
+    a: { class_type: "LoadImage", inputs: { upload: "image", other: "unexpected" } },
+  }, "recorded", seen), ["recorded: LoadImage.other"]);
+  assertEquals([...seen], ["LoadImage.upload"]);
+});
 
 function getObjectInfo(client, base) {
   return new Promise((resolve, reject) => {
@@ -30,7 +70,35 @@ Deno.test("default fake object_info declares every stock fixture graph class", a
   try {
     ({ servers } = await import("./fake-comfy.mjs"));
     const info = await getObjectInfo(client, `http://127.0.0.1:${servers[0].addr.port}`);
-    const missing = [], classes = new Set();
+    for (const [name, inputs, output] of [
+      ["FluxGuidance", ["conditioning", "guidance"], ["CONDITIONING"]],
+      ["RandomNoise", ["noise_seed"], ["NOISE"]],
+      ["BasicScheduler", ["model", "scheduler", "steps", "denoise"], ["SIGMAS"]],
+      ["EmptyLatentImage", ["width", "height", "batch_size"], ["LATENT"]],
+      ["UNETLoader", ["unet_name", "weight_dtype"], ["MODEL"]],
+      ["CLIPLoader", ["clip_name", "type", "device"], ["CLIP"]],
+      ["VAELoader", ["vae_name"], ["VAE"]],
+      ["LoraLoader", ["model", "clip", "lora_name", "strength_model", "strength_clip"], ["MODEL", "CLIP"]],
+      ["LoraLoaderModelOnly", ["model", "lora_name", "strength_model"], ["MODEL"]],
+      ["KSamplerSelect", ["sampler_name"], ["SAMPLER"]],
+      ["KSampler", ["model", "seed", "steps", "cfg", "sampler_name", "scheduler", "positive", "negative", "latent_image", "denoise"], ["LATENT"]],
+      ["SaveImage", ["images", "filename_prefix"], ["IMAGE"]],
+      ["SaveAudio", ["audio", "filename_prefix"], ["AUDIO"]],
+      ["SaveVideo", ["video", "filename_prefix", "format", "codec"], ["VIDEO"]],
+    ]) {
+      assertEquals(Object.keys({ ...info[name].input.required, ...info[name].input.optional }).sort(), inputs.sort(), name);
+      assertEquals(info[name].output, output, name);
+    }
+    const video = await objectInfo("fixture", new Map(), {
+      fetcher: () => Response.json(info),
+      graph: { save: { class_type: "SaveVideo", inputs: {
+        video: ["source", 0], filename_prefix: "video", format: "mp4",
+        "format.codec": "h264", "format.codec.encoding": "re-encode", "format.codec.encoding.crf": 18,
+      } } },
+    });
+    assert(video.outputClasses?.has("SaveVideo"), video.schemaError);
+    assertEquals(video.types.get("SaveVideo.format.codec.encoding.crf"), "FLOAT");
+    const missing = [], classes = new Set(), exceptionsSeen = new Set();
     let graphs = 0;
     for await (const entry of Deno.readDir(new URL("./fixtures/", import.meta.url))) {
       if (!entry.isFile || !entry.name.endsWith(".png")) continue;
@@ -40,12 +108,13 @@ Deno.test("default fake object_info declares every stock fixture graph class", a
       graphs++;
       for (const node of Object.values(graph)) {
         classes.add(node.class_type);
-        if (!Object.hasOwn(info, node.class_type)) missing.push(`${entry.name}: ${node.class_type}`);
       }
+      missing.push(...graphDeclarationProblems(info, graph, entry.name, exceptionsSeen));
     }
     assert(graphs > 0);
     assert(classes.has("CLIPTextEncode"));
     assertEquals(missing, []);
+    assertEquals([...exceptionsSeen].sort(), [...RECORDED_UNDECLARED_INPUTS].sort(), "recorded-input exceptions must occur in fixtures");
     for (const name of ["SummaryNumbers", "FilterFixture", "LateFilterFixture", "NegativeMetadataToken"]) {
       assert(Object.hasOwn(info, name), `default-source browser graph: ${name}`);
     }
