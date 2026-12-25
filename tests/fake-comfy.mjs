@@ -482,6 +482,41 @@ const handleRequest = async (req) => {
       LoadImage: loadImage([...FIXTURE_INPUT_IMAGES, ...publishedInputs.keys()].filter(name => !name.includes("/"))),
       LoadImageOutput: loadImageOutput(),
       BatchImagesNode: batchImagesNode(),
+      // Core socket names/types follow ComfyUI nodes.py and
+      // comfy_extras/nodes_custom_sampler.py; model choices come from our fixtures.
+      CLIPTextEncode: { input: { required: {
+        text: ["STRING", { multiline: true, dynamicPrompts: true }], clip: ["CLIP", {}],
+      } }, output: ["CONDITIONING"] },
+      BasicGuider: { ...def({ model: ["MODEL", {}], conditioning: ["CONDITIONING", {}] }), output: ["GUIDER"] },
+      SamplerCustomAdvanced: { ...def({
+        noise: ["NOISE", {}], guider: ["GUIDER", {}], sampler: ["SAMPLER", {}],
+        sigmas: ["SIGMAS", {}], latent_image: ["LATENT", {}],
+      }), output: ["LATENT", "LATENT"] },
+      VAEDecode: { ...def({ samples: ["LATENT", {}], vae: ["VAE", {}] }), output: ["IMAGE"] },
+      ControlNetLoader: { ...def({ control_net_name: [["canny.safetensors"], {}] }), output: ["CONTROL_NET"] },
+      ControlNetApplyAdvanced: { input: { required: {
+        positive: ["CONDITIONING", {}], negative: ["CONDITIONING", {}],
+        control_net: ["CONTROL_NET", {}], image: ["IMAGE", {}],
+        strength: FLOAT, start_percent: FLOAT, end_percent: FLOAT,
+      }, optional: { vae: ["VAE", {}] } }, output: ["CONDITIONING", "CONDITIONING"] },
+      // Custom nodes declare only the inputs and links carried by stock graphs.
+      IPAdapterModelLoader: { ...def({ ipadapter_file: [["ip-plus.safetensors"], {}] }), output: ["IPADAPTER"] },
+      IPAdapterAdvanced: { ...def({
+        model: ["MODEL", {}], ipadapter: ["IPADAPTER", {}], image: ["IMAGE", {}],
+        weight: FLOAT, start_at: FLOAT, end_at: FLOAT,
+      }), output: ["MODEL"] },
+      PulidFluxModelLoader: { ...def({ pulid_file: [["pulid_flux_v0.9.1.safetensors"], {}] }), output: ["PULIDFLUX"] },
+      PulidFluxEvaClipLoader: { ...def({}), output: ["EVA_CLIP"] },
+      PulidFluxInsightFaceLoader: { ...def({ provider: [["CUDA"], {}] }), output: ["FACEANALYSIS"] },
+      ApplyPulidFlux: { ...def({
+        model: ["MODEL", {}], pulid_flux: ["PULIDFLUX", {}], eva_clip: ["EVA_CLIP", {}],
+        face_analysis: ["FACEANALYSIS", {}], image: ["IMAGE", {}], weight: FLOAT, start_at: FLOAT, end_at: FLOAT,
+      }), output: ["MODEL"] },
+      // Graphs published by browser scenarios that use the default object_info.
+      SummaryNumbers: def({ a: FLOAT, b: FLOAT, c: FLOAT }),
+      FilterFixture: def({ amount: FLOAT, text: ["STRING", {}], flag: ["BOOLEAN", {}], empty: ["STRING", {}] }),
+      LateFilterFixture: def({ token: ["STRING", {}] }),
+      NegativeMetadataToken: def({ token: ["STRING", {}] }),
     });
   }
 
