@@ -31,12 +31,12 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
   const fileProbe=await installFileIdentityProbe(cdp);
   try{
     await open();await type('.vz-prefix','ack-auto_');const before=(await enqueues()).length;
-    assert.equal((await invoke('variations.run')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     const jobs=(await enqueues()).slice(before);assert(jobs.length>0);assert(jobs.every(job=>job.prompt && job.extra_data));
     await cdp.poll("!document.querySelector('.vz-panel')",6000);
     assert.equal((await enqueues()).length,before+jobs.length);
     check('acknowledged edited submission automatically closes without another enqueue',true);
-    await open();await type('.vz-prefix','ack-manual_');assert.equal((await invoke('variations.run')).status,'submitted');
+    await open();await type('.vz-prefix','ack-manual_');await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')",2000);
     assert.equal(await cdp.evaluate("!!document.querySelector('.vz-discard')"),false);
     check('acknowledged edited submission manually closes without discard confirmation',true);
@@ -59,7 +59,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     check('enum search during a held Run is presentation only and cannot block acceptance or automatic close',true);
 
     await open();await type('.vz-prefix','before-held_');await held();await type('.vz-prefix','newer-edit_');
-    assert.equal((await release()).status,'submitted');await stays();
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await release());await stays();
     assert.equal(await cdp.evaluate("document.querySelector('.vz-prefix').value"),'newer-edit_');await dirtyClose();
     check('held genuine acknowledgement preserves newer edits and their discard guard',true);
 
@@ -85,7 +85,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await toggleParameter(cdp,'9.steps');
     await type('.vz-slider-row[data-param-key="9.steps"] .vz-row-inc-input','1e');
     await toggleParameter(cdp,'9.steps');
-    assert.equal((await invoke('variations.run')).status,'submitted');await cdp.poll("!document.querySelector('.vz-panel')",6000);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));await cdp.poll("!document.querySelector('.vz-panel')",6000);
     await open('flux-basic.png',false);
     assert.equal(await cdp.evaluate("!!document.querySelector('.vz-slider-row[data-param-key=\"9.steps\"] .vz-numeric-editor')"),false);
     await toggleParameter(cdp,'9.steps');
@@ -95,7 +95,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
 
     await open();await addParameter(cdp,'2.text');
     await type('.vz-text-values','{{dormant}}');await cdp.poll("!!document.querySelector('.vz-tpl-input')");await type('.vz-tpl-input','one; two');
-    await type('.vz-text-values','literal submitted text');assert.equal((await invoke('variations.run')).status,'submitted');
+    await type('.vz-text-values','literal submitted text');await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     await cdp.poll("!document.querySelector('.vz-panel')",6000);await open('flux-basic.png',false);
     await addParameter(cdp,'2.text');
     await type('.vz-text-values','{{dormant}}');await cdp.poll("!!document.querySelector('.vz-tpl-input')");
@@ -138,7 +138,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await open();await type('.vz-slider-row[data-param-key="9.denoise"] .vz-row-inc-input','1e-1');
     await addParameter(cdp,'2.text');await type('.vz-text-values','First {{used}}.\n\nSecond {{used}}.\n');
     await cdp.poll("!!document.querySelector('.vz-tpl-input')");await type('.vz-tpl-input','cat; dog');
-    const start=(await enqueues()).length;assert.equal((await invoke('variations.run')).status,'submitted');
+    const start=(await enqueues()).length;await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     const templateJobs=(await enqueues()).slice(start);assert.deepEqual([...new Set(templateJobs.map(job=>job.prompt['2'].inputs.text))],['First cat.\n\nSecond cat.\n','First dog.\n\nSecond dog.\n']);
     assert.equal(await cdp.evaluate("document.querySelector('.vz-row-inc-input').value"),'1e-1');
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')");
@@ -146,7 +146,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
 
     await open('flux-lora.png');await addParameter(cdp,'20.lora_name');
     await cdp.clickAt('.vz-enumrow[data-enum-id="20.lora_name"] .vz-enum-opt:last-child .checkbox');
-    const enumStart=(await enqueues()).length;assert.equal((await invoke('variations.run')).status,'submitted');
+    const enumStart=(await enqueues()).length;await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     const enumJobs=(await enqueues()).slice(enumStart);assert.deepEqual([...new Set(enumJobs.map(job=>job.prompt['20'].inputs.lora_name))],['detail.safetensors','other.safetensors']);
     assert(enumJobs.every(job=>job.prompt['21'].inputs.lora_name==='style.safetensors'));
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')");
@@ -156,7 +156,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await removeRecordedImage(cdp,'43.image');
     await pickInput(cdp, 'ref.png');
     await settledCount(cdp, { test: 'Number(count)>0' });
-    const newStart=(await enqueues()).length;assert.equal((await invoke('variations.run')).status,'submitted');
+    const newStart=(await enqueues()).length;await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     assert((await enqueues()).slice(newStart).every(job=>job.prompt['43'].inputs.image==='ref.png'));
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')");
     check('actual selected existing input filename is acknowledged and permits clean close',true);
@@ -167,7 +167,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await cdp.evaluate("(async()=>{const e=document.querySelector('.vz-imgfilespick'),data=new DataTransfer();for(const [name,fixture]of [['ack-a.png','flux-lora.png'],['ack-b.png','flux-controlnet.png']]){const bytes=await(await fetch('/api/collections/fake/entries/'+fixture+'/bytes')).arrayBuffer();data.items.add(new File([bytes],name,{type:'image/png'}))}e.files=data.files;window.__ackFiles=[...e.files];window.__ackInput=e;e.dispatchEvent(new Event('change',{bubbles:true}))})()");
     await cdp.poll("document.querySelectorAll('[data-image-kind=upload]').length===2&&!document.querySelector('.vz-image-check')");
     await settledCount(cdp, { test: 'Number(count)>0' });
-    const fileStart=(await enqueues()).length;assert.equal((await invoke('variations.run')).status,'submitted');
+    const fileStart=(await enqueues()).length;await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     const fileJobs=(await enqueues()).slice(fileStart);assert.deepEqual([...new Set(fileJobs.map(job=>job.prompt['43'].inputs.image))],['ack-a.png','ack-b.png']);
     assert(await cdp.evaluate("document.querySelector('.vz-imgfilespick')===window.__ackInput && window.__ackFiles.length===2"));
     assert(await fileProbe.consumed('window.__ackFiles'), 'acknowledged Run consumed both original Files');

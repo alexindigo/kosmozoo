@@ -59,7 +59,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
       }
     }
     await open();await textOnly();const before=(await jobs()).length;
-    const result=await invoke('variations.run');assert.equal(result.status,'submitted');assert.equal(result.submitted,2);
+    const result=await invoke('variations.run');await require('./run-result.cjs').assertRunSubmitted(cdp, result);assert.equal(result.submitted,2);
     const submitted=(await jobs()).slice(before);assert.equal(submitted.length,2);
     assert.deepEqual(submitted.map(job=>job.prompt['2'].inputs.text),['First one.\n\nSecond paragraph.','First two.\n\nSecond paragraph.']);
     assert(submitted.every(job=>job.prompt['42'].inputs.text==='negative text'&&job.prompt['9'].inputs.denoise===1));
@@ -77,12 +77,12 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await cdp.clickAt('.vz-enumrow[data-enum-id="9.scheduler"] .vz-enum-opt:last-child .checkbox');
     await addParameter(cdp,'2.text');
     await type('.vz-textrow[data-text-id="2.text"] .vz-text-values','acknowledged text');
-    assert.equal((await invoke('variations.run')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     // Previously acknowledged values are retained; only their on/off choices change.
     await cdp.clickAt('.vz-imgrow:not(.vz-enumrow):not(.vz-textrow) .vz-parameter-remove');
     await cdp.clickAt('.vz-enumrow[data-enum-id="9.scheduler"] .vz-parameter-remove');
     await cdp.clickAt('.vz-textrow[data-text-id="2.text"] .vz-parameter-remove');
-    const second=(await jobs()).length;assert.equal((await invoke('variations.run')).status,'submitted');
+    const second=(await jobs()).length;await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     const numeric=(await jobs()).slice(second);assert(numeric.length>0);
     assert(numeric.every(job=>job.prompt['43'].inputs.image==='canny.png'&&job.prompt['2'].inputs.text==='a portrait, studio light'&&job.prompt['9'].inputs.scheduler==='simple'));
     await cdp.poll("!document.querySelector('.vz-panel')",6000);
@@ -91,7 +91,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await invoke('variations.open',{ids:['fake:flux-controlnet.png','fake:flux-basic.png'],bulk:true});
     await cdp.poll("!!document.querySelector('[data-catalogue-id=\"42.text\"]')");
     await textOnly(false);const batchBefore=(await jobs()).length, batch=await invoke('variations.run');
-    assert.equal(batch.status,'submitted');assert.equal(batch.submitted,4);assert.equal((await jobs()).length,batchBefore+4);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, batch);assert.equal(batch.submitted,4);assert.equal((await jobs()).length,batchBefore+4);
     await cdp.poll("!document.querySelector('.vz-panel')",6000);
     check('text-only batch: selections absent from one graph still remain off, all four jobs acknowledged, modal closes',true);
   }finally{

@@ -118,7 +118,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     }
     check('image grid: Delete and Backspace each remove the focused tile',true);
     const finalOrder = await order(), count=(await jobs()).length, result=await invoke('variations.run');
-    assert.equal(result.status,'submitted'); assert.equal(result.adopted,true);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, result); assert.equal(result.adopted,true);
     const submitted=(await jobs()).slice(count).map(job=>job.prompt['43'].inputs.image);
     assert.deepEqual(submitted,finalOrder.filter(name=>name!=='canny.png'));
     check('image order: actual captured fake enqueues follow the final dragged/deleted order exactly (unchanged current excluded)', true);

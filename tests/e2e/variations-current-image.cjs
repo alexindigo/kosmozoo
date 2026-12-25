@@ -63,7 +63,7 @@ module.exports = async ({ cdp, KZ, FAKE, check }) => {
       await settledCount(cdp, names.length * 2, { and: "document.querySelector('.vz-run')?.disabled===false" });
       const before = (await jobs()).length;
       const result = await invoke('variations.run');
-      assert.equal(result.status,'submitted',JSON.stringify(result)+' '+await cdp.evaluate("document.querySelector('.vz-error')?.textContent"));assert.equal(result.submitted,names.length*2);
+      await require('./run-result.cjs').assertRunSubmitted(cdp, result);assert.equal(result.submitted,names.length*2);
       const prompts = (await jobs()).slice(before);
       assert.deepEqual(prompts.map(p=>p.prompt['43'].inputs.image).sort(),names.flatMap(name=>[name+' [output]','ref.png']).sort());
       for(const name of names) {

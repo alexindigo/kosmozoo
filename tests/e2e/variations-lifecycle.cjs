@@ -61,7 +61,7 @@ module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
     await transport.waitForMatch('completion');await cdp.evaluate('window.__inputs();window.__inputs=null');
     await cdp.poll("!!document.querySelector('[data-catalogue-id=\"43.image\"]')");
     await transport.release('completion');
-    assert.equal((await cdp.evaluate('window.__lifecycleRun')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await cdp.evaluate('window.__lifecycleRun'));
     assert.deepEqual((await transport.snapshot()).rules,[{id:'completion',matches:1}]);
     await transport.restore();transport=null;await cdp.evaluate('window.fetch=window.__lifecycleFetch;window.__lifecycleFetch=null');
     await cdp.poll("!document.querySelector('.vz-panel')",6000);assert((await http(FAKE,'/__test/enqueues')).length>before);
@@ -78,7 +78,7 @@ module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
     await addParameter(cdp,'9.scheduler');await cdp.clickAt('.vz-enumrow[data-enum-id="9.scheduler"] .vz-enum-opt:last-child .checkbox');
     await addParameter(cdp,'2.text');await type('.vz-textrow[data-text-id="2.text"] .vz-text-values','  First {{used}}.\n\nSecond {{used}}.\n');
     await cdp.poll("!!document.querySelector('.vz-tpl-input')");await type('.vz-tpl-input','cat; dog');await type('.vz-prefix','combined_');await type('.vz-suffix','_result');
-    const combinedStart=(await http(FAKE,'/__test/enqueues')).length,combined=await invoke('variations.run');assert.equal(combined.status,'submitted');assert.equal(combined.adopted,true);
+    const combinedStart=(await http(FAKE,'/__test/enqueues')).length,combined=await invoke('variations.run');await require('./run-result.cjs').assertRunSubmitted(cdp, combined);assert.equal(combined.adopted,true);
     const combinedJobs=(await http(FAKE,'/__test/enqueues')).slice(combinedStart);assert.equal(combinedJobs.length,16);
     assert.deepEqual([...new Set(combinedJobs.map(job=>job.prompt['43'].inputs.image))],['lifecycle-combined-a.png','lifecycle-combined-b.png']);
     assert.deepEqual([...new Set(combinedJobs.map(job=>job.prompt['2'].inputs.text))].sort(),['  First cat.\n\nSecond cat.\n','  First dog.\n\nSecond dog.\n'].sort());

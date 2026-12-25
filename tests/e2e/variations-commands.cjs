@@ -55,7 +55,7 @@ async function verifyFileReadiness({ cdp, KZ, FAKE, check }) {
       assert.deepEqual((await transport.snapshot()).events,[]);
       await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
       await settledCount(cdp, { test: 'Number(count)>0' });
-      assert.equal((await invoke('variations.run')).status,'submitted');
+      await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
       assert(await fileProbe.consumed('window.__files'), 'Run consumes both exact Files after late catalogue readiness');
       check(`File setup owns delayed input readiness: ${name}, no setup effects, later Run consumes exact Files`, true);
     } finally {
@@ -179,7 +179,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     assert.equal(await cdp.evaluate(`document.querySelector('.vz-prefix').value`), 'files-kept');
     await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
     await settledCount(cdp, { test: 'Number(count)>0' });
-    assert.equal((await invoke('variations.run')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     assert(await fileProbe.consumed('window.__files'), 'Run consumes exact Files after Cancel and SPA navigation');
     await discard();
     await invoke('source.folder', { folder: '' });
@@ -262,7 +262,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     assert.equal(capture.destination.source,destination);
     assert.deepEqual(capture.targets.map(target=>target.host),['fake','another']);
     assert(runs.every(event=>event.runId===capture.runId&&JSON.parse(event.requestText).destination.source===destination));
-    assert.equal(outcome.status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, outcome);
     const jobs=(await(await fetch(FAKE+'/__test/enqueues')).json()).slice(before);
     const hosts=(await(await fetch(FAKE+'/__test/enqueue-hosts')).json()).slice(before);
     const sent=runs.reduce((sum,event)=>sum+JSON.parse(event.responseText).effectCounts.sent,0);
@@ -320,7 +320,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     // Archive writes are concurrent; neither has reached the engine before
     // release. Upstream materialization and acceptance stay entirely real.
     await transport.release('uploads');
-    assert.equal((await cdp.evaluate('window.__run')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await cdp.evaluate('window.__run'));
     const record=await transport.snapshot();assert.deepEqual(record.rules.map(rule=>rule.matches),[1,2,1]);
     const capture=JSON.parse(record.events.find(event=>event.kind==='capture').requestText);
     assert.equal(capture.recipe.naming.root.values.prefix,'before-upload');
@@ -390,13 +390,13 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     await fetch(`${FAKE}/__test/activity`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
     await open(); await type('.vz-prefix','edited-acknowledged');
     await settledCount(cdp, { test: 'Number(count)>0' });
-    assert.equal((await invoke('variations.run')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     const jobs=await(await fetch(`${FAKE}/__test/enqueues`)).json();
     assert(jobs.length>0); assert(jobs.every(job=>job.prompt && job.extra_data));
     await requestClose(); await cdp.poll(`!document.querySelector('.vz-panel')`);
     assert.equal(await cdp.evaluate(`!!document.querySelector('.vz-discard')`),false);
     await open(); await settledCount(cdp, { test: 'Number(count)>0' });
-    assert.equal((await invoke('variations.run')).status,'submitted');
+    await require('./run-result.cjs').assertRunSubmitted(cdp, await invoke('variations.run'));
     await cdp.poll(`!document.querySelector('.vz-panel')`,6000);
     } finally { await fetch(`${FAKE}/__test/activity`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:false})}); }
   });

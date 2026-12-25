@@ -83,7 +83,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     check('image drop: files outside the target in the dialog and on the page retain URL and recipe', true);
     const count = (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
     const result = await invoke('variations.run');
-    assert.equal(result.status, 'submitted', JSON.stringify({ result, message: await cdp.evaluate("document.querySelector('.vz-messages').innerText") })); assert.equal(result.adopted, true);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, result); assert.equal(result.adopted, true);
     const submitted = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(count).map(job => job.prompt['43'].inputs.image);
     assert.deepEqual(submitted, ['drop-2.png', 'drop-3.png', 'last.png', 'mixed.png', 'append.png']);
     check('image drop: Run consumes inserted order through the existing byte-deduplication/upload lane', true);

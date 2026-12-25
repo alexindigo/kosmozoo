@@ -116,7 +116,7 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => {
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===4&&!document.querySelector('.vz-image-check')");
     await capture('image-set-inputs-and-files');
     const before = (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
-    const result = await invoke('variations.run'); assert.equal(result.status, 'submitted'); assert.equal(result.submitted, 2); assert.equal(result.adopted, true);
+    const result = await invoke('variations.run'); await require('./run-result.cjs').assertRunSubmitted(cdp, result); assert.equal(result.submitted, 2); assert.equal(result.adopted, true);
     const jobs = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(before);
     assert.deepEqual([...new Set(jobs.map(job => job.prompt['43'].inputs.image))], ['picker-0550.png', 'picked-upload.png']);
     await cdp.poll("!document.querySelector('.vz-panel')", 6000);

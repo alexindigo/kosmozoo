@@ -35,7 +35,7 @@ module.exports = async ({ cdp, check, ENGINE, FAKE, KZ }) => {
       fs.writeFileSync(process.env.E2E_DYNAMIC_SHOT, Buffer.from(shot.data, 'base64'));
     }
     const before = (await jobs()).length, result = await invoke('variations.run');
-    assert.equal(result.status, 'submitted'); assert.equal(result.adopted, true);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, result); assert.equal(result.adopted, true);
     const submitted = (await jobs()).slice(before);
     assert.equal(submitted.length, 1);
     assert.deepEqual(submitted[0].prompt['459:500'].inputs, { sampling_mode: 'off' });
