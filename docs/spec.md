@@ -1490,8 +1490,11 @@ Each Load Image row owns one ordered image set, seeded with its exact recorded
 current resource while the parameter stays off. Existing ComfyUI root-qualified
 references, native browser Files and engine-host image paths can be added over multiple turns and mixed;
 explicit source references retain `{kind:"reference",value,source,origin,root}`.
-The captured origin includes source/address/kind/incarnation. Selection is immediate
-without an acquisition spinner, browser byte GET, File conversion or image PUT.
+The captured origin includes source/address/kind/incarnation. Selection is immediate:
+membership requires no acquisition spinner, browser byte GET, File conversion or
+image PUT. Separately, the advisory burn warning reads each chosen image once per
+retained item identity through the source-fenced byte service to extract its
+generation facts; those reads do not gate membership or convert it into a File.
 Native thumbnail and explicit peek displays remain independent shared-policy work.
 History preparation reads source references cache-first through Ingest, checks their
 origins before/after reads and before sealing, and archives exact bytes. Existing

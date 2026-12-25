@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter } = require('./variation-add-helpers.cjs');
 const { captureReviewRegions } = require('./variation-capture-helpers.cjs');
+const { tabFromSuffixToRun, decodedImagePixel } = require('./recipe-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 (async () => {
@@ -23,7 +24,7 @@ const KZ = `(await import('/store/instance.js')).appStore`;
       const graph=Object.fromEntries(roots.map((root,i)=>[String(11+i),{class_type:'LoadImage',inputs:{image:name+(root==='input'?'':` [${root}]`)},_meta:{title:'Repeated image'}}]));
       const fullText='  complete current first line\n\nsecond line with trailing spaces  ';
       graph['14']={class_type:'SaveImage',inputs:{images:['13',0],filename_prefix:fullText}};
-      assert((await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reset:true,publishInputs:[item(0)],publishTemps:[item(2)],publish:[item(1),{name:'catalogue-roots.png',fixture:'flux-lora.png',graph,width:640,height:480}]})})).ok);
+       assert((await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reset:true,captureEnqueue:true,publishInputs:[item(0)],publishTemps:[item(2)],publish:[item(1),{name:'catalogue-roots.png',fixture:'flux-lora.png',graph,width:640,height:480}]})})).ok);
       await cdp.goto(ENGINE+'/#fake#catalogue-roots.png');
       await cdp.poll('!!document.querySelector(".card .variations")',20000);
       await cdp.evaluate(`(async()=>{await fetch('/api/collections/fake/entries/catalogue-roots.png/bytes');return ${KZ}.handles.invoke('variations.open',{id:'fake:catalogue-roots.png'})})()`);
@@ -34,6 +35,10 @@ const KZ = `(await import('/store/instance.js')).appStore`;
         await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'})`);
         await cdp.poll(`document.querySelector(${JSON.stringify(selector+' img')})?.naturalWidth>0`);
         const actual=await cdp.evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}),img=el.querySelector('img'),c=document.createElement('canvas');c.width=c.height=1;const x=c.getContext('2d');x.drawImage(img,0,0,1,1);return {pixels:[...x.getImageData(0,0,1,1).data],src:img.currentSrc,hint:el.querySelector('.vz-catalogue-picture').title,aria:el.querySelector('[role=img]').getAttribute('aria-label'),title:el.querySelector('.vz-catalogue-node-name').textContent}})()`);
+        const decoded=await cdp.evaluate(`(async()=>{const img=document.querySelector(${JSON.stringify(selector+' img')}),pixels=await (${decodedImagePixel})(img),response=await fetch(img.currentSrc),bytes=new Uint8Array(await response.arrayBuffer());return {pixels,src:img.currentSrc,complete:img.complete,contentType:response.headers.get('content-type'),bytesBase64:btoa(String.fromCharCode(...bytes))}})()`);
+        console.log('CATALOGUE_IMAGE_DECODE',JSON.stringify({root,before:actual,decoded}));
+        fs.writeFileSync(`${E}/catalogue-${root}-decode.json`,JSON.stringify({before:actual,decoded},null,2));
+        actual.pixels=decoded.pixels;
         assert.deepEqual(actual.pixels,colors[i]);assert.equal(actual.hint,`${name} (${root})`);assert.equal(actual.aria,actual.hint);assert.equal(actual.title,'Repeated image');
         assert.equal(new URL(actual.src).searchParams.get('kind')??'output',root);pixels.push({root,...actual});
       }
@@ -53,7 +58,10 @@ const KZ = `(await import('/store/instance.js')).appStore`;
       await cdp.clickAt('[data-image-id="11.image"] .vz-image-remove button');
       await cdp.clickAt('[data-image-id="11.image"] .vz-parameter-remove');await addParameter(cdp,'11.image');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-image-id=\\"11.image\\"] .vz-image-tile").length'),0);
-      await cdp.clickAt('.vz-run');await cdp.poll('document.querySelector(".vz-error").textContent.includes("at least one image")');await shot('current-empty-error');
+       await cdp.poll('document.querySelector(".vz-messages")?.textContent.includes("at least one image") && document.querySelector(".vz-run").disabled');
+       await cdp.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
+       assert.equal((await(await fetch(FAKE+'/__test/enqueues')).json()).length,0,'empty image set sends nothing');
+       await shot('current-empty-error');
       fs.writeFileSync(`${E}/catalogue-root-pixels.json`,JSON.stringify({pixels,fullText},null,2));
       assert.deepEqual(errors,[]);console.log('PASS catalogue same-name input/output/temp decoded RGBA, explicit root, repeated node cards and full image hints');return;
     }
@@ -64,7 +72,7 @@ const KZ = `(await import('/store/instance.js')).appStore`;
       await cdp.poll('document.querySelectorAll(".vz-catalogue-row").length>10');
       assert.equal(await cdp.evaluate('document.querySelectorAll(".vz-catalogue-section-name,.vz-catalogue-node").length'),0);
       assert(await cdp.evaluate('(()=>{const ids=[...document.querySelectorAll(".vz-catalogue-row")].map(el=>el.dataset.catalogueId);return ids.indexOf("9.denoise")<ids.indexOf("9.scheduler")})()'));
-      assert(await cdp.evaluate('[...document.querySelectorAll(".vz-catalogue-current")].every(el=>getComputedStyle(el).color!==getComputedStyle(el.parentElement.querySelector(".vz-catalogue-name")).color)'));
+      assert(await cdp.evaluate('[...document.querySelectorAll(".vz-catalogue-current")].every(el=>getComputedStyle(el).color!==getComputedStyle(el.closest(".vz-catalogue-context").querySelector(".vz-catalogue-name")).color)'));
       await shot('real-catalogue');
       for (const id of ['43.image','9.denoise','2.text','9.scheduler']) await addParameter(cdp,id);
       const current='[data-enum-id="9.scheduler"] .vz-enum-current';
@@ -100,8 +108,7 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     const layouts=[];
     for(const [width,height] of [[1600,1000],[1024,768],[768,600],[500,700],[360,640],[1024,360]]){
       await cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
-      await cdp.evaluate('document.querySelector(".vz-suffix").focus()');await cdp.keyTrusted('Tab',{vk:9});
-      await cdp.poll('document.activeElement.matches(".vz-run")');
+      await tabFromSuffixToRun(cdp);
       const g=await cdp.evaluate(`(()=>{const r=s=>document.querySelector(s).getBoundingClientRect(),v=r('.vz-body-scroll'),c=r('.vz-catalogue'),m=r('.vz-left'),s=r('.vz-right'),b=r('.vz-run');return {width:innerWidth,height:innerHeight,tracks:c.right<m.left&&m.right<s.left,run:b.left>=v.left-1&&b.right<=v.right+1&&b.bottom<=v.bottom+1&&b.top>=v.top,nowrap:[...document.querySelectorAll('.vz-catalogue-context .single-line-text')].every(el=>getComputedStyle(el).whiteSpace==='nowrap'),overflow:document.querySelector('.vz-body-scroll').scrollWidth-document.querySelector('.vz-body-scroll').clientWidth}})()`);
       assert(g.tracks&&g.run&&g.nowrap);if(width>=1024)assert(g.overflow<=1);layouts.push(g);await shot(`cards-${width}x${height}`);
     }

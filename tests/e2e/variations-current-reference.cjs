@@ -19,7 +19,10 @@ module.exports=async({cdp,ENGINE,FAKE,E,KZ,write})=>{
   assert.deepEqual(await cdp.evaluate('[...document.querySelectorAll("[data-image-kind]")].map(el=>el.dataset.imageName)'),[name]);
   await addParameter(cdp,'9.denoise');await cdp.clickAt('[data-param-key="9.denoise"] .mode-switch button:last-child');
   await write('[data-param-key="9.denoise"] .vz-value-field input','0.5');
-  const result=await cdp.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);assert.equal(result.adopted,true);assert.equal(result.submitted,1);
+  await settledCount(cdp, '1');
+  const result=await cdp.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
+  console.log('REFERENCE_RUN_RESULT',JSON.stringify({result,visible:await cdp.evaluate('({reason:document.querySelector(".vz-messages")?.textContent,count:document.querySelector(".vz-count")?.textContent,disabled:document.querySelector(".vz-run")?.disabled})'),transport:await transport.snapshot()}));
+  assert.equal(result.adopted,true);assert.equal(result.submitted,1);
   const jobs=await(await fetch(FAKE+'/__test/enqueues')).json();assert.equal(jobs.length,1);assert.equal(jobs[0].prompt['11'].inputs.image,current);
   const record=await transport.snapshot();
   assert.deepEqual(record.rules.map(rule=>rule.matches),[1,1,1,1]);

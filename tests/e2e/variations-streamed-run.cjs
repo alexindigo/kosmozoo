@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { observeVariationReplies } = require('./recipe-helpers.cjs');
 
 const { E2E_ENGINE: engine, E2E_FAKE: fake, E2E_EVIDENCE: evidence } = process.env;
 const count = 230, after = 12, reject = 1;
@@ -30,6 +31,7 @@ const get = async url => {
     name, fixture: 'flux-basic.png', graph, width: 80, height: 60, color: [48 + i % 64, 64 + i % 43, 100 + i % 87, 255],
   })) });
   const page = await CDP.launch(19454, { windowSize: '1440,900' });
+  const diagnostics = await observeVariationReplies(page);
   const KZ = "(await import('/store/instance.js')).appStore";
   const evaluate = expression => page.evaluate(`(async()=>(${expression}))()`);
   const invoke = (command, args = {}) => evaluate(`${KZ}.handles.invoke(${JSON.stringify(command)},${JSON.stringify(args)})`);
@@ -53,12 +55,12 @@ const get = async url => {
       const center = r => [r.x + r.width / 2, r.y + r.height / 2];
       const buttonRange = document.createRange();
       buttonRange.selectNodeContents(button);
-      return { slot: box(slot), status: box(status), spinner: spinnerBox, spinnerWidth: spinner.offsetWidth, label: labelBox,
+       return { slot: box(slot), submission: box(slot.querySelector('.vz-submission-slot')), actionSlot: box(slot.querySelector('.vz-run-action')), status: box(status), spinner: spinnerBox, spinnerWidth: spinner.offsetWidth, label: labelBox,
         glyphs: range.getBoundingClientRect().toJSON(), text: label.textContent, untruncated: label.scrollWidth <= label.clientWidth,
         cancel: cancelBox, cancelText: button.textContent, cancelGlyphs: buttonRange.getBoundingClientRect().toJSON(),
         hittable: button.contains(document.elementFromPoint(...center(cancelBox))) && !button.disabled };
     })()`);
-    const { slot, status, spinner, spinnerWidth, label, glyphs, untruncated, text, cancel: action, cancelText, cancelGlyphs, hittable } = geometry;
+     const { slot, submission, actionSlot, status, spinner, spinnerWidth, label, glyphs, untruncated, text, cancel: action, cancelText, cancelGlyphs, hittable } = geometry;
     const at = `${size.join('x')}: ${text}`;
     const inside = (outer, inner) => inner.width > 0 && inner.height > 0 &&
       inner.left >= outer.left - 1 && inner.right <= outer.right + 1 &&
@@ -67,14 +69,14 @@ const get = async url => {
     const viewport = { left: 0, top: 0, right: size[0], bottom: size[1] };
     assert.equal(text, expected, at);
     assert(untruncated && inside(label, glyphs), `${at}: full counter fits`);
-    assert(inside(slot, label) && inside(slot, spinner) && inside(viewport, status), `${at}: visible status row`);
+     assert(inside(submission, label) && inside(submission, spinner) && inside(slot, submission) && inside(viewport, status), `${at}: visible status row`);
     assert(Math.abs(center(spinner, 'y', 'height') - center(label, 'y', 'height')) <= 1, `${at}: spinner and counter share a centerline`);
     // Rotation changes the bounding box, not the spinner's layout width.
     const spinnerStart = center(spinner, 'x', 'width') - spinnerWidth / 2;
-    assert(Math.abs((spinnerStart + label.right) / 2 - center(slot, 'x', 'width')) <= 1, `${at}: status group is centered`);
+     assert(Math.abs((spinnerStart + label.right) / 2 - center(submission, 'x', 'width')) <= 1, `${at}: status group is centered in its submission slot`);
     assert.equal(cancelText, 'Cancel Run', at);
-    assert(hittable && inside(action, cancelGlyphs) && inside(slot, action) && inside(viewport, action), `${at}: full Cancel button visible and actionable`);
-    assert(action.top >= status.bottom - 1, `${at}: Cancel is in a separate row`);
+     assert(hittable && inside(action, cancelGlyphs) && inside(actionSlot, action) && inside(slot, actionSlot) && inside(viewport, action), `${at}: full Cancel button visible and actionable`);
+     assert(actionSlot.left>=submission.right-1||actionSlot.right<=submission.left+1||actionSlot.top>=submission.bottom-1||actionSlot.bottom<=submission.top+1, `${at}: Cancel has an independent non-overlapping action slot`);
     return geometry;
   };
   const errors = await collectPageErrors(page);
@@ -193,9 +195,11 @@ const get = async url => {
     assert.deepEqual(errors, []);
     console.log(`PASS: ${visible}; ${admitted - 1} confirmed, one rejected sibling, ${count - admitted} unsent; recalled ${count} original targets and Steps=30; no page errors`);
   } catch (error) {
+    await diagnostics.report(error);
     console.error(`Streamed run failed at ${stage}:`, error);
     throw error;
   } finally {
+    diagnostics.close();
     await activity({ releaseEnqueues: true }).finally(() => page.close());
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

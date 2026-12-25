@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { installRunTransport } = require('./run-transport.cjs');
+const { retainedRunOnSnapshot } = require('./recipe-helpers.cjs');
 
 // Selectable consumer scenario: new raw leaves use the existing ticket/decision
 // protections, with genuine held acknowledgements and no replay of typed Run.
@@ -19,7 +20,11 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
     if (await cdp.evaluate('!!document.querySelector(".vz-discard")')) await cdp.clickAt('.vz-discard-confirm');
     await cdp.poll('!document.querySelector(".vz-panel")');
   };
-  const snapshot = () => cdp.evaluate(`({fields:[...document.querySelectorAll('.vz-panel input:not([type=file]),.vz-panel textarea,.vz-panel select')].map(el=>[el.getAttribute('aria-label'),el.value,el.checked]),files:document.querySelector('.vz-imgfilespick')===window.__rawFileInput&&[...window.__rawFileInput.files].every((file,i)=>file===window.__rawFiles[i])})`);
+  const snapshot = async (running = false) => {
+    const state = await cdp.evaluate(`({fields:[...document.querySelectorAll('.vz-panel input:not([type=file]),.vz-panel textarea,.vz-panel select')].map(el=>[el.getAttribute('aria-label'),el.value,el.checked]),fixed:[...document.querySelectorAll('.vz-run-on-fixed')].map(el=>el.textContent),files:document.querySelector('.vz-imgfilespick')===window.__rawFileInput&&[...window.__rawFileInput.files].every((file,i)=>file===window.__rawFiles[i])})`);
+    console.log('RUN_ON_SNAPSHOT', JSON.stringify({ running, state }));
+    return retainedRunOnSnapshot(state, running);
+  };
   const setup = async (caseName = 'newer') => {
     for (const name of ['object', 'array', 'wrapped', 'nullable', 'unknown', 'connection', 'flag', 'choice']) {
       try { await addParameter(cdp, `92:105.${name}`); }
@@ -110,8 +115,7 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
       // Public field focus uses native reveal. Run has no programmatic focus
       // intent in the product; its real keyboard navigation is Tab from Suffix.
       if (selector === '.vz-run') {
-        await cdp.evaluate('document.querySelector(".vz-suffix").focus()');
-        await cdp.keyTrusted('Tab', { vk: 9 });
+        await require('./recipe-helpers.cjs').tabFromSuffixToRun(cdp);
       } else if (selector === output) {
         const reverse = width === 768 || width === 1024;
         const start = reverse ? row('connection')+' [aria-label="Remove candidate 1"]' : row('connection')+' select[aria-label$=" node"]';
@@ -156,12 +160,12 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   await hold(); await write(row('object')+' textarea','{ newer unfinished');
   await cdp.clickAt(row('object')+' .vz-parameter-remove'); await addParameter(cdp,'92:105.object');
   assert.equal(await cdp.evaluate(`document.querySelector('${row('object')} textarea').value`),'{ newer unfinished');
-  const newer = await snapshot(); assert.equal((await release()).adopted,false); await stays(); assert.deepEqual(await snapshot(),newer);
+  const newer = await snapshot(true); assert.equal((await release()).adopted,false); await stays(); assert.deepEqual(await snapshot(),newer);
   await cdp.clickAt('.vz-close'); await cdp.poll('!!document.querySelector(".vz-keep")'); await shot('newer-edit-discard'); await cdp.clickAt('.vz-keep'); assert.deepEqual(await snapshot(),newer);
   // Independent acknowledgement scenario: do not re-upload the prior case's
   // already accepted filename into a fake backend that rejects collisions.
   await close(); await open(); await setup('keep');
-  await hold(); const kept = await snapshot(); await cdp.clickAt('.vz-close'); await cdp.poll('!!document.querySelector(".vz-keep")'); await cdp.clickAt('.vz-keep');
+  await hold(); const kept = await snapshot(true); await cdp.clickAt('.vz-close'); await cdp.poll('!!document.querySelector(".vz-keep")'); await cdp.clickAt('.vz-keep');
   assert.equal((await release()).adopted,true); await stays(); assert.deepEqual(await snapshot(),kept); await shot('keep-editing-acknowledged');
   await cdp.clickAt('.vz-close'); await cdp.poll('!document.querySelector(".vz-panel")');
   for (const mode of ['partial','uncertain']) {

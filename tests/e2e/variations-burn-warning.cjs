@@ -5,6 +5,7 @@ const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
 const { waitForInputPicker, waitForSelectedPreviews } = require('./image-picker-helpers.cjs');
 const { addParameter, removeRecordedImage, settledCount, variationInvoker } = require('./variation-add-helpers.cjs');
+const { observeVariationReplies } = require('./recipe-helpers.cjs');
 
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:19910';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:19914';
@@ -45,6 +46,7 @@ async function main() {
   await activity(ANOTHER, { publish: [published(donorImage, model, seed, [102, 82, 123, 255], 2100000102)] });
 
   const cdp = await CDP.launch(9374, { windowSize: '1600,1000' });
+  const diagnostics = await observeVariationReplies(cdp);
   const invoke = variationInvoker(cdp, STORE);
   const text = selector => `document.querySelector(${q(selector)})?.textContent`;
   const red = (host, n) => `Made by ${model} on ${host} with seed ${seed}; this run uses the same model and host (same seed on ${n} ${n === 1 ? 'job' : 'jobs'}).`;
@@ -78,15 +80,15 @@ async function main() {
         return {fixed,bounds,text:warning.textContent,tip:live.title,
           overflow:s.textOverflow==='ellipsis'||warning.scrollWidth>warning.clientWidth||warning.scrollHeight>warning.clientHeight,
           visible:bounds.width>0&&bounds.height>0&&bounds.left>=viewport.left&&bounds.right<=viewport.right&&bounds.top>=viewport.top&&bounds.bottom<=viewport.bottom,
-          aboveRun:bounds.bottom===r(live).bottom&&bounds.bottom<=fixed[0].top,
-          standalone:warning.parentElement===live&&!find('.vz-message-content').contains(warning),
+           aboveRun:r(warning.parentElement).bottom===r(live).bottom&&bounds.bottom<=fixed[0].top,
+           standalone:warning.parentElement.matches('.vz-job-warnings')&&warning.parentElement.parentElement===live&&!find('.vz-message-content').contains(warning)&&r(find('.vz-message-content')).bottom<=r(warning.parentElement).top,
           announcement:warning.closest('[role="status"]')===live&&live.getAttribute('aria-live')==='polite'&&live.getAttribute('aria-atomic')==='true',
           tone:s.color,wanted};
       })()`);
       if (count) {
         assert.equal(state.text, count);
         assert(!state.overflow, `${level} summary must not be clipped at ${width}px: ${JSON.stringify(state)}`);
-        assert(state.visible && state.aboveRun && state.standalone, `${level} summary must be in its own visible block directly above Run at ${width}px`);
+         assert(state.visible && state.aboveRun && state.standalone, `${level} summary must be in the independent visible warning slot above Run at ${width}px: ${JSON.stringify(state)}`);
         assert(state.announcement && state.tip.includes(count), 'summary shares the existing status announcement and tooltip');
         assert.equal(state.tone, state.wanted, `${level} summary color at ${width}px`);
       } else assert.equal(state.text, undefined, 'no summary when no jobs are at risk');
@@ -226,6 +228,8 @@ async function main() {
     await check(target, 'red', red('fake', 1), redBulk, 2);
     assert.deepEqual(errors, [], 'no uncaught page errors');
   } catch (error) {
+    await diagnostics.report(error);
+    diagnostics.close();
     await cdp.close().catch(closeError => console.error('Chromium shutdown:', closeError.message, cdp.exit));
     throw error;
   }

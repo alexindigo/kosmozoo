@@ -18,6 +18,7 @@ module.exports = async ({ cdp, check = () => {} }) => {
     const rows = await cdp.evaluate(`(() => [...document.querySelectorAll(${JSON.stringify(selector)})].map(tile => {
       const box=tile.getBoundingClientRect(), image=tile.querySelector('img'), rect=image?.getBoundingClientRect(), style=image&&getComputedStyle(image);
       return {name:tile.dataset.imageName||tile.dataset.inputName||tile.getAttribute('aria-label'),width:box.width,height:box.height,
+        minimum:parseFloat(getComputedStyle(tile).getPropertyValue('--vz-input-tile-size')),
         natural:image&&[image.naturalWidth,image.naturalHeight],fit:style?.objectFit,position:style?.objectPosition,
         center:rect&&[Math.abs(rect.x+rect.width/2-box.x-box.width/2),Math.abs(rect.y+rect.height/2-box.y-box.height/2)]};
     }))()`);
@@ -25,7 +26,7 @@ module.exports = async ({ cdp, check = () => {} }) => {
     assert(rows.length >= 3, `${label}: missing mixed-aspect tiles`);
     for (const row of rows) {
       if (Math.abs(row.width-row.height) > .5 || row.width <= 0) problems.push(`${label}/${row.name}: ${row.width} × ${row.height}`);
-      if (picker && (Math.abs(row.width-96) > .5 || Math.abs(row.height-96) > .5)) problems.push(`${label}/${row.name}: picker must be 96 px`);
+      if (picker && (!Number.isFinite(row.minimum) || row.width < row.minimum - .5 || Math.abs(row.width-rows[0].width) > .5)) problems.push(`${label}/${row.name}: picker tiles must be equal and at least the CSS minimum`);
       if (row.natural && (row.fit !== 'contain' || row.position !== '50% 50%' || row.center.some(n => n > .5))) problems.push(`${label}/${row.name}: preview must be contained and centred`);
     }
     console.log(label, JSON.stringify(rows));
@@ -64,7 +65,9 @@ module.exports = async ({ cdp, check = () => {} }) => {
     await addParameter(cdp, '470.image');
     await removeRecordedImage(cdp, '470.image');
     await openImageAdd(cdp);await cdp.clickAt('.vz-input-trigger');await waitForInputPicker(cdp);
+    await cdp.clickAt('.vz-input-search');
     await cdp.send('Input.insertText',{text:'square-check-'});
+    assert.equal(await cdp.evaluate("document.querySelector('.vz-input-search').value"),'square-check-');
     await cdp.poll("document.querySelectorAll('.vz-input-option').length===3");
     await cdp.poll("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.complete&&img.naturalWidth>0)");
     await inspect('picker','.vz-input-option',true);
@@ -89,7 +92,7 @@ module.exports = async ({ cdp, check = () => {} }) => {
     fs.writeFileSync(`${out}/panel-detail.png`,Buffer.from(shot.data,'base64'));
     fs.writeFileSync(`${out}/geometry.json`,JSON.stringify({records,problems},null,2));
     assert.deepEqual(problems,[],'all contact-sheet and picker allocations stay square with centred, contained images');
-    check('mixed-aspect selected tiles stay square across widths; picker tiles stay 96 px square',true);
+    check('mixed-aspect selected tiles stay square across widths; picker squares fill equally above their CSS minimum',true);
   } finally {
     await cdp.evaluate(`(async()=>{${KZ}.handles.invoke('variations.close');return true})()`);
     if(await cdp.evaluate("!!document.querySelector('.vz-discard')")) await cdp.clickAt('.vz-discard-confirm');
