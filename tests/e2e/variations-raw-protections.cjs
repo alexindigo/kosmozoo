@@ -9,7 +9,7 @@ const { retainedRunOnSnapshot } = require('./recipe-helpers.cjs');
 module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
   const row = name => `[data-candidate-id="92:105.${name}"]`;
-  const invoke = (id, args = {}) => cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp, KZ);
   const jobs = async () => (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
   const open = async () => {
     await invoke('variations.open', { id: 'fake:allparams_00001_.png' });
@@ -67,7 +67,7 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   await setup();
   // Ordered whole candidates: blank is invalid, actions preserve exact spelling.
   await cdp.clickAt(row('object') + ' .vz-candidate-add');
-  await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
+  await settledCount(cdp); await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
   await cdp.poll('document.querySelector(".vz-messages").textContent.includes("complete JSON")&&document.querySelector(".vz-run").disabled');
   await shot('empty-candidate-error');
   await write(row('object') + ' .vz-candidate-entry:nth-child(2) textarea', '{}');
@@ -77,25 +77,25 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   await cdp.clickAt(row('object') + ' [aria-label="Move candidate 1 down"]');
   await cdp.clickAt(row('object') + ' [aria-label="Remove candidate 2"]');
   await cdp.clickAt(row('object') + ' [aria-label="Remove candidate 1"]');
-  await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
+  await settledCount(cdp); await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
   await cdp.poll('document.querySelector(".vz-messages").textContent.includes("at least one")&&document.querySelector(".vz-run").disabled'); await shot('zero-json-candidates');
   await cdp.clickAt(row('object') + ' .vz-candidate-add');
   await write(row('object') + ' textarea', ' { "kept": 9007199254740993 } ');
   await cdp.clickAt(row('flag') + ' .vz-typed-options label:nth-child(2) input');
-  await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
+  await settledCount(cdp); await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
   await cdp.poll('document.querySelector(".vz-messages").textContent.includes("at least one")&&document.querySelector(".vz-run").disabled');
   await cdp.evaluate(`document.querySelector('${row('flag')}').scrollIntoView({block:'center'})`); await shot('empty-boolean-error');
   await cdp.clickAt(row('flag') + ' .vz-typed-options label:nth-child(2) input');
   await cdp.evaluate(`document.querySelector('${row('choice')}').scrollIntoView({block:'center'})`); await shot('typed-option-states');
   assert.deepEqual(await cdp.evaluate(`[...document.querySelectorAll('${row('choice')} .vz-typed-options .single-line-text')].map(el=>el.textContent)`), ['false','null','0','"0"']);
   await cdp.clickAt(row('choice') + ' .vz-typed-options label:nth-child(3) input');
-  await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
+  await settledCount(cdp); await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
   await cdp.poll('document.querySelector(".vz-messages").textContent.includes("at least one")&&document.querySelector(".vz-run").disabled'); await shot('empty-typed-options');
   await cdp.clickAt(row('choice') + ' .vz-typed-options label:nth-child(3) input');
   const output = row('connection') + ' select[aria-label$=" output"]';
   const chooseOutput = value => cdp.evaluate(`(()=>{const el=document.querySelector('${output}');el.value=${JSON.stringify(value)};el.dispatchEvent(new Event('change',{bubbles:true}))})()`);
   await chooseOutput('');
-  await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
+  await settledCount(cdp); await cdp.clickAt('.vz-run'); assert.equal(await jobs(), 0);
   await cdp.evaluate(`document.querySelector('${row('connection')}').scrollIntoView({block:'center'})`); await shot('connection-slot-error');
   assert.deepEqual(await cdp.evaluate(`[...document.querySelector('${output}').options].map(option=>option.value)`), ['', '0']);
   // Impossible known slots are absent, not disabled or offered as editable text.

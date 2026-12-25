@@ -13,7 +13,7 @@ const fileSetup = async (cdp) => {
 };
 
 async function verifyFileReadiness({ cdp, KZ, FAKE, check }) {
-  const invoke = (id, args = {}) => cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp, KZ);
   for (const [name, args] of [
     ['single', { id: 'fake:flux-controlnet.png' }],
     ['mixed batch', { ids: ['fake:flux-controlnet.png', 'another:flux-controlnet.png'], bulk: true }],
@@ -74,7 +74,7 @@ async function verifyFileReadiness({ cdp, KZ, FAKE, check }) {
 }
 
 module.exports = async ({ cdp, check, FAKE, KZ }) => {
-  const invoke = (id, args = {}) => cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp, KZ);
   const open = async (file = 'flux-basic.png', fresh = true) => {
     await invoke('variations.open', { id: `fake:${file}` });
     await cdp.poll(`document.querySelectorAll('.vz-catalogue-row').length>0`);
@@ -138,6 +138,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
   await test('replacement: one Promise, captured destination, busy conflicting request and fresh scalar mount', async () => {
     await open();
     await type('.vz-prefix', 'edited');
+    await settledCount(cdp);
     const original = await state();
     const requested = await cdp.evaluate(`(async()=>{const kz=${KZ};kz.handles.invoke('selection.clear');kz.handles.invoke('selection.set',{id:'fake:flux-lora.png',value:true});
       window.__replace=kz.handles.invoke('variations.open',{target:'selected',bulk:true});

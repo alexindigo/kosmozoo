@@ -81,6 +81,7 @@ const get = async (base, path) => (await fetch(base + path)).json();
     await shot('run-on-check-failed');
     // A blocked Run says why and sends nothing; Retry stays available.
     await c.evaluate(`(()=>{window.__runRequests=0;const original=window.fetch;window.__restoreRunFetch=()=>{window.fetch=original};window.fetch=(url,options)=>{if(/\\/features\\/variations\\/(run|history)/.test(String(url))&&options?.method==='POST')window.__runRequests++;return original(url,options)}})()`);
+    await require('./variation-add-helpers.cjs').joinEditorPublication(c);
     assert(await c.evaluate(`document.querySelector('.vz-run').disabled`), 'Run waits for a valid engine plan');
     await c.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
     await c.poll(`/Nothing was sent\\.$/.test(document.querySelector('.vz-error')?.textContent??'')`);
@@ -116,6 +117,7 @@ const get = async (base, path) => (await fetch(base + path)).json();
     await c.clickAt(`[data-enum-id="${unet}"] .vz-conflict-pick`);
     await c.poll(`!document.querySelector('[data-enum-id="${unet}"]').classList.contains('vz-conflict')`);
     const before = (await get(F, '/__test/enqueues')).length;
+    await settledCount(c);
     proof.blocked = await c.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
     assert.equal(proof.blocked.status, 'invalid'); assert.equal((await get(F, '/__test/enqueues')).length, before, 'node conflict sends nothing');
     // The same resolution on a host that has every node runs there only.

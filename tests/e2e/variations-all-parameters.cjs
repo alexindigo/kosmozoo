@@ -39,6 +39,7 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     console.log('KEYBOARD_TRANSFER', await cdp.evaluate('({panels:document.querySelectorAll(".vz-parameter").length,active:document.activeElement.outerHTML})'));
     await cdp.poll('document.activeElement.matches(".vz-parameter-name")');
     await write(candidate('object') + ' textarea', '{ "unfinished":');
+    await settledCount(cdp);
     await cdp.clickAt('.vz-run');
     await cdp.poll('document.querySelector(".vz-messages").textContent.includes("complete JSON")&&document.querySelector(".vz-run").disabled');
     assert.equal((await (await fetch(FAKE + '/__test/enqueues')).json()).length, 0);

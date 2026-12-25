@@ -27,7 +27,7 @@ const request = async (base, path, body) => {
   const c = await CDP.launch(19897, { windowSize: '1400,900' }), errors = await collectPageErrors(c);
   let limit;
   const observations = [];
-  const invoke = (id, args = {}) => c.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  const invoke = require('./variation-add-helpers.cjs').variationInvoker(c, KZ);
   const field = (selector, value) => c.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
   const record = async name => {
     const count = await settledCount(c, undefined, { timeout: 5000 }).catch(() => c.evaluate(`document.querySelector('.vz-count')?.textContent`));

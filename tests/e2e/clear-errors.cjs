@@ -20,7 +20,7 @@ const request = async (base, path, body) => {
   } }] });
   const c = await CDP.launch(19917, { windowSize: '1400,900' }), errors = await collectPageErrors(c);
   const observations = [];
-  const invoke = (id, args = {}) => c.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  const invoke = require('./variation-add-helpers.cjs').variationInvoker(c, KZ);
   const field = (selector, value) => c.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
   const shot = async name => fs.writeFileSync(`${D}/${name}.png`, Buffer.from((await c.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   try {

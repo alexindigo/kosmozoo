@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
-const { addParameter } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { captureReviewRegions } = require('./variation-capture-helpers.cjs');
 const { tabFromSuffixToRun, decodedImagePixel } = require('./recipe-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, E = process.env.E2E_EVIDENCE;
@@ -161,6 +161,7 @@ async function thumbnailTransitions({ cdp, addresses, colors }) {
       await cdp.clickAt('[data-image-id="11.image"] .vz-image-remove button');
       await cdp.clickAt('[data-image-id="11.image"] .vz-parameter-remove');await addParameter(cdp,'11.image');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-image-id=\\"11.image\\"] .vz-image-tile").length'),0);
+       await settledCount(cdp);
        await cdp.poll('document.querySelector(".vz-messages")?.textContent.includes("at least one image") && document.querySelector(".vz-run").disabled');
        await cdp.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
        assert.equal((await(await fetch(FAKE+'/__test/enqueues')).json()).length,0,'empty image set sends nothing');
@@ -247,7 +248,7 @@ async function thumbnailTransitions({ cdp, addresses, colors }) {
     const link='[data-candidate-id="92:105.connection"]';
     if (unknown) {
       const slot=link+' input[type=text]';
-      await write(slot,'1e');await cdp.clickAt('.vz-run');
+      await write(slot,'1e');await settledCount(cdp);await cdp.clickAt('.vz-run');
       assert.equal(await cdp.evaluate(`document.querySelector('${slot}').value`),'1e');
       await shot('unknown-slot-error');
       await write(slot,'0');

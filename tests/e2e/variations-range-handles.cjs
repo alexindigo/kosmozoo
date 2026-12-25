@@ -30,6 +30,7 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => withRecipe({ cdp, FAKE, KZ,
   await cdp.clickAt('.vz-keep');
   await cdp.clickAt(`${row} .vz-parameter-remove`); await addParameter(cdp,'9.denoise');
   assert.deepEqual(await cdp.evaluate(`[document.querySelector(${JSON.stringify(field('From'))}).value,document.querySelector(${JSON.stringify(field('To'))}).value]`), expected);
+  await require('./variation-add-helpers.cjs').settledCount(cdp);
   const jobsBefore = (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
   assert.equal((await invoke('variations.run')).adopted, true);
   const jobs = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(jobsBefore);

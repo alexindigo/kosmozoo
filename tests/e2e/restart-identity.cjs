@@ -63,6 +63,7 @@ async function restart() {
     await invoke('feed.revealEntry', { id: `fake:${name}` });
     await c.poll(`document.querySelector(${JSON.stringify(`.card[data-name="${name}"] .selcb`)})?.checked===true`);
     await open(); await c.clickAt('.vz-current-image');
+    await settledCount(c);
     const before = (await (await fetch(F + '/__test/enqueues')).json()).length;
     // The engine never removes its last source; keep another one registered.
     await post(B, '/api/collections', { name: 'restart-other', address: `127.0.0.2:${new URL(F).port}` });

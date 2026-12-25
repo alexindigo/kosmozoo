@@ -93,7 +93,7 @@ const selectors = {sidebar:'.vz-right',body:'.vz-sidebar-body',count:'.vz-count-
         }
         await field(selector,'');
       }
-      await c.poll(`!document.querySelector('.vz-run').disabled`,20000);
+      await settledCount(c, undefined, { and: "!document.querySelector('.vz-run').disabled", timeout: 20000 });
       await c.evaluate(`(async()=>{window.stableRun=${KZ}.handles.invoke('variations.run');return true})()`);
       await c.poll(`document.querySelector('.vz-submitting')?.textContent.includes('Submitting')`,20000);
       await sample(`${width}:submitting`,baseline);

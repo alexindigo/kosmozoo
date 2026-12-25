@@ -10,6 +10,30 @@ async function waitForUploadGate(base,{read=fetch,pause=require('node:timers/pro
     await pause(25,undefined,{signal});
   }
 }
+function startLifecycleRun(cdp, store) {
+  return cdp.evaluate(`(async()=>{
+    window.__lifecycleRunOutcome={state:'pending'};
+    window.__lifecycleRun=${store}.handles.invoke('variations.run');
+    window.__lifecycleRun.then(value=>window.__lifecycleRunOutcome={state:'settled',value},
+      error=>window.__lifecycleRunOutcome={state:'rejected',error:String(error)});
+    return true;
+  })()`);
+}
+async function lifecycleUploadGate(cdp, base, { wait = waitForUploadGate, report = console.error } = {}) {
+  try { return await wait(base); }
+  catch (error) {
+    try {
+      report('lifecycle upload gate failure', await cdp.evaluate(`({
+        outcome:window.__lifecycleRunOutcome,
+        count:document.querySelector('.vz-count')?.textContent,
+        busy:document.querySelector('.vz-count')?.getAttribute('aria-busy'),
+        disabled:document.querySelector('.vz-run')?.disabled,
+        messages:document.querySelector('.vz-messages')?.textContent
+      })`));
+    } catch (diagnosticError) { report('lifecycle diagnostic unavailable', diagnosticError.message); }
+    throw error;
+  }
+}
 module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
   const invoke=require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
   const http=async(base,path,method='GET',body)=>{const r=await fetch(base+path,{method,headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});assert(r.ok,`${path}: ${r.status}`);return r.json()};
@@ -92,8 +116,8 @@ module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
     await http(FAKE,'/__fixture/upload-gate','POST',{action:'arm',name:'lifecycle-handoff.png'});uploadGate=true;
     await cdp.poll("document.querySelectorAll('[data-image-kind=upload]').length===1&&!document.querySelector('.vz-image-check')");
     await settledCount(cdp, { test: 'Number(count)>0' });
-    await cdp.evaluate(`(async()=>{window.__lifecycleRun=${KZ}.handles.invoke('variations.run');return true})()`);
-    const gate=await waitForUploadGate(FAKE);
+    await startLifecycleRun(cdp,KZ);
+    const gate=await lifecycleUploadGate(cdp,FAKE);
     assert.equal(gate.name,'lifecycle-handoff.png');assert.equal(gate.released,false);
     assert.equal(gate.receipt.name,'lifecycle-handoff.png');assert.equal(gate.receipt.status,200);
     const uploadedName=gate.receipt.response.name;
@@ -120,3 +144,5 @@ module.exports=async({cdp,ENGINE,FAKE,KZ,check})=>{
   }
 };
 module.exports.waitForUploadGate=waitForUploadGate;
+module.exports.startLifecycleRun=startLifecycleRun;
+module.exports.lifecycleUploadGate=lifecycleUploadGate;

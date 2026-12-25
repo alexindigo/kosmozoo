@@ -101,6 +101,7 @@ module.exports = async ({ page, evaluate, invoke, list, write, panel, waitRun, E
     await addParameter(page, '9.denoise'); await page.clickAt('[data-param-key="9.denoise"] .mode-switch button[title="Value"]');
     await write('[data-param-key="9.denoise"] .vz-value-field input', '1e');
     await page.poll('document.querySelector(".vz-run")?.disabled&&document.querySelector(".vz-messages")?.textContent.includes("number")');
+    await settledCount(page);
     assert.equal((await invoke('variations.run')).status, 'invalid');
     assert.equal((await list()).items.length, 1, 'invalid UI setup cannot start a capture');
     const captured = await rejectedNumericCapture(page, originalId);

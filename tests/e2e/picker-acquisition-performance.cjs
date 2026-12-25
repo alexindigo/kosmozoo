@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { sleep } = require('./cdp.cjs');
+const { settledCount } = require('./variation-add-helpers.cjs');
 const { canonicalEntryUrl, recordEntryRead, assertExactEntryReads, installEntryReplyHold } = require('./entry-read-helpers.cjs');
 
 function scrollTurn(elapsed, visited, atEnd) {
@@ -154,7 +155,7 @@ async function runReferences(page,evidence){
   const fake=process.env.E2E_FAKE;
   assert((await fetch(fake+'/__test/activity',{method:'POST',body:JSON.stringify({captureEnqueue:true})})).ok);
   await page.keyTrusted('Escape',{vk:27});
-  await page.poll(`(()=>{const b=document.querySelector('.vz-run');return b&&!b.disabled})()`,30000);
+  await settledCount(page, undefined, { and: "(()=>{const b=document.querySelector('.vz-run');return b&&!b.disabled})()", timeout: 30000 });
   const result=await page.evaluate(`(async()=>${KZ}.handles.invoke('variations.run'))()`);
   fs.writeFileSync(`${evidence}/picker-reference-run.json`,JSON.stringify(result,null,2));
   assert.equal(result.adopted,true,JSON.stringify(result));

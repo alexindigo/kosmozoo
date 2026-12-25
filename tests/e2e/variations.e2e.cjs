@@ -459,7 +459,7 @@ async function main() {
       `);
       await addParameter(cdp, '9.denoise');
       await cdp.poll(`document.querySelectorAll('.vz-slider-row:not(.vz-off)').length > 0`, 5000);
-      await cdp.poll(`document.querySelector('.vz-run') && !document.querySelector('.vz-run').disabled`, 10000);
+      await settledCount(cdp, undefined, { and: "document.querySelector('.vz-run') && !document.querySelector('.vz-run').disabled", timeout: 10000 });
       await cdp.evaluate(`document.querySelector('.vz-run').click()`);
       const hasResult = await cdp.poll(`(document.querySelector('.vz-error')?.textContent ?? '').length > 0`, 10000)
         .then(() => true).catch(() => false);

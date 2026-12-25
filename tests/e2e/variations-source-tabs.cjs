@@ -145,6 +145,7 @@ module.exports = async ({ cdp, check }) => {
     fs.writeFileSync(workPath('artifacts', 'source-tabs-entry-reads.json'), JSON.stringify([...network.values()], null, 2));
     assertExactEntryReads(network, expectedReads);
     await cdp.keyTrusted('Escape', { vk: 27 });
+    await settledCount(cdp);
     const result = await invoke('variations.run');
     assert.equal(result.adopted, true, JSON.stringify({ result, message: await cdp.evaluate("document.querySelector('.vz-messages').textContent") }));
     const jobs = await (await fetch(FAKE + '/__test/enqueues')).json();

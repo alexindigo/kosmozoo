@@ -131,7 +131,7 @@ async function main() {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
       if (height === 461) {
         const suffix = await cdp.evaluate("document.querySelector('.vz-suffix').value");
-        await type('.vz-suffix', suffix + '{missing}'); await cdp.clickAt('.vz-run');
+        await type('.vz-suffix', suffix + '{missing}'); await settledCount(cdp); await cdp.clickAt('.vz-run');
         await cdp.poll("document.querySelector('.vz-messages').textContent.includes('token')&&document.querySelector('.vz-run').disabled");
         await type('.vz-suffix', suffix);
         const transport = await installRunTransport(cdp, [{ id: 'long-error', kind: 'target', action: 'fail', status: 400,
