@@ -37,6 +37,7 @@ import { testPng } from "./helpers/png.mjs";
 import { bulkFixtureName, bulkFixtureIndex } from "./helpers/bulk-fixtures.mjs";
 import { MEDIA, EXT_MIME, mediaExtension } from "../src/backings/mime.mjs";
 import { metaFromBytes } from "../src/extractor.mjs";
+import { publicationGraphError } from "./helpers/publication-graph.mjs";
 
 // ---------------------------------------------------------------------------
 // Minimal PNG tEXt chunk reader — just enough to pull the embedded
@@ -326,6 +327,8 @@ const handleRequest = async (req) => {
       store.set(item.name, { bytes: fixture.bytes, promptGraph: null, mtime: item.mtime ?? 2_000_000_000 + ++publishRevision });
     }
     for (const output of body.publish ?? []) {
+      const graphError = publicationGraphError(output, await (await handleRequest(new Request(new URL("/api/object_info?stock=1", url)))).json());
+      if (graphError) return new Response(graphError, { status: 400 });
       const fixture = publication(output);
       if (!fixture || !isEntryPath(output.name)) return new Response("invalid fixture output", { status: 400 });
       removed.delete(output.name);
@@ -446,8 +449,8 @@ const handleRequest = async (req) => {
   // values (denoise=1, strength=1) are not mistaken for integers. Combo
   // widgets carry their option list (the variations enum sweep axes).
   if (p === "/api/object_info") {
-    if (Object.hasOwn(objectInfoByHost, url.hostname)) return Response.json(objectInfoByHost[url.hostname]);
-    if (customObjectInfo) return Response.json(customObjectInfo);
+    if (!url.searchParams.has("stock") && Object.hasOwn(objectInfoByHost, url.hostname)) return Response.json(objectInfoByHost[url.hostname]);
+    if (!url.searchParams.has("stock") && customObjectInfo) return Response.json(customObjectInfo);
     const INT = ["INT", {}], FLOAT = ["FLOAT", {}];
     // the fixture graphs' loras, plus one the graphs don't use (a pick target)
     const LORAS = [["detail.safetensors", "style.safetensors", "other.safetensors"], {}];

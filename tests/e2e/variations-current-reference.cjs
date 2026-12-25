@@ -4,7 +4,7 @@ const {pickInput}=require('./image-picker-helpers.cjs');
 const {installRunTransport}=require('./run-transport.cjs');
 module.exports=async({cdp,ENGINE,FAKE,E,KZ,write})=>{
   const name='reference-current.png',current=name+' [input]',filename='reference-proof.png';
-  const graph={'11':{class_type:'LoadImage',inputs:{image:current}},'9':{class_type:'BasicScheduler',inputs:{denoise:1,image:['11',0]}},'14':{class_type:'SaveImage',inputs:{images:['9',0],filename_prefix:'reference'}}};
+  const graph={'11':{class_type:'LoadImage',inputs:{image:current}},'9':{class_type:'BasicScheduler',inputs:{denoise:1,image:['11',0]}},'14':{class_type:'SaveImage',inputs:{images:['11',0],filename_prefix:'reference'}}};
   assert((await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reset:true,captureEnqueue:true,publishInputs:[{name,fixture:'flux-lora.png',width:96,height:64}],publish:[{name:filename,fixture:'flux-lora.png',graph,width:640,height:480}]})})).ok);
   await cdp.goto(ENGINE+'/#fake#'+filename);await cdp.poll('!!document.querySelector(".card .variations")',20000);
   await cdp.evaluate(`(async()=>{await fetch('/api/collections/fake/entries/${filename}/bytes');return ${KZ}.handles.invoke('variations.open',{id:'fake:${filename}'})})()`);

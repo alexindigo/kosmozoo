@@ -120,7 +120,7 @@ async function main() {
       publish: [{ name, fixture: 'flux-basic.png', width: 80, height: 60, graph: {
         43: { class_type: 'LoadImage', inputs: { image: 'canny.png' } },
         9: { class_type: 'BasicScheduler', inputs: { denoise: .5, steps: 20, image: ['43', 0] } },
-        66: { class_type: 'SaveImage', inputs: { images: ['9', 0], filename_prefix: 'history-freshness' } },
+        66: { class_type: 'SaveImage', inputs: { images: ['43', 0], filename_prefix: 'history-freshness' } },
       } }] });
     a = await CDP.launch(19811, { windowSize: '1440,900' });
     b = await CDP.launch(19812, { windowSize: '1440,900' });

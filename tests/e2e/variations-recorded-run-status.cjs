@@ -11,7 +11,8 @@ const recordedFile = 'reference-workflow-with-a-recorded-gain_00001_.png';
 const graph = {
   9: { class_type: 'Text', inputs: { value: 'Mountain observatory at dusk', gain: 1, clip: ['42', 0] } },
   42: { class_type: 'CLIPLoader', inputs: { device: 'cpu' } },
-  66: { class_type: 'SaveImage', inputs: { filename_prefix: 'reference', images: ['9', 0] } },
+  43: { class_type: 'LoadImage', inputs: { image: 'canny.png' } },
+  66: { class_type: 'SaveImage', inputs: { filename_prefix: 'reference', images: ['43', 0] } },
 };
 const autoResolve = '.vz-auto-resolve';
 const deviceConflict = '[data-catalogue-id="42.device"].vz-conflict';
@@ -20,12 +21,14 @@ const heading = 'Run rejected: 1 of 1 jobs sent';
 const reason = 'Controlled sibling rejection';
 
 async function publish() {
+  const { loadImage } = await import('../helpers/comfy-object-info.mjs');
   const response = await fetch(`${fake}/__test/activity`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10000),
     body: JSON.stringify({ captureEnqueue: true, enqueueGate: { after: 1, reject: 1 }, objectInfo: {
       Text: { input: { required: { value: ['STRING', { multiline: true }], gain: ['FLOAT', { max: 1 }], clip: ['CLIP'] } } },
       CLIPLoader: { input: { optional: { device: [['default', 'cpu'], { advanced: true }] } }, output: ['CLIP'] },
-      SaveImage: { output_node: true, input: {} },
+      LoadImage: loadImage(['canny.png']),
+      SaveImage: { output_node: true, input: { required: { images: ['IMAGE'], filename_prefix: ['STRING'] } } },
     }, publish: [
       { name: conflictFile, fixture: 'flux-basic.png', graph: { ...graph, 42: { ...graph[42], inputs: { device: 'cuda' } } }, mtime: 2000000000 },
       { name: recordedFile, fixture: 'flux-basic.png', graph: { ...graph, 9: { ...graph[9], inputs: { ...graph[9].inputs, gain: 2 } } }, mtime: 2000000001 },

@@ -10,7 +10,7 @@ const names = Array.from({ length: count }, (_, i) => `stream-${String(i).padSta
 const graph = {
   43: { class_type: 'LoadImage', inputs: { image: 'canny.png' } },
   9: { class_type: 'BasicScheduler', inputs: { denoise: .5, steps: 20, image: ['43', 0] } },
-  66: { class_type: 'SaveImage', inputs: { images: ['9', 0], filename_prefix: 'streamed' } },
+  66: { class_type: 'SaveImage', inputs: { images: ['43', 0], filename_prefix: 'streamed' } },
 };
 const activity = async body => {
   const response = await fetch(`${fake}/__test/activity`, {
