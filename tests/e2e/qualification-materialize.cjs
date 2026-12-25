@@ -322,19 +322,23 @@ function performSetup(io, metadata, step) {
 
 async function waitSetupStep(step, options, ports, signal) {
   const retryable = (step.method ?? 'GET') === 'GET';
-  const budget = step.kind === 'json-equals' ? 240000 : (options.readyMs ?? defaults.readyMs);
+  const tracksProgress = step.kind === 'json-equals';
+  const budget = tracksProgress ? 1800000 : (options.readyMs ?? defaults.readyMs);
   const scope = deadline(signal, budget, ports.timers);
+  let progress = tracksProgress ? deadline(scope.signal, 60000, ports.timers) : null;
+  let lowest = Infinity;
   let last = 'no reply';
   try {
     for (;;) {
-      checkSignal(scope.signal);
+      const activeSignal = progress?.signal ?? scope.signal;
+      checkSignal(activeSignal);
       let observation;
       try {
-        observation = await httpObservation(step, { signal: scope.signal,
+        observation = await httpObservation(step, { signal: activeSignal,
           timeoutMs: retryable ? (options.probeMs ?? defaults.probeMs) : budget }, ports);
       } catch (error) {
         last = error.message;
-        checkSignal(scope.signal);
+        checkSignal(activeSignal);
         if (!retryable) throw error;
       }
       if (observation) {
@@ -342,12 +346,20 @@ async function waitSetupStep(step, options, ports, signal) {
         if (observation.status !== (step.status ?? 200)) throw new Error('Unexpected HTTP status');
         if (observation.ready) return;
         if (!retryable) throw new Error('Required response value missing');
+        const pending = observation.body?.[step.field];
+        // Only a new low is progress. Oscillation or a growing backlog must
+        // not keep an otherwise stalled size pass alive.
+        if (progress && Number.isFinite(pending) && pending < lowest) {
+          lowest = pending;
+          progress.close();
+          progress = deadline(scope.signal, 60000, ports.timers);
+        }
       }
-      await waitTick({ signal: scope.signal, ms: options.tickMs ?? defaults.tickMs }, ports.timers);
+      await waitTick({ signal: progress?.signal ?? scope.signal, ms: options.tickMs ?? defaults.tickMs }, ports.timers);
     }
   } catch (error) {
     throw new Error(`Required HTTP setup failed: ${step.method ?? 'GET'} ${step.url}: ${error.message}; last observed: ${last}`, { cause: error });
-  } finally { scope.close(); }
+  } finally { progress?.close(); scope.close(); }
 }
 
 function createSetupAdapter(options = {}, ports = {}) {

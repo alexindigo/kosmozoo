@@ -340,7 +340,7 @@ Deno.test("setup GET and JSON retry a timed out or failed probe within one overa
     const timers = testTimers(), events = []; let calls = 0;
     const adapter = createSetupAdapter({}, { timers, async fetch(_url, options) {
       calls++;
-      assert([...timers.scheduled.values()].some(timer => timer.ms === (kind === "http" ? 90000 : 240000)));
+      assert([...timers.scheduled.values()].some(timer => timer.ms === (kind === "http" ? 90000 : 1800000)));
       if (calls === 1) {
         if (failure === "connection") throw new Error("connection closed");
         timers.expire(5000);
@@ -360,7 +360,7 @@ Deno.test("persistent setup connection failure reports URL and last observation 
   for (const kind of ["http", "json-equals"]) {
     const timers = testTimers(); let calls = 0;
     const adapter = createSetupAdapter({}, { timers, async fetch() {
-      if (++calls === 2) timers.expire(kind === "http" ? 90000 : 240000);
+      if (++calls === 2) timers.expire(kind === "http" ? 90000 : 60000);
       throw new Error("connection refused");
     } });
     const error = await assertRejects(() => adapter.afterReady({ setup: { afterReady: [
@@ -429,7 +429,7 @@ Deno.test("dimension drain is deadline/cancellation bounded and disposes interru
   for (const mode of ["deadline", "cancel"]) {
     const timers = testTimers(), controller = new AbortController(), events = [];
     const adapter = createSetupAdapter({}, { timers, async fetch() {
-      if (mode === "deadline") timers.expire(240000); else controller.abort(new Error("cancel drain"));
+      if (mode === "deadline") timers.expire(1800000); else controller.abort(new Error("cancel drain"));
       return observedResponse(events, "cancelled", { other: 0 });
     } });
     const plan = { setup: { afterReady: [{ kind: "json-equals", url: "http://service/drain", field: "dimsPending", value: 0 }] } };
@@ -448,6 +448,67 @@ Deno.test("afterReady failure reaches the existing lifecycle owner's exact-ID cl
   });
   assertEquals(receipt.status, "FAIL"); assertEquals(receipt.remaining, []);
   assertEquals(events, ["create:engine", "dispose:bad", "collect:owned-id", "remove:owned-id"]);
+});
+
+function progressTimers(tickElapsed = 30000) {
+  let now = 0;
+  const scheduled = new Map();
+  function advance(ms) {
+    now += ms;
+    for (const [token, timer] of [...scheduled]) {
+      if (scheduled.has(token) && timer.at <= now) { scheduled.delete(token); timer.callback(); }
+    }
+  }
+  function setTimeout(callback, ms) {
+    const token = {};
+    if (ms === 100) queueMicrotask(() => {
+      if (!scheduled.has(token)) return;
+      scheduled.delete(token);
+      advance(tickElapsed);
+      callback();
+    });
+    scheduled.set(token, { callback, at: ms === 100 ? Infinity : now + ms });
+    return token;
+  }
+  return { setTimeout, clearTimeout: token => scheduled.delete(token), scheduled, now: () => now };
+}
+
+async function sizePass(values, timers) {
+  let index = 0;
+  const adapter = createSetupAdapter({}, { timers, async fetch() {
+    return observedResponse([], "pending", { dimsPending: values[Math.min(index++, values.length - 1)] });
+  } });
+  await adapter.afterReady({ setup: { afterReady: [
+    { kind: "json-equals", url: "http://service/sizes", field: "dimsPending", value: 0 },
+  ] } });
+}
+
+Deno.test("size pass accepts slow steady progress beyond the former total budget", async () => {
+  const timers = progressTimers();
+  await sizePass([10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0], timers);
+  assertEquals(timers.now(), 300000);
+  assertEquals(timers.scheduled.size, 0);
+});
+
+Deno.test("size pass stalls for 60 seconds and reports its last pending value", async () => {
+  const timers = progressTimers();
+  await assertRejects(() => sizePass([10, 9, 9, 9], timers), Error, "dimsPending=9");
+  assertEquals(timers.now(), 90000);
+  assertEquals(timers.scheduled.size, 0);
+});
+
+Deno.test("rising pending counts do not reset the size-pass progress deadline", async () => {
+  const timers = progressTimers();
+  await assertRejects(() => sizePass([10, 11, 12], timers), Error, "dimsPending=11");
+  assertEquals(timers.now(), 60000);
+  assertEquals(timers.scheduled.size, 0);
+});
+
+Deno.test("steady size progress still has a 30 minute outer hang guard", async () => {
+  const timers = progressTimers();
+  await assertRejects(() => sizePass(Array.from({ length: 101 }, (_, index) => 100 - index), timers), Error, "deadline");
+  assertEquals(timers.now(), 1800000);
+  assertEquals(timers.scheduled.size, 0);
 });
 
 Deno.test("external cache mount creates only its owned-view mountpoint and requires exact explicit permission", async () => {
