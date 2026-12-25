@@ -82,3 +82,21 @@ Deno.test("CDP goto propagates navigation errors before readiness", async () => 
   await assertRejects(() => script.page.goto("https://example.test/"), Error, "navigation failed: net::ERR_FAILED");
   script.verify();
 });
+
+Deno.test("CDP source readiness joins the selected source load before returning", async () => {
+  const page = Object.create(CDP.prototype), calls = [];
+  let finishLoad, complete = false;
+  page.poll = async expression => { calls.push(expression); };
+  page.evaluate = expression => {
+    calls.push(expression);
+    return new Promise(resolve => { finishLoad = resolve; });
+  };
+  const task = page.readySource('fake').then(() => { complete = true; });
+  await Promise.resolve();
+  assertEquals(complete, false);
+  assertEquals(calls.length, 2);
+  assertEquals(calls[0].includes('state.host()==="fake"'), true);
+  assertEquals(calls[1].includes('actions.hosts.select("fake")'), true);
+  finishLoad(); await task;
+  assertEquals(complete, true);
+});

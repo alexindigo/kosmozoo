@@ -192,6 +192,11 @@ class CDP {
     }
   }
 
+  async readySource(name) {
+    await this.poll(`(async()=>(await import('/store/instance.js')).appStore.state.host()===${JSON.stringify(name)})()`);
+    await this.evaluate(`(async()=>(await import('/store/instance.js')).appStore.actions.hosts.select(${JSON.stringify(name)}))()`);
+  }
+
   // Bounded polling — a condition that can't become true fails with a
   // timeout instead of freezing the page with an infinite rAF loop.
   async poll(expression, timeoutMs = 10000, intervalMs = 50) {
