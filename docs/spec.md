@@ -1235,6 +1235,8 @@ reachability owner: one error per outage, quiet retries at the existing cadence,
 and offline presentation in the picker. Successful inventory clears the error
 and restores online presentation. Discovery and navigation cannot reset an outage;
 source retirement clears it. Other errors retain their normal reporting.
+A later registry transition from not online to online restores presentation until
+the next listing result; repeated online observations do not clear a listing outage.
 
 Feed-side topbar order: logo/wordmark, refresh icon, host dropdown, controlled
 native Output folder selector, filename filter, separated pinned sources,

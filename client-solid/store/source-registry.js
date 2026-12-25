@@ -8,12 +8,12 @@ import { containsSequence } from '/js/api.mjs';
 export const sameSourceIdentity = (record, source) => !!source && source.address === record.address &&
   source.incarnation === record.incarnation && source.sourceVersion?.epoch === record.epoch;
 
-function projectHost(host, reachability) {
+function projectHost(host, reachability, registryRecovered) {
   if (host.stale === undefined)
     return reachability === undefined ? host : { ...host, online: reachability };
-  // A known inventory outage fills an unknown/offline registry observation,
-  // but cannot mask authoritative registry recovery.
-  return reachability === false && host.online !== true ? { ...host, online: false } : host;
+  // A listing failure overrides older registry observations. Only a later
+  // not-online -> online transition can restore presentation before a new listing.
+  return reachability === false && !registryRecovered ? { ...host, online: false } : host;
 }
 
 export function makeSourceRegistry({ createRecord, onRetire, judgmentPrefs = () => undefined }) {
@@ -22,18 +22,31 @@ export function makeSourceRegistry({ createRecord, onRetire, judgmentPrefs = () 
   const changed = () => setMembership(value => value + 1);
   function makeRecord(id, source) {
     const [state, setState] = createStore({ host: source, activity: undefined, saving: undefined, reachability: undefined,
+      registryRecovered: false,
       arrivals: null });
     const [unseenRevision, setUnseenRevision] = createSignal(0);
     const unseen = makeUnseenItems({ changed: () => setUnseenRevision(n => n+1) });
     const attention = createMemo(() => { unseenRevision(); return unseen.attention(judgmentPrefs()); });
     let inventorySequence = null;
-    const host = createMemo(() => projectHost(state.host, state.reachability));
+    const host = createMemo(() => projectHost(state.host, state.reachability, state.registryRecovered));
+    function updateHost(value) {
+      batch(() => {
+        if (state.reachability === false && state.host.online !== true && value.online === true)
+          setState("registryRecovered", true);
+        setState("host", reconcile(value));
+      });
+    }
     return { ...createRecord(id, source),
       streamRegistry: false,
       get registryHost() { return state.host; },
       get host() { return host(); },
       get reachability() { return state.reachability; },
-      setReachability(value) { setState("reachability", value); },
+      setReachability(value) {
+        batch(() => {
+          setState("registryRecovered", false);
+          setState("reachability", value);
+        });
+      },
       get activity() { return state.activity; },
       get arrivals() { return state.arrivals; },
       unseen,
@@ -48,8 +61,8 @@ export function makeSourceRegistry({ createRecord, onRetire, judgmentPrefs = () 
         return true;
       },
       get saving() { return state.saving; },
-      updateHost(value) { setState("host", reconcile(value)); },
-      patchHost(value) { setState("host", reconcile({ ...state.host, ...value })); },
+      updateHost,
+      patchHost(value) { updateHost({ ...state.host, ...value }); },
       acceptActivity(value) { setState("activity", reconcile(value)); },
       setSaving(value) { setState("saving", value); },
     };
