@@ -20,9 +20,15 @@ async function thumbnails({ cdp, check }) {
     const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(`${process.env.E2E_SHOTS}-${state}.png`, Buffer.from(data, 'base64'));
   };
+  let loadedGeometry;
   const geometry = async state => {
-    const observed = await cdp.evaluate(`(()=>{const t=document.querySelector('.vz-input-option'),i=t.querySelector('img'),a=t.getBoundingClientRect(),b=i.getBoundingClientRect(),retry=t.parentElement.querySelector('.vz-thumbnail-retry'),r=retry.getBoundingClientRect();return {width:a.width,height:a.height,center:Math.abs((a.top+a.bottom-b.top-b.bottom)/2),image:getComputedStyle(i).visibility,retry:retry.parentElement.hidden||r.left>=a.left&&r.right<=a.right&&r.top>=a.top&&r.bottom<=a.bottom}})()`);
-    assert.equal(observed.width, 96); assert.equal(observed.height, 96); assert(observed.center < 1); assert(observed.retry);
+    const observed = await cdp.evaluate(`(()=>{const t=document.querySelector('.vz-input-option'),i=t.querySelector('img'),a=t.getBoundingClientRect(),b=i.getBoundingClientRect(),cell=t.parentElement.getBoundingClientRect(),retry=t.parentElement.querySelector('.vz-thumbnail-retry'),r=retry.getBoundingClientRect();return {width:a.width,height:a.height,cellWidth:cell.width,cellHeight:cell.height,center:Math.abs((a.top+a.bottom-b.top-b.bottom)/2),centerX:Math.abs((a.left+a.right-b.left-b.right)/2),image:getComputedStyle(i).visibility,retry:retry.parentElement.hidden||r.left>=a.left&&r.right<=a.right&&r.top>=a.top&&r.bottom<=a.bottom}})()`);
+    assert(observed.width > 0); assert.equal(observed.width, observed.height);
+    assert.equal(observed.width, observed.cellWidth); assert.equal(observed.height, observed.cellHeight);
+    const dimensions = [observed.width, observed.height];
+    if (state === 'loaded') loadedGeometry = dimensions;
+    else assert.deepEqual(dimensions, loadedGeometry, 'failed and retry states preserve allocated geometry');
+    assert(observed.center < 1 && observed.centerX < 1); assert(observed.retry);
     assert.equal(observed.image, state === 'loaded' ? 'visible' : 'hidden');
     console.log('THUMB_GEOMETRY ' + JSON.stringify({ state, ...observed }));
   };
