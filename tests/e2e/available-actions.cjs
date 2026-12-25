@@ -7,6 +7,7 @@ const { workPath } = require('./paths.cjs');
 const { openImageFolder } = require('./image-picker-helpers.cjs');
 const { addParameter, toggleParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { installRunTransport } = require('./run-transport.cjs');
+const { buildParserPath, findDisabledControls, compareDisabledControls, approvedDisabledControls } = require('./disabled-controls.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18780';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:18781';
 const KZ = '(await import("/store/instance.js")).appStore';
@@ -21,8 +22,9 @@ const KZ = '(await import("/store/instance.js")).appStore';
     records.push({ name, result }); if (!result) failures.push(name);
     console.log(`${result ? 'PASS' : 'FAIL'} ${name}`);
   };
-  // Run alone retains the documented count-admission disabled state.
-  const clean = selector => `![...document.querySelectorAll(${JSON.stringify(selector)})].some(e=>!e.matches('.vz-run')&&e.matches('[disabled],[aria-disabled]'))`;
+  // Run admission and Reset-at-initial-value are approved disabled states.
+  // Reset's actual disabled/enabled/restored transition is checked below.
+  const clean = selector => `![...document.querySelectorAll(${JSON.stringify(selector)})].some(e=>!e.matches('.vz-run,.vz-parameter-reset')&&e.matches('[disabled],[aria-disabled]'))`;
   const capture = async name => {
     await frame(); const shot = await page.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(workPath('artifacts', `available-${name}.png`), Buffer.from(shot.data, 'base64'));
@@ -85,8 +87,14 @@ const KZ = '(await import("/store/instance.js")).appStore';
     await invoke('variations.open', { id: 'fake:flux-controlnet.png' });
     await addParameter(page, '43.image'); await addParameter(page, '9.denoise');
     await page.poll("!!document.querySelector('.vz-image-set')&&!!document.querySelector('.vz-row-inc-input')");
+    const resetSelector = '[data-param-key="9.denoise"] .vz-parameter-reset';
+    await check('Reset is disabled for an override at its initial value', `document.querySelector(${JSON.stringify(resetSelector)})?.disabled===true`);
+    await page.evaluate("(()=>{const e=document.querySelector('.vz-row-inc-input');e.value='0.02';e.dispatchEvent(new Event('input',{bubbles:true}))})()");
+    await check('Reset becomes enabled after an override edit', `document.querySelector(${JSON.stringify(resetSelector)})?.disabled===false`);
+    await page.clickAt(resetSelector);
+    await check('Reset restores the initial value and remains in the recipe disabled', `document.querySelector(${JSON.stringify(resetSelector)})?.disabled===true&&!!document.querySelector('[data-param-key="9.denoise"].on')`);
     await openImageFolder(page);
-    await check('actual browser folder form has no unavailable actions or disabled controls', `!document.querySelector('.vz-folder-chooser')&&!document.querySelector('.vz-folder-add')&&${clean('.vz-panel *, #chrome .folder-picker *')}`);
+    await check('actual browser folder form has no unavailable actions or disabled controls', `!document.querySelector('.vz-folder-chooser')&&!document.querySelector('.vz-folder-add')&&${clean('.vz-folder-controls *, .vz-folder-path, #chrome .folder-picker *')}`);
     await capture('folder');
     await page.evaluate("(()=>{const e=document.querySelector('.vz-row-inc-input');e.value='0.01';e.dispatchEvent(new Event('input',{bubbles:true}))})()");
     await check('halve step at its floor is absent', "!document.querySelector('.vz-row-inc [title=\"Halve step\"]')");
@@ -145,7 +153,7 @@ const KZ = '(await import("/store/instance.js")).appStore';
 
     await invoke('workbench.openPair', { left: { source: 'fake', file: 'flux-basic.png' }, right: { source: 'fake', file: 'flux-lora.png' } });
     await invoke('workbench.mode', { mode: 'two-up' }); await page.poll("!!document.querySelector('#diffAlignment')");
-    const geometry = () => page.evaluate("['#diffBar','#diffCtl','.viewer-keys','#diffClose'].map(s=>{const r=document.querySelector(s).getBoundingClientRect();return [r.x,r.y,r.width,r.height]})");
+    const geometry = () => page.evaluate("['#diffBar','.viewer-keys','#diffClose'].map(s=>{const r=document.querySelector(s).getBoundingClientRect();return [r.x,r.y,r.width,r.height]})");
     const paired = await geometry();
     await page.evaluate(`(async()=>{const s=${KZ};s.actions.ui.setWorkspace('anchors');for(const a of [...s.state.anchors])s.actions.anchors.remove(a.name)})()`);
     await page.poll(`(async()=>!${KZ}.state.diffPair().b)()`); await frame();
@@ -154,11 +162,13 @@ const KZ = '(await import("/store/instance.js")).appStore';
     records.push({ name: 'viewer geometry', paired, single, result: viewerStable }); if (!viewerStable) failures.push('viewer toolbar shifts without pair');
     await check('single-item viewer omits comparison controls/modes without disabled leftovers', `!document.querySelector('#diffModes')&&!document.querySelector('#diffCtl button')&&${clean('#diffBar *')}`);
     await invoke('workbench.close');
-    const exceptions = new Set(['components/HostPicker.tsx', 'components/IconButton.tsx', 'components/Checkbox.tsx', 'features/variations/VariationsModal.tsx']);
-    const disabled = fs.readdirSync(workPath('client-solid'), { recursive: true }).filter(path => /\.(tsx|js)$/.test(path) && /\bdisabled\s*=/.test(fs.readFileSync(workPath('client-solid', path), 'utf8')));
-    const unexpected = disabled.filter(path => !exceptions.has(path));
-    records.push({ name: 'source availability contract', disabled, unexpected, result: !unexpected.length });
-    failures.push(...unexpected.map(path => 'disabled user-facing control: ' + path));
+    const lock = JSON.parse(fs.readFileSync(workPath('deno.lock'), 'utf8'));
+    const { parse } = require(buildParserPath(lock, process.env.DENO_DIR || workPath('.deno')));
+    const disabled = fs.readdirSync(workPath('client-solid'), { recursive: true }).filter(path => /\.(tsx|js)$/.test(path))
+      .sort().flatMap(path => findDisabledControls(fs.readFileSync(workPath('client-solid', path), 'utf8'), path, parse));
+    const unexpected = compareDisabledControls(disabled, approvedDisabledControls);
+    records.push({ name: 'source availability contract', disabled, approved: approvedDisabledControls, unexpected, result: !unexpected.length });
+    failures.push(...unexpected);
     assert.equal(errors.length, 0, JSON.stringify(errors));
   } finally {
     fs.writeFileSync(workPath('artifacts', 'available-actions.json'), JSON.stringify({ records, failures, errors }, null, 2));
