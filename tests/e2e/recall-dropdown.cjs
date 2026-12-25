@@ -81,7 +81,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
     await page.evaluate(`(()=>{const s=document.querySelector('.vz-run-on-select');s.value='${DESTINATION}';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     await run(1);
 
-    const graph = (denoise, steps) => ({ 43: { class_type: 'LoadImage', inputs: { image: 'canny.png' } }, 9: { class_type: 'BasicScheduler', inputs: { denoise, steps, image: ['43', 0] } }, 66: { class_type: 'SaveImage', inputs: { images: ['9', 0], filename_prefix: 'bulk' } } });
+    const graph = (denoise, steps) => ({ 43: { class_type: 'LoadImage', inputs: { image: 'canny.png' } }, 9: { class_type: 'BasicScheduler', inputs: { denoise, steps, image: ['43', 0] } }, 66: { class_type: 'SaveImage', inputs: { images: ['43', 0], filename_prefix: 'bulk' } } });
     await post(FAKE, '/__test/activity', { publish: [[LONG, .5, 20], [OTHER, .8, 25]].map(([name, denoise, steps]) => ({ name, fixture: 'flux-basic.png', width: 80, height: 60, graph: graph(denoise, steps) })) });
     await dialog(true);
     for (const id of ['9.denoise', '9.steps', '43.image']) await addParameter(page, id);
@@ -362,7 +362,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
     const beforeRun = await (await fetch(ENGINE + history)).json();
     watchRun = true; holdCleanupReply = true;
     await page.clickAt('button.vz-run:not(:disabled)');
-    await page.poll('document.querySelector(".vz-messages .vz-queued.vz-ok")?.textContent.startsWith("1 confirmed,")', 10000);
+    await page.poll('[...document.querySelectorAll(".vz-messages .vz-queued.vz-ok")].filter(el=>el.textContent==="1 confirmed, 0 partial, 0 unknown, 0 unsent; 1 sent.").length===1', 10000);
     assert(heldCleanup, 'admitted Run did not retry the failed lease cleanup');
     assert.equal(heldCleanup.url, leaseReplies[autoStart].url, 'only the failed lease is retried');
     assert.equal(heldCleanup.status, 200);
