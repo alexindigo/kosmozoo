@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict'), fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { expectedScopedMessage } = require('./clear-errors-expectations.cjs');
 const B = process.env.E2E_ENGINE, F = process.env.E2E_FAKE, D = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const cases = JSON.parse(fs.readFileSync('/work/runtime/clear-errors-cases.json', 'utf8'));
@@ -73,7 +74,21 @@ const request = async (base, path, body) => {
       await c.evaluate(`window.ceRender(${JSON.stringify(test)})`);
       const selector = '#ce-production-fixture ' + selectors[test.location];
       const full = [test.message, test.problem.action].filter(Boolean).join(' ');
-      await c.poll(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(full)})`, 5000);
+      const scoped = ['field', 'catalogue'].includes(test.location);
+      const visibleText = scoped ? [expectedScopedMessage(test), test.problem.action].filter(Boolean).join(' ') : full;
+      try {
+        await c.poll(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(visibleText)})`, 5000);
+      } catch (error) {
+        console.error('CLEAR_ERROR_MISMATCH', JSON.stringify({ test, visibleText,
+          actual: await c.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent`) }));
+        throw error;
+      }
+      if (scoped) {
+        const feedback = await c.evaluate(`(()=>{const root=document.querySelector(${JSON.stringify(selector)}),el=root.querySelector('[data-problem-code]'),a=el.getBoundingClientRect(),b=root.getBoundingClientRect();return {text:el.textContent,title:el.title,code:el.dataset.problemCode,error:el.classList.contains('vz-readiness-error'),contained:a.left>=b.left&&a.right<=b.right&&a.top>=b.top&&a.bottom<=b.bottom}})()`);
+        assert.equal(feedback.text, visibleText); assert.equal(feedback.title, full);
+        assert.equal(feedback.code, test.code); assert.equal(feedback.error, test.problem.severity === 'error');
+        assert(feedback.contained, JSON.stringify(feedback));
+      }
       const view = await c.evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}),r=el.getBoundingClientRect(),style=getComputedStyle(el);return {row:${test.row},location:${JSON.stringify(test.location)},text:el.textContent,width:r.width,height:r.height,visible:style.visibility!=='hidden'&&style.display!=='none'&&r.bottom>0&&r.top<innerHeight}})()`);
       assert(view.visible && view.width > 0 && view.height > 0, JSON.stringify(view)); observations.push(view);
       if (test.row === 178) {
