@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict'), fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { METADATA_BYTES, orderedGraph } = require('./ordered-fixture.cjs');
 const B = process.env.E2E_ENGINE, F = process.env.E2E_FAKE, D = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const get = async (base, path) => { const r = await fetch(base + path); assert(r.ok, `${path}: ${r.status}`); return r.json(); };
@@ -10,12 +11,12 @@ const post = async (base, path, body) => { const r = await fetch(base + path, {m
 (async () => {
   fs.mkdirSync(D, {recursive:true});
   const info = await get(F, '/api/object_info');
-  info.OrderNode = {input:{required:{choice:[['a','b','c'],{}]}},output:['IMAGE']};
+  info.OrderNode = {input:{required:{choice:[['a','b','c'],{}],text:['STRING',{}]}},output:['IMAGE']};
   const names = ['first','second','third'];
-  await post(F, '/__test/activity', {objectInfo:info,captureEnqueue:true,publish:names.map(name => ({name:`ordered/${name}.png`,graph:{
-    n:{class_type:'OrderNode',inputs:{choice:'a'}},save:{class_type:'SaveImage',inputs:{images:['n',0],filename_prefix:`ordered/${name}`}},
-  }}))});
-  await post(F, '/__ordered', {delay:4000});
+  await post(F, '/__test/activity', {objectInfo:info,captureEnqueue:true,publish:names.map(name => ({
+    name:`ordered/${name}.png`,graph:orderedGraph(name,name==='second'?METADATA_BYTES:null),
+  }))});
+  await post(F, '/__ordered', {hold:true,holdBodyAbove:4*1024*1024});
   const c = await CDP.launch(19793, {windowSize:'1400,900'}), errors = await collectPageErrors(c);
   const invoke = (id, args={}) => c.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
   const regions = {header:'.vz-header',catalogue:'.vz-catalogue',editor:'.vz-left',sidebar:'.vz-right',strip:'.vz-batch'};
@@ -49,6 +50,19 @@ const post = async (base, path, body) => { const r = await fetch(base + path, {m
     const history = (await get(B,'/api/features/variations/history')).items[0];
     const pending = await get(B,'/api/features/variations/history/'+history.id);
     assert.deepEqual(pending.submission,{sent:2,total:6}); assert.equal(pending.summary.submitted,0);
+    const held = await get(F, '/__ordered');
+    assert.equal(held.requests.length,2);
+    assert(held.bodyGate.reached>0,'the third body is blocked before the proxy reads it');
+    assert(held.requests.every(request=>request.replied===undefined),'replies remain held');
+    await post(F, '/__ordered', {action:'release-body'});
+    await c.poll(`fetch('/api/features/variations/history/${history.id}').then(r=>r.json()).then(r=>r.submission.sent===6)`,20000);
+    // Keep replies held until all six bodies have reached the recording proxy.
+    const deadline=Date.now()+20000;
+    while ((await get(F,'/__ordered')).requests.length!==6) {
+      assert(Date.now()<deadline,'all bodies arrive before releasing replies');
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    await post(F, '/__ordered', {action:'release'});
     const result = await c.evaluate(`window.orderedRun`);
     assert.equal(result.submitted,6,JSON.stringify(result)); assert.equal(result.adopted,true);
     const requests = (await get(F,'/__ordered')).requests;
@@ -64,5 +78,14 @@ const post = async (base, path, body) => { const r = await fetch(base + path, {m
     const proof = {result,order,requests,before,during,centered,pending:pending.submission,final:final.submission,diff,pageErrors:errors};
     fs.writeFileSync(D+'/result.json',JSON.stringify(proof,null,2));
     console.log(JSON.stringify({result,arrivalOrder:jobs.map(job=>job.prompt.n.inputs.choice),pending:pending.submission,final:final.submission,diff,pageErrors:errors}));
-  } finally { await c.close(); }
+  } catch (error) {
+    const diagnostic = {
+      dialog: await c.evaluate(`document.querySelector('.vz-panel')?.innerText`),
+      requests: await get(F, '/__ordered'),
+      history: await get(B, '/api/features/variations/history'),
+    };
+    fs.writeFileSync(D+'/failure.json', JSON.stringify(diagnostic, null, 2));
+    console.error('ORDERED_FAILURE', JSON.stringify(diagnostic));
+    throw error;
+  } finally { await post(F, '/__ordered', {action:'release'}); await c.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1});

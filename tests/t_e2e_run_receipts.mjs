@@ -19,6 +19,88 @@ Deno.test("receipt JSON replacement: exact values and body-consistent headers re
   assertEquals(await response.text(), '{"seed":18446744073709551615}');
 });
 
+Deno.test("ordered reply gate: explicit release, atomic re-arm and disposal drain held replies", async () => {
+  let forwarded = 0;
+  const entered = [deferred(), deferred(), deferred()];
+  const owner = createRunReceipts({ upstreamPort: 19914, fetch: () => {
+    entered[forwarded].resolve(); return Response.json({ prompt_id: String(++forwarded) });
+  } });
+  const replies = [];
+  try {
+    await control(owner, "/__ordered", { hold: true });
+    const first = owner.handle(request("/api/prompt", { n: 1 })).then(r => { replies.push(1); return r; });
+    const second = owner.handle(request("/api/prompt", { n: 2 })).then(r => { replies.push(2); return r; });
+    await Promise.all(entered.slice(0, 2).map(item => item.promise));
+    assertEquals(replies, []);
+    assertEquals(owner.snapshot().requests.length, 2);
+    await control(owner, "/__ordered", { action: "release", hold: true });
+    assertEquals((await Promise.all([first, second])).map(r => r.status), [200, 200]);
+    const third = owner.handle(request("/api/prompt", { n: 3 })).then(r => { replies.push(3); return r; });
+    await entered[2].promise;
+    assertEquals(replies.sort(), [1, 2], "the next target uses the new latch");
+    owner.dispose();
+    assertEquals((await third).status, 200);
+    assertEquals(replies.sort(), [1, 2, 3]);
+  } finally { owner.dispose(); }
+});
+
+Deno.test("ordered recording cannot reorder a slow body behind a later small body", async () => {
+  const forwarded = [], bothForwarded = deferred();
+  let controller, first, second;
+  const owner = createRunReceipts({ upstreamPort: 19914, fetch: async req => {
+    forwarded.push(await req.text());
+    if (forwarded.length === 2) bothForwarded.resolve();
+    return Response.json({ prompt_id: String(forwarded.length) });
+  } });
+  try {
+    await control(owner, "/__ordered", { hold: true });
+    const body = new ReadableStream({ start(value) { controller = value; } });
+    first = owner.handle(new Request("http://127.0.0.1:19912/api/prompt", { method: "POST", body, duplex: "half" }));
+    second = owner.handle(request("/api/prompt", { n: 2 }));
+    await control(owner, "/__ordered");
+    assertEquals(forwarded, []);
+    controller.enqueue(new TextEncoder().encode('{"n":1}')); controller.close();
+    await bothForwarded.promise;
+    assertEquals(forwarded, ['{"n":1}', '{"n":2}']);
+    assertEquals(owner.snapshot().requests.map(item => item.body), forwarded);
+    assert(owner.snapshot().requests.every(item => item.replied === undefined));
+    await control(owner, "/__ordered", { action: "release" });
+    assertEquals((await Promise.all([first, second])).map(response => response.status), [200, 200]);
+  } finally { owner.dispose(); await Promise.allSettled([first, second].filter(Boolean)); }
+});
+
+for (const release of ["release-body", "release", "dispose"]) Deno.test(`ordered body gate: ${release} resumes only after explicit release`, async () => {
+  let reads = 0, forwards = 0, pending;
+  const owner = createRunReceipts({ upstreamPort: 19914, fetch: async req => {
+    await req.text(); forwards++; return Response.json({ prompt_id: String(forwards) });
+  } });
+  try {
+    await control(owner, "/__ordered", { holdBodyAbove: 4 });
+    const large = new Request("http://127.0.0.1:19912/api/prompt",
+      { method: "POST", headers: { "content-length": "5" }, body: "12345" });
+    large.clone = function recordRead() { reads++; return Request.prototype.clone.call(large); };
+    pending = owner.handle(large);
+    await control(owner, "/__ordered");
+    assertEquals(owner.snapshot().bodyGate.reached, 1);
+    assertEquals(reads, 0);
+    assertEquals(forwards, 0);
+    assertEquals(owner.snapshot().requests.length, 0);
+    // Smaller prompts are not held by the body gate.
+    const small = await owner.handle(request("/api/prompt", {}));
+    assertEquals(small.status, 200);
+    assertEquals(forwards, 1);
+    if (release === "dispose") {
+      owner.dispose();
+      await assertRejects(() => pending, Error, "disposed");
+    } else {
+      await control(owner, "/__ordered", { action: release });
+      assertEquals((await pending).status, 200);
+      assertEquals(reads, 1);
+      assertEquals(forwards, 2);
+    }
+  } finally { owner.dispose(); if (pending) await Promise.allSettled([pending]); }
+});
+
 Deno.test("receipt fixture: modes record actual forwarded effects and exact prompt bodies", async () => {
   const bodies = []; let clock = 0;
   const owner = createRunReceipts({ upstreamPort: 19914, now: () => ++clock, fetch: async req => {

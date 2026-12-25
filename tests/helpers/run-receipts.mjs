@@ -65,8 +65,36 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
   writeEvidence = (path, text) => Deno.writeTextFile(path, text) } = {}) {
   if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) throw new Error("Explicit upstreamPort required");
   const requests = [], uploadReceipts = [], bridges = new Set(), controllers = new Set();
-  let acceptance = "confirmed", delay = 0, gate = null, disposed = false;
-  function snapshot() { return { requests: requests.map(item => ({ ...item })), uploads: uploadReceipts.length, uploadReceipts: uploadReceipts.map(item => ({ ...item })) }; }
+  let acceptance = "confirmed", delay = 0, gate = null, orderedGate = null, bodyGate = null, disposed = false;
+  let orderedForwardTail = Promise.resolve();
+  function orderedForwardTurn() {
+    if (!orderedGate) return null;
+    const previous = orderedForwardTail, turn = Promise.withResolvers();
+    orderedForwardTail = turn.promise;
+    return { previous, release: turn.resolve };
+  }
+  function releaseBody() { bodyGate?.resolve(); bodyGate = null; }
+  function controlOrdered(value) {
+    if (value.action === "release") { orderedGate?.resolve(); orderedGate = null; releaseBody(); }
+    if (value.action === "release-body") releaseBody();
+    if (value.hold === true && !orderedGate) orderedGate = Promise.withResolvers();
+    if (value.holdBodyAbove !== undefined) {
+      releaseBody();
+      bodyGate = { ...Promise.withResolvers(), above: value.holdBodyAbove, reached: 0 };
+    }
+    if (value.delay !== undefined) delay = value.delay;
+  }
+  async function waitForBody(request) {
+    const held = bodyGate;
+    if (!held || Number(request.headers.get("content-length")) <= held.above) return;
+    held.reached++;
+    const abort = () => held.resolve();
+    request.signal.addEventListener("abort", abort, { once: true });
+    try { if (request.signal.aborted) abort(); await held.promise; request.signal.throwIfAborted(); }
+    finally { request.signal.removeEventListener("abort", abort); }
+  }
+  function snapshot() { return { requests: requests.map(item => ({ ...item })), uploads: uploadReceipts.length, uploadReceipts: uploadReceipts.map(item => ({ ...item })),
+    bodyGate: bodyGate ? { above: bodyGate.above, reached: bodyGate.reached } : null }; }
   function gateState() { return gate ? { name: gate.name, reached: gate.receipt !== null, released: gate.released, receipt: gate.receipt } : null; }
   function releaseUpload() { if (gate) { gate.released = true; gate.release(); gate.reached.resolve(gate.receipt); } }
   function waitForUpload() {
@@ -83,7 +111,7 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
     gate = { name, receipt: null, released: false, promise, release, reached: { promise: reachedPromise, resolve: reached } };
   }
   function dispose() {
-    disposed = true; releaseUpload();
+    disposed = true; releaseUpload(); orderedGate?.resolve(); orderedGate = null; releaseBody();
     for (const close of bridges) close();
     for (const controller of controllers) controller.abort();
     controllers.clear();
@@ -150,9 +178,14 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
   async function control(request, path) {
     if (path === "/__ordered") {
       if (request.method === "POST") {
-        const value = (await request.json()).delay;
-        if (!Number.isFinite(value) || value < 0) return Response.json({ error: "Invalid delay" }, { status: 400 });
-        delay = value;
+        const value = await request.json();
+        if (value.delay !== undefined && (!Number.isFinite(value.delay) || value.delay < 0))
+          return Response.json({ error: "Invalid delay" }, { status: 400 });
+        if (value.holdBodyAbove !== undefined && (!Number.isSafeInteger(value.holdBodyAbove) || value.holdBodyAbove < 0))
+          return Response.json({ error: "Invalid body threshold" }, { status: 400 });
+        if (value.delay === undefined && value.hold !== true && value.holdBodyAbove === undefined && !["release", "release-body"].includes(value.action))
+          return Response.json({ error: "Invalid ordered control" }, { status: 400 });
+        controlOrdered(value);
       } else if (request.method !== "GET") return new Response(null, { status: 405 });
       return Response.json(snapshot());
     }
@@ -194,14 +227,22 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
     }
     if (request.method === "POST" && url.pathname === "/api/upload/image") return upload(request, url);
     const prompt = request.method === "POST" && url.pathname === "/api/prompt";
-    const mode = acceptance, replyDelay = delay;
-    const record = prompt ? { body: await request.clone().text(), arrived: now(), mode, forwarded: false } : null;
-    if (record) requests.push(record);
+    const mode = acceptance, replyDelay = delay, heldReply = orderedGate;
+    // Recording a large cloned body must not let a later small request overtake
+    // it at the upstream fake. Order turns at handler entry; release on upstream
+    // receipt, before the independently held downstream reply.
+    const turn = prompt ? orderedForwardTurn() : null;
+    let record = null;
     try {
+      if (turn) await turn.previous;
+      if (prompt) await waitForBody(request);
+      record = prompt ? { body: await request.clone().text(), arrived: now(), mode, forwarded: false } : null;
+      if (record) requests.push(record);
       let response;
       if (prompt && mode === "rejected") response = Response.json({ error: "Controlled rejection" }, { status: 400 });
       else { if (record) record.forwarded = true; response = await forward(request, url); }
       if (record?.forwarded) { record.upstreamResponseText = await response.clone().text(); record.upstreamStatus = response.status; }
+      turn?.release();
       if (prompt && response.ok && mode !== "confirmed") {
         const receipt = parseExactJson(await response.text());
         if (mode === "uncertain") delete receipt.prompt_id;
@@ -211,11 +252,18 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
       if (typed && url.pathname === "/api/object_info" && response.ok) response = replaceReceiptJson(response, { ...parseExactJson(await response.text()), ...typedDeclarations() });
       if (record) {
         record.responseText = await response.clone().text(); record.status = response.status;
+        if (heldReply) {
+          const release = () => heldReply.resolve();
+          request.signal.addEventListener("abort", release, { once: true });
+          try { if (request.signal.aborted) release(); await heldReply.promise; request.signal.throwIfAborted(); }
+          finally { request.signal.removeEventListener("abort", release); }
+        }
         if (replyDelay) await sleep(replyDelay);
         record.replied = now();
       }
       return response;
     } catch (error) { if (record) { record.error = String(error); record.replied = now(); } throw error; }
+    finally { turn?.release(); }
   }
   return { handle, snapshot, gateState, armUpload, waitForUpload, releaseUpload, dispose };
 }
