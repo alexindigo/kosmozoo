@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { clippedPreviewRect } = require('./recipe-helpers.cjs');
 module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
   const first='select this exact sentence';
   const full=first+'\n\n  whitespace stays  \n'+('long_unbroken_'+ 'x'.repeat(200)+'\n').repeat(45);
@@ -73,7 +74,27 @@ module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
   for(const [width,height] of [[1600,1000],[1024,768],[768,600],[500,700],[360,640],[1024,360]]){
     await cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
     await cdp.evaluate('document.querySelector(".vz-body-scroll").scrollLeft=0');
-    await cdp.mouse('mouseMoved',1,1);await move(trigger);await cdp.poll(`!!document.querySelector('${popup}')`);
+    await cdp.mouse('mouseMoved',1,1);
+    const pointer = await move(trigger);
+    try { await cdp.poll(`!!document.querySelector('${popup}')`); }
+    catch (error) {
+      const observation = await cdp.evaluate(`(async()=>{
+        const {valuePreviewPlacement}=await import('/lib/value-preview.js');
+        const {sameOrigin,sourceOrigin}=await import('/shared/source-origin.mjs');
+        const store=${KZ},image=store.state.variations.images[0];
+        const el=document.querySelector('${trigger}'),box=el.getBoundingClientRect(),clippers=[];
+        for(let parent=el.parentElement;parent;parent=parent.parentElement){
+          const style=getComputedStyle(parent);
+          clippers.push({box:parent.getBoundingClientRect().toJSON(),x:/auto|scroll|hidden|clip/.test(style.overflowX),y:/auto|scroll|hidden|clip/.test(style.overflowY)});
+        }
+        const panel=document.getElementById(el.getAttribute('aria-controls')),point=${JSON.stringify(pointer)},hit=document.elementFromPoint(point.x,point.y);
+        const available=!document.querySelector('.vz-editor').inert&&!el.closest('.vz-catalogue-row').classList.contains('vz-catalogue-hidden')&&sameOrigin(image.origin,sourceOrigin(image.host,store.state.hosts[image.host]));
+        return {viewport:{width:innerWidth,height:innerHeight},point,trigger:box.toJSON(),clipped:(${clippedPreviewRect})(box,{width:innerWidth,height:innerHeight},clippers),available,hover:el.parentElement.matches(':hover'),hit:hit?.outerHTML.slice(0,800),placement:valuePreviewPlacement(box,{width:innerWidth,height:innerHeight},{width:480,height:Math.min(360,panel.querySelector('.value-preview-text').scrollHeight+32),minHeight:48})};
+      })()`);
+      fs.writeFileSync(`${E}/preview-hover-${width}x${height}.json`, JSON.stringify(observation,null,2));
+      console.error('PREVIEW_HOVER_DIAGNOSTIC', JSON.stringify(observation));
+      throw error;
+    }
     const g=await cdp.evaluate(`(()=>{const p=document.querySelector('${popup}'),b=p.getBoundingClientRect(),t=document.querySelector('${trigger}').getBoundingClientRect();return {width:innerWidth,height:innerHeight,above:p.classList.contains('value-preview-above'),p:b.toJSON(),t:t.toJSON(),path:p.querySelector('path').getAttribute('d')}})()`);
     assert(g.p.left>=7&&g.p.top>=7&&g.p.right<=width-7&&g.p.bottom<=height-7);
     const points=[...g.path.matchAll(/L([\d.]+),([\d.]+)/g)].map(m=>[Number(m[1]),Number(m[2])]);

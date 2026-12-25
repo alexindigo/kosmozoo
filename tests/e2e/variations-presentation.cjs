@@ -87,28 +87,34 @@ const KZ = `(await import('/store/instance.js')).appStore`;
       console.log('PASS real graph: flat cards, denoise priority, four native editor kinds, catalogue accent and unchanged center value roles');
       return;
     }
+    if (process.env.E2E_VARIATIONS_CASE === 'unknown') await require('./recipe-helpers.cjs').publishUnknownSourceInfo(FAKE);
     await cdp.goto(ENGINE + '/#fake#allparams_00001_.png');
     await cdp.poll('!!document.querySelector(".card .variations")',20000);
     await cdp.evaluate(`(async()=>{await fetch('/api/collections/fake/entries/allparams_00001_.png/bytes');return ${KZ}.handles.invoke('variations.open',{id:'fake:allparams_00001_.png'})})()`);
     await cdp.poll('document.querySelectorAll(".vz-catalogue-row").length===17');
     assert.equal(await cdp.evaluate('document.querySelectorAll(".vz-catalogue-section-name,.vz-catalogue-node").length'),0);
-    const cards=await cdp.evaluate(`(()=>{const p=document.querySelector('.vz-panel'),token=name=>{const s=document.createElement('span');s.style.color='var('+name+')';p.append(s);const c=getComputedStyle(s).color;s.remove();return c};return [...document.querySelectorAll('.vz-catalogue-row')].map(el=>{const node=el.querySelector('.vz-catalogue-node-name'),name=el.querySelector('.vz-catalogue-name'),value=el.querySelector('.vz-catalogue-current'),s=getComputedStyle(el);return {id:el.dataset.catalogueId,node:node.textContent,borders:[s.borderTopWidth,s.borderRightWidth,s.borderBottomWidth,s.borderLeftWidth],roles:getComputedStyle(node).color===token('--foreground-mid')&&getComputedStyle(name).color===token('--foreground')&&(!value||getComputedStyle(value).color===token('--secondary')),value:value?.textContent,hover:value?.title,nowrap:[node,name,value].filter(Boolean).every(x=>getComputedStyle(x).whiteSpace==='nowrap')}})})()`);
+    const cards=await cdp.evaluate(`(()=>{const p=document.querySelector('.vz-panel'),token=name=>{const s=document.createElement('span');s.style.color='var('+name+')';p.append(s);const c=getComputedStyle(s).color;s.remove();return c};return [...document.querySelectorAll('.vz-catalogue-row')].map(el=>{const node=el.querySelector('.vz-catalogue-node-name'),name=el.querySelector('.vz-catalogue-name'),value=el.querySelector('.vz-catalogue-current'),s=getComputedStyle(el),conflict=el.classList.contains('vz-conflict');return {id:el.dataset.catalogueId,conflict,node:node.textContent,borders:[s.borderTopWidth,s.borderRightWidth,s.borderBottomWidth,s.borderLeftWidth],roles:getComputedStyle(node).color===token('--foreground-mid')&&getComputedStyle(name).color===token(conflict?'--negative':'--foreground')&&(!value||getComputedStyle(value).color===token('--secondary')),value:value?.textContent,hover:value?.title,nowrap:[node,name,value].filter(Boolean).every(x=>getComputedStyle(x).whiteSpace==='nowrap')}})})()`);
+    fs.writeFileSync(`${E}/catalogue-cards.json`,JSON.stringify(cards,null,2));
+    console.log('CATALOGUE_CARDS', JSON.stringify(cards));
     assert(cards.every(c=>c.borders.every(b=>b==='1px')&&c.roles&&c.nowrap&&!/#\d/.test(c.node)));
+    const unknown=process.env.E2E_VARIATIONS_CASE==='unknown';
+    if (unknown) assert(cards.some(c=>c.conflict)&&cards.some(c=>!c.conflict), 'ordinary and conflict palette roles are both covered');
      assert.equal(cards.find(c=>c.id==='92:105.seed').value,'18446744073709551615');
     assert(cards.filter(c=>c.id.startsWith('92:10')).length>1);
      assert(cards.every(c=>c.value===undefined||c.hover===''));
-    fs.writeFileSync(`${E}/catalogue-cards.json`,JSON.stringify(cards,null,2));
     assert.equal(await cdp.evaluate('document.querySelectorAll(".vz-parameter").length'),0);
     assert(await cdp.evaluate('[...document.querySelectorAll(".vz-catalogue-add")].every(el=>el.querySelector("svg")&&!el.textContent.includes("->"))'));
     await shot('catalogue');
     // Geometry/focus is tested with productive work, not a disabled zero-job Run.
     await addParameter(cdp, '92:105.object');
     await write('[data-candidate-id="92:105.object"] textarea', '{"layout":true}');
-    await require('./variation-add-helpers.cjs').settledCount(cdp, '1');
+    if (unknown) await cdp.poll('document.querySelector(".vz-run").disabled && document.querySelector(".vz-messages")?.textContent.includes("fake is missing 1 required node classes: TypedSource. This image cannot run yet.")');
+    else await require('./variation-add-helpers.cjs').settledCount(cdp, '1');
     const layouts=[];
     for(const [width,height] of [[1600,1000],[1024,768],[768,600],[500,700],[360,640],[1024,360]]){
       await cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
-      await tabFromSuffixToRun(cdp);
+      await tabFromSuffixToRun(cdp, unknown ? { disabledReason: /fake is missing 1 required node classes: TypedSource\. This image cannot run yet\./ } : {});
+      if (unknown) await cdp.evaluate('document.querySelector(".vz-run").scrollIntoView({block:"nearest",inline:"nearest"})');
       const g=await cdp.evaluate(`(()=>{const r=s=>document.querySelector(s).getBoundingClientRect(),v=r('.vz-body-scroll'),c=r('.vz-catalogue'),m=r('.vz-left'),s=r('.vz-right'),b=r('.vz-run');return {width:innerWidth,height:innerHeight,tracks:c.right<m.left&&m.right<s.left,run:b.left>=v.left-1&&b.right<=v.right+1&&b.bottom<=v.bottom+1&&b.top>=v.top,nowrap:[...document.querySelectorAll('.vz-catalogue-context .single-line-text')].every(el=>getComputedStyle(el).whiteSpace==='nowrap'),overflow:document.querySelector('.vz-body-scroll').scrollWidth-document.querySelector('.vz-body-scroll').clientWidth}})()`);
       assert(g.tracks&&g.run&&g.nowrap);if(width>=1024)assert(g.overflow<=1);layouts.push(g);await shot(`cards-${width}x${height}`);
     }
@@ -136,7 +142,6 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     await cdp.clickAt('[data-candidate-id="92:105.object"] .vz-parameter-remove');await addParameter(cdp,'92:105.object');
     assert.equal(await cdp.evaluate(`document.querySelector('${textarea}').value`),raw);
     const link='[data-candidate-id="92:105.connection"]';
-    const unknown=process.env.E2E_VARIATIONS_CASE==='unknown';
     if (unknown) {
       const slot=link+' input[type=text]';
       await write(slot,'1e');await cdp.clickAt('.vz-run');
@@ -159,5 +164,8 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     assert.equal(await cdp.evaluate('document.querySelector(".vz-prefix").value+document.querySelector(".vz-suffix").value'),'');
     assert.deepEqual(errors,[]);
     console.log('PASS presentation: flat bordered cards, exact full hover values, palette roles, six layouts, full identity filter, seven kinds, raw/File re-add, connection controls, symmetric icons, active filter independence');
+  } catch (error) {
+    console.error('PRESENTATION_STATE', JSON.stringify(await cdp.evaluate('({disabled:document.querySelector(".vz-run")?.disabled,reason:document.querySelector(".vz-messages")?.textContent})')));
+    throw error;
   } finally {await cdp.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

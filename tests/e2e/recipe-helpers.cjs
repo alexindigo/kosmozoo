@@ -23,7 +23,7 @@ function assertSummaryTabFrame(frame) {
 // Discover the real enabled controls in DOM order, then reach each only with
 // native Tab. Disabled seed modes are absent from that sequence, not skipped
 // after focus fails. Every intermediate control must be fully revealed.
-async function tabFromSuffixToRun(cdp) {
+async function tabFromSuffixToRun(cdp, { disabledReason } = {}) {
   const controls = await cdp.evaluate(`(()=>{
     const side=document.querySelector('.vz-right');
     const all=[...side.querySelectorAll('input,button,select,textarea,[tabindex]')];
@@ -34,7 +34,15 @@ async function tabFromSuffixToRun(cdp) {
     return all.slice(suffix+1,run+1).filter(el=>!el.matches(':disabled')&&el.tabIndex>=0&&el.getClientRects().length)
       .map(el=>({index:all.indexOf(el),label:el.getAttribute('aria-label')||el.textContent||el.type,run:el.matches('.vz-run')}));
   })()`);
-  assert(controls.at(-1)?.run, 'Run must be enabled for the keyboard reveal proof');
+  if (disabledReason) {
+    const state = await cdp.evaluate(`(()=>{
+      const run=document.querySelector('.vz-run'),reason=document.querySelector('.vz-messages');
+      return {disabled:run.disabled,reason:reason?.textContent,visible:!!reason?.getClientRects().length};
+    })()`);
+    assert(state.disabled && state.visible, 'Disabled Run must explain itself visibly');
+    assert.match(state.reason, disabledReason);
+    assert(!controls.some(control => control.run), 'Disabled Run must not enter the Tab sequence');
+  } else assert(controls.at(-1)?.run, 'Run must be enabled for the keyboard reveal proof');
   await cdp.evaluate('document.querySelector(".vz-suffix").focus()');
   const frames = [];
   for (const control of controls) {
@@ -98,6 +106,21 @@ async function observeVariationReplies(cdp) {
 
 exports.observeVariationReplies = observeVariationReplies;
 
+async function publishUnknownSourceInfo(fake, fetcher = fetch) {
+  const { typedDeclarations } = await import('../helpers/run-receipts.mjs');
+  const { stringifyExactJson } = await import('../../src/parameters.mjs');
+  const response = await fetcher(fake + '/api/object_info');
+  if (!response.ok) throw new Error(`object info: ${response.status}`);
+  const objectInfo = { ...await response.json(), ...typedDeclarations() };
+  delete objectInfo.TypedSource;
+  const published = await fetcher(fake + '/__test/activity', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: stringifyExactJson({ objectInfo }),
+  });
+  if (!published.ok) throw new Error(`unknown object info: ${published.status}`);
+}
+exports.publishUnknownSourceInfo = publishUnknownSourceInfo;
+
 async function decodedImagePixel(image, createCanvas = () => document.createElement('canvas')) {
   await image.decode();
   const canvas = createCanvas();
@@ -120,3 +143,14 @@ function retainedRunOnSnapshot(snapshot, running, source = 'fake') {
   };
 }
 exports.retainedRunOnSnapshot = retainedRunOnSnapshot;
+
+function clippedPreviewRect(rect, viewport, clippers) {
+  let left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+  let right = Math.min(viewport.width, rect.right), bottom = Math.min(viewport.height, rect.bottom);
+  for (const { box, x, y } of clippers) {
+    if (x) { left = Math.max(left, box.left); right = Math.min(right, box.right); }
+    if (y) { top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+  }
+  return { left, top, right, bottom, width: Math.max(0, right-left), height: Math.max(0, bottom-top) };
+}
+exports.clippedPreviewRect = clippedPreviewRect;

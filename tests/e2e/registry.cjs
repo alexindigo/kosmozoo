@@ -10,6 +10,7 @@ const profiles = {
   'viewer-sides': { extends: 'isolated', primaryBulk: 3000 },
   folders: { extends: 'isolated', folders: ['fixture-dir', 'mut'], mutable: true },
   typed: { extends: 'isolated', producer: 'typed', typedDeclarations: true },
+  'typed-unknown': { extends: 'typed', typedDeclarations: false },
   'full-text': { extends: 'isolated', producer: 'full-text' },
   'clear-errors': { extends: 'isolated', producer: 'clear-errors', runtimeFiles: ['clear-errors-cases.json'] },
   face: { extends: 'folders', detector: 'fake', detectorPort: 18271, seedFaces: true, revalidate: 1500 },
@@ -342,6 +343,7 @@ function scenarioModes() {
     assertions: ['record -> actual same-state engine restart -> recall; retained record.json and enqueue counts'],
   });
   for (const name of ['unknown', 'reference-current', 'value-preview', 'catalogue-roots', 'real']) mode('variations-presentation', name, {
+    ...(name === 'unknown' ? { profile: 'typed-unknown' } : {}),
     env: { E2E_VARIATIONS_CASE: name }, coverage: name === 'reference-current' ? ['variations-current-reference.cjs'] : name === 'value-preview' ? ['variations-value-preview.cjs'] : [],
     assertions: [name === 'real' ? 'stock flux graph presentation (not model execution)' : 'typed presentation ' + name],
   });

@@ -4,6 +4,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { observeVariationReplies } = require('./recipe-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 
 const { E2E_ENGINE: engine, E2E_FAKE: fake, E2E_EVIDENCE: evidence } = process.env;
 const count = 230, after = 12, reject = 1;
@@ -27,7 +28,7 @@ const get = async url => {
 };
 
 (async () => {
-  await activity({ captureEnqueue: true, enqueueGate: { after, reject }, publish: names.map((name, i) => ({
+  await activity({ captureEnqueue: true, enqueueGate: { after: count, reject }, publish: names.map((name, i) => ({
     name, fixture: 'flux-basic.png', graph, width: 80, height: 60, color: [48 + i % 64, 64 + i % 43, 100 + i % 87, 255],
   })) });
   const page = await CDP.launch(19454, { windowSize: '1440,900' });
@@ -37,6 +38,25 @@ const get = async url => {
   const invoke = (command, args = {}) => evaluate(`${KZ}.handles.invoke(${JSON.stringify(command)},${JSON.stringify(args)})`);
   const jobs = () => get(`${fake}/__test/enqueues`);
   const history = `${engine}/api/features/variations/history`;
+  const starts = new Map(), inspections = new Map();
+  const recordStart = event => {
+    const { method, params } = JSON.parse(event.data);
+    if (method === 'Network.requestWillBeSent' && /\/entries\/stream-\d+\.png(?:\/|\?|$)/.test(new URL(params.request.url).pathname)) {
+      inspections.set(params.requestId, { url: params.request.url, method: params.request.method, type: params.type, startedAt: params.wallTime * 1000 });
+    } else if (method === 'Network.responseReceived' && inspections.has(params.requestId)) {
+      inspections.get(params.requestId).status = params.response.status;
+    } else if (method === 'Network.loadingFailed' && inspections.has(params.requestId)) {
+      inspections.get(params.requestId).failure = params.errorText;
+    }
+    if (method === 'Network.requestWillBeSent' && params.request.method === 'POST' &&
+        /\/targets\/\d+\/run$/.test(new URL(params.request.url).pathname)) {
+      starts.set(params.requestId, { url: params.request.url, startedAt: params.wallTime * 1000, inFlight: true });
+    } else if (['Network.loadingFinished', 'Network.loadingFailed'].includes(method) && starts.has(params.requestId)) {
+      starts.get(params.requestId).inFlight = false;
+    }
+  };
+  page.ws.addEventListener('message', recordStart);
+  let layoutHold;
   const steps = '[data-param-key="9.steps"] .vz-value-field input';
   const cancel = '.vz-run-slot button:not(.vz-run)';
   const sizes = [[1440, 900], [360, 640]];
@@ -94,6 +114,12 @@ const get = async url => {
     await page.poll(`document.querySelector(${JSON.stringify(steps)})?.value === '30'`);
     await settledCount(page, count, { timeout: 45000 });
     stage = 'initial progress';
+    // Layout holds completed HTTP replies in the browser, so captures cannot
+    // consume the backend's enqueue timeout. Cancellation uses a fresh backend
+    // hold below and still proves draining requests that are actually in flight.
+    layoutHold = await installRunTransport(page, [after, after + 1, after + 2].map(targetIndex => ({
+      id: `layout-${targetIndex}`, kind: 'target', targetIndex, action: 'hold',
+    })));
     // Hold target requests before enqueueing so real 0 / total can be measured
     // at both viewport sizes, then let the fake Comfy gate hold the later count.
     await page.send('Fetch.enable', { patterns: [{ urlPattern: `${history}/*/targets/*/run`, requestStage: 'Request' }] });
@@ -155,12 +181,36 @@ const get = async url => {
     const { data } = await page.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(`${evidence}/streamed-run-in-progress.png`, Buffer.from(data, 'base64'));
     stage = 'cancel and drain';
+    const beforeHold = (await jobs()).length;
+    await page.evaluate(`document.addEventListener('click',event=>{
+      if(event.target.closest(${JSON.stringify(cancel)}))window.__cancelClickedAt=Date.now();
+    },true)`);
+    await activity({ enqueueGate: { after: beforeHold } });
+    await layoutHold.restore();
+    layoutHold = null;
+    const heldDeadline = performance.now() + 15000;
+    let heldJobs;
+    do {
+      heldJobs = await jobs();
+      if (heldJobs.length >= beforeHold + 3) break;
+      await sleep(20);
+    } while (performance.now() < heldDeadline);
+    admitted = heldJobs.length;
+    assert.equal(admitted, beforeHold + 3, 'fresh backend hold owns all three in-flight requests');
+    const inFlight = [...starts.values()].filter(request => request.inFlight);
+    assert.equal(inFlight.length, 3, 'held requests are still in flight immediately before Cancel');
     await page.clickAt(cancel);
+    const clickedAt = await page.evaluate('window.__cancelClickedAt');
+    assert(Number.isFinite(clickedAt), 'native Cancel click timestamp recorded');
     await page.poll(`document.querySelector(${JSON.stringify(cancel)})?.disabled === true`);
     await activity({ releaseEnqueues: true });
     await page.poll('!document.querySelector(".vz-submitting") && !!document.querySelector(".vz-queued")', 45000);
     stage = 'saved run detail';
     const posted = await jobs();
+    const ordering = { clickedAt, beforeHold, held: inFlight, requests: [...starts.values()] };
+    fs.writeFileSync(`${evidence}/streamed-run-ordering.json`, JSON.stringify(ordering, null, 2));
+    console.log('STREAMED_RUN_ORDERING', JSON.stringify(ordering));
+    assert(ordering.requests.every(request => request.startedAt <= clickedAt), 'no request started after Cancel');
     assert.equal(posted.length, admitted, 'Cancel Run drained in-flight jobs without sending another target');
     assert(posted.every(job => job.prompt['9'].inputs.steps === 30));
     const { items } = await get(history);
@@ -195,11 +245,21 @@ const get = async url => {
     assert.deepEqual(errors, []);
     console.log(`PASS: ${visible}; ${admitted - 1} confirmed, one rejected sibling, ${count - admitted} unsent; recalled ${count} original targets and Steps=30; no page errors`);
   } catch (error) {
+    const traffic = await Promise.all([...inspections].map(async ([requestId, request]) => {
+      if (request.status >= 400) {
+        try { request.body = await page.send('Network.getResponseBody', { requestId }); }
+        catch (bodyError) { request.bodyError = bodyError.message; }
+      }
+      return request;
+    }));
+    fs.writeFileSync(`${evidence}/streamed-run-inspection-traffic.json`, JSON.stringify({ stage, traffic }, null, 2));
     await diagnostics.report(error);
     console.error(`Streamed run failed at ${stage}:`, error);
     throw error;
   } finally {
     diagnostics.close();
+    page.ws.removeEventListener('message', recordStart);
+    await layoutHold?.restore();
     await activity({ releaseEnqueues: true }).finally(() => page.close());
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -2,6 +2,22 @@ import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
 import { createRequire } from "node:module";
 const { assertSummaryTabFrame, tabFromSuffixToRun, observeVariationReplies } = createRequire(import.meta.url)("./e2e/recipe-helpers.cjs");
 
+Deno.test("unknown presentation publishes typed inputs but no source declaration", async () => {
+  const { publishUnknownSourceInfo } = createRequire(import.meta.url)("./e2e/recipe-helpers.cjs");
+  const calls = [];
+  await publishUnknownSourceInfo("http://fake", (url, options) => {
+    calls.push({ url, options });
+    return Promise.resolve(options ? new Response("{}") : Response.json({ LoadImage: { output: ["IMAGE"] }, TypedSource: { output: ["IMAGE"] } }));
+  });
+  assertEquals(calls.map(call => call.url), ["http://fake/api/object_info", "http://fake/__test/activity"]);
+  const info = JSON.parse(calls[1].options.body).objectInfo;
+  assertEquals(info.TypedSource, undefined);
+  assertEquals(info.LoadImage.output, ["IMAGE"]);
+  assertEquals(info.TypedUI.input.required.connection, ["IMAGE", {}]);
+  assertEquals(calls[1].options.method, "POST");
+  await assertRejects(() => publishUnknownSourceInfo("http://fake", () => Promise.resolve(new Response("", { status: 503 }))), Error, "object info: 503");
+});
+
 Deno.test("image pixel observation waits for decode before drawing", async () => {
   const { decodedImagePixel } = createRequire(import.meta.url)("./e2e/recipe-helpers.cjs");
   const events = [], gate = Promise.withResolvers();
@@ -96,4 +112,33 @@ Deno.test("summary traversal uses native Tab for every enabled intermediate cont
   assertEquals(calls.filter(call => typeof call !== "string"), controls.map(() => ({ key: "Tab", options: { vk: 9 } })));
   assertEquals(calls.filter(call => typeof call === "string" && call.includes(".focus()")).length, 1);
   await assertRejects(() => tabFromSuffixToRun({ evaluate: () => controls.slice(0, -1) }), Error, "Run must be enabled");
+});
+
+Deno.test("preview diagnostic intersects viewport and independently clipping ancestor axes", () => {
+  const { clippedPreviewRect } = createRequire(import.meta.url)("./e2e/recipe-helpers.cjs");
+  const rect = { left: -5, top: 5, right: 90, bottom: 120 };
+  const viewport = { width: 100, height: 100 };
+  assertEquals(clippedPreviewRect(rect, viewport, []), { left: 0, top: 5, right: 90, bottom: 100, width: 90, height: 95 });
+  assertEquals(clippedPreviewRect(rect, viewport, [{ box: { left: 20, top: 50, right: 80, bottom: 60 }, x: true, y: false }]),
+    { left: 20, top: 5, right: 80, bottom: 100, width: 60, height: 95 });
+  assertEquals(clippedPreviewRect(rect, viewport, [{ box: { left: 20, top: 50, right: 80, bottom: 60 }, x: false, y: true }]),
+    { left: 0, top: 50, right: 90, bottom: 60, width: 90, height: 10 });
+  assertEquals(clippedPreviewRect({ left: 5, right: 10, top: 110, bottom: 120 }, viewport, []).height, 0);
+});
+
+Deno.test("disabled Run traversal requires its visible reason and reveals every enabled control", async () => {
+  const controls = [{ index: 3, label: "Seed" }, { index: 6, label: "Downscale" }];
+  let tabs = 0;
+  const cdp = {
+    evaluate(text) {
+      if (text.includes("const side=")) return controls;
+      if (text.includes("disabled:run.disabled")) return { disabled: true, visible: true, reason: "TypedSource is not described" };
+      if (text.includes('.vz-suffix").focus()')) return null;
+      return { focused: true, box: { left: 2, right: 8, top: 2, bottom: 8, width: 6, height: 6 }, visible: { left: 0, right: 10, top: 0, bottom: 10 } };
+    },
+    keyTrusted() { tabs++; },
+  };
+  assertEquals((await tabFromSuffixToRun(cdp, { disabledReason: /TypedSource.*not described/ })).length, 2);
+  assertEquals(tabs, 2);
+  await assertRejects(() => tabFromSuffixToRun(cdp, { disabledReason: /different reason/ }));
 });
