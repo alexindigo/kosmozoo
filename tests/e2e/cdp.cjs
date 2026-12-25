@@ -37,6 +37,19 @@ function transientEvaluationError(error) {
   );
 }
 
+const storeModuleGlobal = "globalThis.__kosmozooCdpStoreModule";
+const prepareStoreModule = `${storeModuleGlobal} ? true : import('/store/instance.js').then(module => {
+  ${storeModuleGlobal} = module;
+  return true;
+})`;
+
+// Skip quoted text and comments before matching the exact awaited import.
+// Template literals are left intact: this deliberately is not a JS compiler.
+function rewriteStoreImports(expression) {
+  const tokens = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|(?<![\w$.])await import\((?:'\/store\/instance\.js'|"\/store\/instance\.js")\)/g;
+  return expression.replace(tokens, token => token.startsWith("await import(") ? storeModuleGlobal : token);
+}
+
 function getJson(url) {
   return new Promise((resolve, reject) => {
     http.get(url, (res) => {
@@ -138,7 +151,18 @@ class CDP {
     });
   }
 
-  send(method, params = {}) {
+  async send(method, params = {}) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string") {
+      const expression = rewriteStoreImports(params.expression);
+      if (expression !== params.expression) {
+        await this.ensureStoreModule();
+        params = { ...params, expression };
+      }
+    }
+    return this.sendRaw(method, params);
+  }
+
+  sendRaw(method, params) {
     if (this.terminal) return Promise.reject(this.terminal);
     if (!this.ws || this.ws.readyState !== 1) return Promise.reject(disconnected("CDP socket is not open"));
     if (this.closing && method !== "Browser.close") return Promise.reject(disconnected("browser is closing"));
@@ -153,17 +177,36 @@ class CDP {
   // Evaluate an expression; awaits if it returns a promise, returns by value.
   async evaluate(expression) {
     try {
-      const r = await this.send("Runtime.evaluate", {
-        expression, awaitPromise: true, returnByValue: true,
-      });
-      if (r.exceptionDetails) {
-        throw new Error("page exception: " + JSON.stringify(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text));
-      }
-      return r.result.value;
+      return await this.evaluateRaw(expression);
     } catch (cause) {
       // An evaluation may have performed an effect: identify it, never replay it.
       const preview = expression.replace(/\s+/g, " ").slice(0, 180);
       throw Object.assign(new Error(`CDP.evaluate ${preview}: ${cause.message}`, { cause }), { code: cause.code });
+    }
+  }
+
+  async evaluateRaw(expression) {
+    const r = await this.send("Runtime.evaluate", {
+      expression, awaitPromise: true, returnByValue: true,
+    });
+    if (r.exceptionDetails) {
+      throw new Error("page exception: " + JSON.stringify(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text));
+    }
+    return r.result.value;
+  }
+
+  async ensureStoreModule(timeoutMs = 10000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        // The page owns the cache, so navigation/reload naturally invalidates it.
+        // Only this import-only preparation can be retried, never the command.
+        await this.evaluateRaw(prepareStoreModule);
+        return;
+      } catch (error) {
+        if (!/Promise was collected/.test(error.message) || Date.now() >= deadline) throw error;
+        await sleep(50);
+      }
     }
   }
 
@@ -370,4 +413,4 @@ async function collectPageErrors(page) {
   return pageErrors;
 }
 
-module.exports = { CDP, sleep, collectPageErrors, chromiumBin };
+module.exports = { CDP, sleep, collectPageErrors, chromiumBin, rewriteStoreImports };
