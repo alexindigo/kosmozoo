@@ -218,16 +218,18 @@ async function main() {
     console.log('PASS large count retains bounded presentation and the existing per-image Run limit');
 
     await cdp.goto(ENGINE + '/#fake#flux-controlnet.png');
-    await cdp.poll("!!document.querySelector('.boxcol textarea.neg')&&!!document.querySelector('.infogroup-head')", 20000);
-    assert.equal(await cdp.evaluate("document.querySelector('.card .boxcol textarea.neg').getAttribute('aria-label')"), 'Negative feedback');
-    assert.equal(await cdp.evaluate("document.querySelector('.card .boxcol textarea.pos').getAttribute('aria-label')"), 'Positive feedback');
+    await cdp.poll("!!document.querySelector('.card.current[data-name=\"flux-controlnet.png\"] .boxcol textarea.neg')&&!!document.querySelector('.infogroup-head')", 20000);
+    assert.equal(await cdp.evaluate("document.querySelector('.card.current .boxcol textarea.neg').getAttribute('aria-label')"), 'Negative feedback');
+    assert.equal(await cdp.evaluate("document.querySelector('.card.current .boxcol textarea.pos').getAttribute('aria-label')"), 'Positive feedback');
     await cdp.keyTrusted('Tab', { vk: 9 });
-    await cdp.evaluate("document.querySelector('.card .boxcol textarea.neg').focus()");
-    assert(await cdp.evaluate(`(()=>{const field=document.querySelector('.card .boxcol textarea.neg'),style=getComputedStyle(field);
+    await cdp.evaluate("document.querySelector('.card.current .boxcol textarea.neg').focus()");
+    assert(await cdp.evaluate(`(()=>{const field=document.querySelector('.card.current .boxcol textarea.neg'),style=getComputedStyle(field);
       const probe=document.createElement('span');probe.style.color=style.getPropertyValue('--negative');document.body.append(probe);
       const negative=getComputedStyle(probe).color;probe.remove();
       return document.activeElement===field&&style.outlineStyle==='none'&&style.borderColor===negative;})()`));
     await shot('feedback-focus');
+    assert.equal(await cdp.evaluate("document.querySelector('.card.current')?.dataset.name"), 'flux-controlnet.png',
+      'feedback focus stays on the entry whose metadata disclosure is tested');
     assert.equal(await cdp.evaluate("document.querySelector('#hostBtn').getAttribute('aria-controls')"), 'hostDrop');
     await cdp.clickAt('#hostBtn'); await cdp.poll("document.querySelector('#hostBtn').getAttribute('aria-expanded')==='true'");
     await cdp.clickAt('#hostBtn'); await cdp.poll("document.querySelector('#hostBtn').getAttribute('aria-expanded')==='false'");
