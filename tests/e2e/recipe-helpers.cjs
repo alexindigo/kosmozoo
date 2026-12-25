@@ -1,5 +1,23 @@
 const assert = require('node:assert/strict');
 
+function acceptedRunMessages(count) {
+  return [`Run accepted: ${count} of ${count} jobs sent`,
+    `${count} confirmed, 0 partial, 0 unknown, 0 unsent; ${count} sent.`];
+}
+
+const runMessages = `[...document.querySelectorAll('.vz-messages .vz-queued')].map(el=>el.textContent)`;
+
+async function assertAcceptedRun(page, count) {
+  assert.deepEqual(await page.evaluate(runMessages), acceptedRunMessages(count));
+}
+
+async function waitForAcceptedRun(page, count) {
+  await page.poll(`JSON.stringify(${runMessages})===${JSON.stringify(JSON.stringify(acceptedRunMessages(count)))}`, 90000);
+  await assertAcceptedRun(page, count);
+}
+
+Object.assign(exports, { acceptedRunMessages, assertAcceptedRun, waitForAcceptedRun });
+
 // A fresh draft is an ordinary close/discard and reopen of the captured targets.
 exports.freshRecipe = async cdp => {
   const opening = await cdp.evaluate(`(async()=>{const s=(await import('/store/instance.js')).appStore;

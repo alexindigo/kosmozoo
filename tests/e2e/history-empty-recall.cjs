@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { rejectedNumericCapture } = require('./history-fixtures.cjs');
+const { assertAcceptedRun } = require('./recipe-helpers.cjs');
 
 // Real rejected-but-sealed capture, menu transport and retained archive bytes.
 // Only the accepted close clock is held so lease/DOM observations are deterministic.
@@ -43,7 +44,7 @@ module.exports = async ({ page, evaluate, invoke, list, write, close, open, wait
     assert.equal(await page.evaluate('document.querySelector(".vh-trigger").textContent'), caption);
     assert.equal(await page.evaluate('!!document.querySelector(".vz-discard")'), false);
     assert.equal(await page.evaluate('window.recallProof.timers[0].cleared'), false, 'empty recall preserves the accepted close clock');
-    assert.equal(await page.evaluate('document.querySelector(".vz-queued").textContent'), '1 confirmed, 0 partial, 0 unknown, 0 unsent; 1 sent.');
+    await assertAcceptedRun(page, 1);
     const after = await page.evaluate(`({prefix:document.querySelector('.vz-prefix').value,suffix:document.querySelector('.vz-suffix').value,value:document.querySelector('[data-param-key="9.denoise"] .vz-value-field input').value,opened:window.recallProof.opened.slice(),released:window.recallProof.released.slice()})`);
     assert.deepEqual([after.prefix, after.suffix, after.value], [before.prefix, before.suffix, before.value]);
     assert.deepEqual(after.released, [after.opened.at(-1).leaseId], 'release only the empty selection lease');

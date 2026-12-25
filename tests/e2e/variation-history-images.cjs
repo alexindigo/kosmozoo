@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { temporaryPath } = require('./paths.cjs');
+const { waitForAcceptedRun } = require('./recipe-helpers.cjs');
 module.exports = async ({page,evaluate,invoke,list,write,ENGINE,FAKE,E,phase,shot}) => {
   const root=temporaryPath('history-fixtures');
   const files=[root+'/repeat-1/same.png',root+'/repeat-2/same.png',...Array.from({length:78},(_,i)=>root+'/images/image-'+String(i+3).padStart(2,'0')+'.png')];
@@ -27,9 +28,7 @@ module.exports = async ({page,evaluate,invoke,list,write,ENGINE,FAKE,E,phase,sho
   const submit = async expected => {
     await settledCount(page, expected);
     await page.clickAt('.vz-run');
-    const result=`${expected} confirmed, 0 partial, 0 unknown, 0 unsent; ${expected} sent.`;
-    await page.poll(`document.querySelector('.vz-queued')?.textContent===${JSON.stringify(result)}||!!document.querySelector('.vz-error')?.textContent`,90000);
-    assert.equal(await page.evaluate('document.querySelector(".vz-queued")?.textContent'),result,await page.evaluate('document.querySelector(".vz-error").textContent'));
+    await waitForAcceptedRun(page, expected);
     await invoke('variations.close'); await page.poll('!document.querySelector(".vz-panel")');
   };
   if(phase!=='recall'){
