@@ -32,22 +32,9 @@ function disconnected(message) {
 }
 
 function transientEvaluationError(error) {
-  return /Promise was collected|Execution context was destroyed|Cannot find context/.test(
+  return /Promise was collected|Execution context was destroyed|Cannot find context|Inspected target navigated or closed/.test(
     (error.cause ?? error).message,
   );
-}
-
-const storeModuleGlobal = "globalThis.__kosmozooCdpStoreModule";
-const prepareStoreModule = `${storeModuleGlobal} ? true : import('/store/instance.js').then(module => {
-  ${storeModuleGlobal} = module;
-  return true;
-})`;
-
-// Skip quoted text and comments before matching the exact awaited import.
-// Template literals are left intact: this deliberately is not a JS compiler.
-function rewriteStoreImports(expression) {
-  const tokens = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|(?<![\w$.])await import\((?:'\/store\/instance\.js'|"\/store\/instance\.js")\)/g;
-  return expression.replace(tokens, token => token.startsWith("await import(") ? storeModuleGlobal : token);
 }
 
 function getJson(url) {
@@ -152,25 +139,58 @@ class CDP {
   }
 
   async send(method, params = {}) {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string") {
-      const expression = rewriteStoreImports(params.expression);
-      if (expression !== params.expression) {
-        await this.ensureStoreModule();
-        params = { ...params, expression };
-      }
-    }
+    if (method === "Runtime.evaluate" && params.awaitPromise) return this.evaluateHeld(params);
     return this.sendRaw(method, params);
   }
 
-  sendRaw(method, params) {
+  async evaluateHeld(params) {
+    // Runtime.evaluate's awaited result is weakly held by Chromium. Acquire a
+    // remote handle first, so every command (not just imports) has an owner.
+    const initial = await this.sendRaw("Runtime.evaluate", { ...params, awaitPromise: false, returnByValue: false });
+    const objectId = initial.result?.objectId;
+    if (!objectId) return initial;
+    const promise = initial.result.subtype === "promise";
+    if (!promise && !params.returnByValue) return initial;
+    let failure;
+    try {
+      if (initial.exceptionDetails) return initial;
+      if (promise) return await this.sendRaw("Runtime.awaitPromise", {
+        promiseObjectId: objectId, returnByValue: params.returnByValue, generatePreview: params.generatePreview,
+      }, { timeoutMs: 300000, description: `CDP.evaluate ${params.expression.replace(/\s+/g, " ").slice(0, 180)}` });
+      // Serialize a synchronous object without re-executing its expression.
+      return await this.sendRaw("Runtime.callFunctionOn", {
+        objectId, functionDeclaration: "function() { return this; }",
+        returnByValue: true, generatePreview: params.generatePreview,
+      });
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      try { await this.sendRaw("Runtime.releaseObject", { objectId }); }
+      catch (error) {
+        // A navigated/disconnected context already released its handles. Keep
+        // the original command failure, rather than replacing it with cleanup.
+        if (!failure && !transientEvaluationError(error) && error.code !== "CDP_DISCONNECTED" &&
+            !/Could not find object|Invalid remote object id/.test(error.message)) throw error;
+      }
+    }
+  }
+
+  sendRaw(method, params, { timeoutMs, description = method } = {}) {
     if (this.terminal) return Promise.reject(this.terminal);
     if (!this.ws || this.ws.readyState !== 1) return Promise.reject(disconnected("CDP socket is not open"));
     if (this.closing && method !== "Browser.close") return Promise.reject(disconnected("browser is closing"));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      let timer;
+      const settle = callback => value => { clearTimeout(timer); callback(value); };
+      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      if (timeoutMs !== undefined) timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${description}: timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       try { this.ws.send(JSON.stringify({ id, method, params })); }
-      catch (error) { this.pending.delete(id); reject(error); }
+      catch (error) { this.pending.delete(id); clearTimeout(timer); reject(error); }
     });
   }
 
@@ -193,21 +213,6 @@ class CDP {
       throw new Error("page exception: " + JSON.stringify(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text));
     }
     return r.result.value;
-  }
-
-  async ensureStoreModule(timeoutMs = 10000) {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      try {
-        // The page owns the cache, so navigation/reload naturally invalidates it.
-        // Only this import-only preparation can be retried, never the command.
-        await this.evaluateRaw(prepareStoreModule);
-        return;
-      } catch (error) {
-        if (!/Promise was collected/.test(error.message) || Date.now() >= deadline) throw error;
-        await sleep(50);
-      }
-    }
   }
 
   async goto(url) {
@@ -239,7 +244,7 @@ class CDP {
       if (!matchesFrame || matchesFrame(frame)) {
         try { if (await this.evaluate("document.readyState !== 'loading'")) return; }
         catch (error) {
-          if (!/Execution context was destroyed|Cannot find context/.test(error.message)) throw error;
+          if (!transientEvaluationError(error)) throw error;
         }
       }
       if (Date.now() >= deadline) throw new Error(timeoutMessage);
@@ -413,4 +418,4 @@ async function collectPageErrors(page) {
   return pageErrors;
 }
 
-module.exports = { CDP, sleep, collectPageErrors, chromiumBin, rewriteStoreImports };
+module.exports = { CDP, sleep, collectPageErrors, chromiumBin };

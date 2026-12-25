@@ -38,7 +38,7 @@ Deno.test("CDP reload ignores old-complete and other frames until the new docume
   script.verify();
 });
 
-for (const message of ["Execution context was destroyed.", "Cannot find context with specified id"]) {
+for (const message of ["Execution context was destroyed.", "Cannot find context with specified id", "Inspected target navigated or closed"]) {
   Deno.test(`CDP reload retries transient commit error: ${message}`, async () => {
     const script = scriptedPage(reloadSteps(
       frame("new"), { method: "Runtime.evaluate", error: message }, frame("new"), ready(true),
@@ -110,7 +110,7 @@ Deno.test("CDP evaluate identifies a collected promise without repeating an effe
   script.verify();
 });
 
-for (const message of ["Promise was collected", "Execution context was destroyed.", "Cannot find context with specified id"]) {
+for (const message of ["Promise was collected", "Execution context was destroyed.", "Cannot find context with specified id", "Inspected target navigated or closed"]) {
   Deno.test(`CDP poll repeats a read after transient evaluation failure: ${message}`, async () => {
     const script = scriptedPage([
       { method: "Runtime.evaluate", error: message },
