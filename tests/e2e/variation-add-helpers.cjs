@@ -21,15 +21,30 @@ async function removeRecordedImage(cdp, id) {
   await cdp.clickAt(`${tile} .vz-image-remove button`);
   await cdp.poll(`!document.querySelector(${JSON.stringify(tile)})`);
 }
+// Join VariationsModal's FIFO background publication lane after the edit has
+// reached the editor (async File/drop callers must first observe their tile).
+// notify reconciles the plan and publishes busy in that same task. The timer
+// fallback matches the app. Navigation/closing errors must propagate, not retry
+// an observation in another document.
+function joinEditorPublication(cdp) {
+  return cdp.evaluate(`(async()=>{
+    if(globalThis.scheduler?.postTask)await scheduler.postTask(()=>{}, {priority:"background"});
+    else await new Promise(resolve=>setTimeout(resolve,0));
+  })()`);
+}
 // The Variations count is planned by the engine after a debounce. Its aria-busy
 // is the product's settledness signal: read or compare it only once settled.
 // `expected` is exact text, or { test } over `count`/`el`; `and` adds page state.
 async function settledCount(cdp, expected, { and = 'true', timeout = 20000 } = {}) {
+  await joinEditorPublication(cdp);
   const test = expected === undefined ? 'true' : typeof expected === 'object' ? expected.test : `count===${JSON.stringify(String(expected))}`;
   const probe = `(()=>{const el=document.querySelector('.vz-count');if(!el||el.getAttribute('aria-busy')!=='false')return null;const count=el.textContent;return (${test})&&(${and})?{count}:null})()`;
   try { return (await cdp.poll(probe, timeout)).count; }
   catch (error) {
-    error.message += ' settledCount ' + JSON.stringify({ expected, and, observed: await cdp.evaluate(`(()=>{const el=document.querySelector('.vz-count');return el&&{count:el.textContent,busy:el.getAttribute('aria-busy')}})()`) });
+    let observed;
+    try { observed = await cdp.evaluate(`(()=>{const el=document.querySelector('.vz-count');return el&&{count:el.textContent,busy:el.getAttribute('aria-busy')}})()`); }
+    catch (observationError) { observed = { error: observationError.message }; }
+    error.message += ' settledCount ' + JSON.stringify({ expected, and, observed });
     throw error;
   }
 }
@@ -75,4 +90,4 @@ async function releaseImageDrag(cdp, point) {
   await cdp.poll("window.__imageDropOrder&&JSON.stringify([...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName))===JSON.stringify(window.__imageDropOrder)");
   await cdp.evaluate("delete window.__imageDropOrder");
 }
-module.exports = { addParameter, toggleParameter, removeRecordedImage, settledCount, variationInvoker, acceptedRun, installFileIdentityProbe, releaseImageDrag };
+module.exports = { addParameter, toggleParameter, removeRecordedImage, joinEditorPublication, settledCount, variationInvoker, acceptedRun, installFileIdentityProbe, releaseImageDrag };
