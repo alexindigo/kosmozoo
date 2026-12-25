@@ -59,7 +59,8 @@ module.exports = async ({ cdp, KZ, FAKE, check }) => {
         fs.writeFileSync(workPath('artifacts','current-image-row-2x.png'),Buffer.from(crop.data,'base64'));
       }
       if(!bulk) { await pickInput(cdp,'canny.png'); await openImageAdd(cdp); }
-      await settledCount(cdp, names.length * 2);
+      await cdp.poll("document.querySelectorAll('.vz-image-tile').length===2&&!!document.querySelector('.vz-image-tile[data-image-kind=\"target\"]')&&!!document.querySelector('.vz-image-tile[data-image-name=\"ref.png\"]')");
+      await settledCount(cdp, names.length * 2, { and: "document.querySelector('.vz-run')?.disabled===false" });
       const before = (await jobs()).length;
       const result = await invoke('variations.run');
       assert.equal(result.status,'submitted',JSON.stringify(result)+' '+await cdp.evaluate("document.querySelector('.vz-error')?.textContent"));assert.equal(result.submitted,names.length*2);
