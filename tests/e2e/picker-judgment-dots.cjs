@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter } = require('./variation-add-helpers.cjs');
-const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { openImageAdd, waitForInputPicker, holdJudgment } = require('./image-picker-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, OTHER = process.env.E2E_FAKE2, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const names = Array.from({ length: 8 }, (_, i) => `judgments-${i}.png`), target = 'judgments-target.png';
@@ -54,10 +54,11 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     for (let i = 0; i < names.length; i++) await setJudgment(names[i], { vote: i & 1 ? 'up' : null, favorite: !!(i & 2), bookmark: !!(i & 4) });
     await page.poll(`document.querySelectorAll('.vz-input-judgment').length===12`);
     const combinations = [];
+    await page.poll(`[...document.querySelectorAll('.vz-input-option img')].filter(el=>el.complete&&el.naturalWidth>0).length>=8`, 20000);
     for (let i = 0; i < names.length; i++) {
       const actual = await inspect(names[i]), expected = flags.filter((_, bit) => i & (1 << bit));
       assert.deepEqual(actual.dots.map(dot => dot.name), expected);
-      assert.equal(actual.label, [names[i], ...labels.filter((_, bit) => i & (1 << bit))].join(', '));
+      assert.equal(actual.label, [names[i], ...labels.filter((_, bit) => i & (1 << bit)), '96\u00d764px'].join(', '));
       assert.equal(actual.width, before.width); assert.equal(actual.height, before.height);
       for (let d = 0; d < actual.dots.length; d++) {
         const dot = actual.dots[d]; assert.equal(dot.color, colors[dot.name]);
@@ -69,18 +70,15 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     await page.poll(`[...document.querySelectorAll('.vz-input-option img')].filter(el=>el.complete&&el.naturalWidth>0).length>=8`, 20000);
     await shot('picker-judgment-dots');
     // A pending feed judgment updates immediately and rejection restores the dots.
-    await page.send('Fetch.enable', { patterns: [{ urlPattern: `*/entries/${names[0]}/judgment`, requestStage: 'Request' }] });
-    let paused;
-    const onPause = event => { const message = JSON.parse(event.data); if (message.method === 'Fetch.requestPaused') paused = message.params; };
-    page.ws.addEventListener('message', onPause);
+    const hold = await holdJudgment(page, 'fake', names[0]);
     await evaluate(`(async()=>{window.dotVote=${KZ}.handles.invoke('judgment.apply',{id:'fake:${names[0]}',intent:{type:'set',patch:{vote:'up'}}});return true})()`);
     await page.poll(`document.querySelector(${JSON.stringify(option(names[0]))}).querySelector('[data-judgment="up"]')!==null`);
-    for (const end = Date.now() + 10000; !paused && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 25));
+    const paused = await hold.wait();
     assert(paused);
     await page.send('Fetch.fulfillRequest', { requestId: paused.requestId, responseCode: 500, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from('{"error":"controlled rejection"}').toString('base64') });
     await evaluate('window.dotVote');
     await page.poll(`document.querySelector(${JSON.stringify(option(names[0]))}).querySelectorAll('[data-judgment]').length===0`);
-    await page.send('Fetch.disable'); page.ws.removeEventListener('message', onPause);
+    await hold.close();
     assert.equal(catalogues.length, reads, 'live changes and rollback never refetch');
     const response = await fetch(ENGINE + '/api/collections/another/entries/' + names[0] + '/judgment', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ favorite: true, bookmark: true }) });
     assert(response.ok);
