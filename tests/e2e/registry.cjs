@@ -7,11 +7,12 @@ const groups = ['automated', 'capture', 'historical', 'external', 'all'];
 const profiles = {
   shared: { primaryBulk: 3000, secondaryBulk: 40, folders: ['fixture-dir', 'mut'], mutable: true, plugins: 'repo', revalidate: 1500, drainDimensions: true, receipts: true },
   isolated: { primaryBulk: 0, secondaryBulk: 40, folders: [], plugins: 'repo', drainDimensions: true, receipts: true },
+  'viewer-sides': { extends: 'isolated', primaryBulk: 3000 },
   folders: { extends: 'isolated', folders: ['fixture-dir', 'mut'], mutable: true },
   typed: { extends: 'isolated', producer: 'typed', typedDeclarations: true },
   'full-text': { extends: 'isolated', producer: 'full-text' },
   'clear-errors': { extends: 'isolated', producer: 'clear-errors', runtimeFiles: ['clear-errors-cases.json'] },
-  face: { extends: 'folders', detector: 'fake', detectorPort: 18271, seedFaces: true },
+  face: { extends: 'folders', detector: 'fake', detectorPort: 18271, seedFaces: true, revalidate: 1500 },
   'face-real': { extends: 'folders', detector: 'external', seedFaces: true },
   pexels: { extends: 'isolated', pexels: [{ port: 19915, imagePort: 19916, key: 'secret' }] },
   'pexels-three': { extends: 'pexels', pexels: [{ port: 19915, imagePort: 19916, key: 'secret' }, { port: 19918, imagePort: 19919, noCurated: true }, { port: 19921, imagePort: 19922, frames: true }] },
@@ -147,7 +148,7 @@ const entries = [
   ['variations.e2e', 'shared', 'full internal matrix, all imported scenarios and four direct-v2 API cases'],
   ['viewer-feedback', 'isolated', 'feedback/download/delete/settings/feed travel'],
   ['viewer-open.e2e', 'shared', 'five openers x five views, pixels and deep-link cold boot'],
-  ['viewer-sides.e2e', 'isolated', 'three openers x all views x two subjects and wipe directions'],
+  ['viewer-sides.e2e', 'viewer-sides', 'three openers x all views x two subjects and wipe directions'],
   ['workbench.e2e', 'shared', 'full internal matrix and imported media/workflow/zoom cases'],
   ['zero-silent', 'pexels-keyless', 'seven acquisitions and all job/non-count-error states'],
   ['settings-mutation-failures', 'r04', 'real failed/held controls, retries and reload persistence'],
@@ -204,7 +205,7 @@ for (const name of variationImports) imported[`variations-${name}.cjs`] = ['vari
 
 const helpers = [
   'capability-frame-gate.cjs', 'clear-errors-expectations.cjs', 'name-paint.cjs', 'ordered-fixture.cjs',
-  'cdp.cjs', 'paths.cjs', 'owned-fixtures.cjs', 'history-fixtures.cjs', 'image-picker-helpers.cjs',
+  'cdp.cjs', 'paths.cjs', 'owned-fixtures.cjs', 'history-fixtures.cjs', 'image-picker-helpers.cjs', 'resource-readiness.cjs',
   'loading-harness.cjs', 'recipe-helpers.cjs', 'variation-add-helpers.cjs', 'variation-capture-helpers.cjs',
   'variations-polish-fixture.cjs', 'run-transport.cjs', 'registry.cjs', 'qualification-stack.cjs', 'qualification-profile.cjs', 'qualification-process.cjs', 'qualification-materialize.cjs', 'qualification-prerequisites.cjs',
   'qualification-build.cjs', 'qualification-capabilities.cjs', 'qualification-source.cjs',

@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { decodedRootImage } = require('./resource-readiness.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18261';
 const OTHER = process.env.E2E_FAKE2 || 'http://127.0.0.1:18262';
@@ -100,15 +101,23 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     await capture('roots-viewer-temp');
     await invoke('workbench.close').catch(() => {});
     await page.goto(ENGINE + opened.url);
-    const booted = await page.poll(`new URL(document.querySelector('.dz-b img')?.src??'http://x/').search==='?kind=temp'&&document.querySelector('.dz-b img').naturalWidth>0`, 45000).then(() => true, () => false);
+    const booted = await page.poll(`(${decodedRootImage})(document.querySelector('.dz-b img'),'?kind=temp')`, 45000).then(() => true, () => false);
     const bootState = await page.evaluate(`(async()=>({href:location.pathname+location.search+location.hash,b:document.querySelector('.dz-b img')?.src??null,open:${KZ}.state.diff.open,pair:${KZ}.state.diffPair(),resolved:${KZ}.actions.diff.resolve(${KZ}.state.diffPair().b),bText:document.querySelector('.dz-b')?.textContent??null,bHtml:(document.querySelector('.dz-b')?.outerHTML??'').slice(0,400),aSrc:document.querySelector('.dz-a img')?.src??null,col:document.getElementById('diffStage')?.dataset.col,fetchStatus:(await fetch('/api/collections/fake/entries/roots-same.png/bytes?kind=temp')).status,entries:performance.getEntriesByType('resource').filter(e=>e.name.includes('roots-same')).map(e=>e.name.slice(-60)+' '+e.responseStatus)}))()`);
     check('viewer: cold /diff URL boot restores the temp root', booted && bootState.pair.b?.source === 'temp:fake', JSON.stringify({ url: opened.url, ...bootState }));
     // A real cold boot: leave the /diff document before loading the legacy URL.
     await page.goto(ENGINE + '/#fake');
     await page.goto(ENGINE + `/diff?subject=b#fake#${GEN}:input%3Afake#${NAME}`);
-    const inputBoot = await page.poll(`new URL(document.querySelector('.dz-b img')?.src??'http://x/').search==='?kind=input'&&document.querySelector('.dz-b img').naturalWidth>0`, 45000).then(() => true, () => false);
+    const inputBoot = await page.poll(`(${decodedRootImage})(document.querySelector('.dz-b img'),'?kind=input')`, 45000).then(() => true, () => false);
     const inputState = await page.evaluate(`(async()=>({b:document.querySelector('.dz-b img')?.src??null,pair:${KZ}.state.diffPair()}))()`);
     check('viewer: existing input:<host> URLs keep their meaning', inputBoot && inputState.pair.b?.source === 'input:fake', JSON.stringify(inputState));
+    await invoke('workbench.close').catch(() => {});
+
+    await page.goto(ENGINE + '/#fake');
+    await page.goto(ENGINE + `/diff?subject=b#fake#${GEN}:fake#${NAME}`);
+    const outputBoot = await page.poll(`(${decodedRootImage})(document.querySelector('.dz-b img'),'')`, 45000).then(() => true, () => false);
+    const outputState = await page.evaluate(`(async()=>({b:document.querySelector('.dz-b img')?.src??null,pair:${KZ}.state.diffPair()}))()`);
+    check('viewer: cold plain-output URL decodes the output root', outputBoot && outputState.pair.b?.source === 'fake' &&
+      outputState.pair.b?.file === NAME && new URL(outputState.b).pathname === `/api/collections/fake/entries/${NAME}/bytes`, JSON.stringify(outputState));
     await invoke('workbench.close').catch(() => {});
 
     // Variations: the temp current compares with temp bytes. The same-named

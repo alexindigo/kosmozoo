@@ -51,6 +51,18 @@ Deno.test("archive ZIP scenario routes browser and engine through the owned synt
   assertEquals(plan.portClaims.map(claim => claim.port), [18260, 19914, 19912, 9364, 9365]);
 });
 
+Deno.test("face replacement scenarios revalidate bytes within their fixture observation window", () => {
+  for (const id of ["face-alignment", "face-review-transitions"]) {
+    assertEquals(service(compiled(id), "engine").env.KOZMOZOO_REVALIDATE_MS, "1500");
+  }
+});
+
+Deno.test("viewer sides receives its required bulk population without changing isolated scenarios", () => {
+  const args = service(compiled("viewer-sides.e2e"), "fake").args;
+  assertEquals(args[args.indexOf("--bulk") + 1], "3000");
+  assertEquals(compiled("available-actions").profile.primaryBulk, 0);
+});
+
 Deno.test("named producers and fake/external detectors retain their separate prerequisites", () => {
   for (const [id, producer] of [["variations-all-parameters", "typed"], ["full-text-metadata", "full-text"], ["clear-errors", "clear-errors"]]) {
     const plan = compiled(id), setup = plan.setup.beforeServices.find(step => step.kind === "browser-fixtures");
