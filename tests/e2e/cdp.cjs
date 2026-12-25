@@ -31,6 +31,12 @@ function disconnected(message) {
   return Object.assign(new Error(message), { code: "CDP_DISCONNECTED" });
 }
 
+function transientEvaluationError(error) {
+  return /Promise was collected|Execution context was destroyed|Cannot find context/.test(
+    (error.cause ?? error).message,
+  );
+}
+
 function getJson(url) {
   return new Promise((resolve, reject) => {
     http.get(url, (res) => {
@@ -146,13 +152,19 @@ class CDP {
 
   // Evaluate an expression; awaits if it returns a promise, returns by value.
   async evaluate(expression) {
-    const r = await this.send("Runtime.evaluate", {
-      expression, awaitPromise: true, returnByValue: true,
-    });
-    if (r.exceptionDetails) {
-      throw new Error("page exception: " + JSON.stringify(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text));
+    try {
+      const r = await this.send("Runtime.evaluate", {
+        expression, awaitPromise: true, returnByValue: true,
+      });
+      if (r.exceptionDetails) {
+        throw new Error("page exception: " + JSON.stringify(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text));
+      }
+      return r.result.value;
+    } catch (cause) {
+      // An evaluation may have performed an effect: identify it, never replay it.
+      const preview = expression.replace(/\s+/g, " ").slice(0, 180);
+      throw Object.assign(new Error(`CDP.evaluate ${preview}: ${cause.message}`, { cause }), { code: cause.code });
     }
-    return r.result.value;
   }
 
   async goto(url) {
@@ -201,11 +213,19 @@ class CDP {
   // timeout instead of freezing the page with an infinite rAF loop.
   async poll(expression, timeoutMs = 10000, intervalMs = 50) {
     const t0 = Date.now();
+    let lastError;
     for (;;) {
-      const v = await this.evaluate(expression);
-      if (v) return v;
+      try {
+        const v = await this.evaluate(expression);
+        if (v) return v;
+      } catch (error) {
+        // Poll callers supply repeatable observations. A retired promise or
+        // document can be observed again, but cannot reset the outer deadline.
+        if (!transientEvaluationError(error)) throw error;
+        lastError = error;
+      }
       if (Date.now() - t0 > timeoutMs) {
-        throw new Error(`poll timeout (${timeoutMs}ms): ${expression.slice(0, 90)}`);
+        throw new Error(`poll timeout (${timeoutMs}ms): ${expression.slice(0, 90)}`, { cause: lastError });
       }
       await sleep(intervalMs);
     }

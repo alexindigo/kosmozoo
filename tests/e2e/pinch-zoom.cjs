@@ -86,6 +86,7 @@ const card = name => `.card[data-name="${name}"]`;
     for (const d of [12, 30, 80]) await trial('d ordinary ' + d, async () => {
       await reset(); const p = await point('center'), before = await state(); await wheel(p, d, false, 0);
       await page.poll(`document.querySelector('#candidatesCol').scrollTop===${before.top + d}`, 500, 5);
+      await page.poll(`trace.some(event=>event.kind==='scroll')`);
       const after = await state(), trace = await page.evaluate('trace');
       const first = trace.find(r => r.kind === 'wheel'), released = trace.find(r => r.kind === 'scroll');
       assert(first.prevented === true && released && released.t >= first.t,

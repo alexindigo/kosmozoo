@@ -100,3 +100,40 @@ Deno.test("CDP source readiness joins the selected source load before returning"
   finishLoad(); await task;
   assertEquals(complete, true);
 });
+
+Deno.test("CDP evaluate identifies a collected promise without repeating an effect", async () => {
+  const expression = "window.effect(); " + "/* long expression */ ".repeat(100);
+  const script = scriptedPage([{ method: "Runtime.evaluate", error: "Promise was collected" }]);
+  const error = await assertRejects(() => script.page.evaluate(expression), Error, "Promise was collected");
+  assertEquals(error.message.includes("window.effect();"), true);
+  assertEquals(error.message.length < 300, true);
+  script.verify();
+});
+
+for (const message of ["Promise was collected", "Execution context was destroyed.", "Cannot find context with specified id"]) {
+  Deno.test(`CDP poll repeats a read after transient evaluation failure: ${message}`, async () => {
+    const script = scriptedPage([
+      { method: "Runtime.evaluate", error: message },
+      { method: "Runtime.evaluate", result: { result: { value: false } } },
+      { method: "Runtime.evaluate", result: { result: { value: "ready" } } },
+    ]);
+    assertEquals(await script.page.poll("window.ready", 10000, 0), "ready");
+    script.verify();
+  });
+}
+
+Deno.test("CDP poll does not retry ordinary evaluation errors", async () => {
+  const script = scriptedPage([{ method: "Runtime.evaluate", error: "unexpected failure" }]);
+  await assertRejects(() => script.page.poll("window.ready"), Error, "unexpected failure");
+  script.verify();
+});
+
+Deno.test("CDP poll retains its deadline and cause when every promise is collected", async () => {
+  const page = Object.create(CDP.prototype);
+  let calls = 0;
+  page.send = async () => { calls++; throw new Error("Promise was collected"); };
+  const error = await assertRejects(() => page.poll("window.ready", 0, 1), Error, "poll timeout");
+  assertEquals(error.message.includes("window.ready"), true);
+  assertEquals(error.cause?.message.includes("Promise was collected"), true);
+  assertEquals(calls > 0, true);
+});
