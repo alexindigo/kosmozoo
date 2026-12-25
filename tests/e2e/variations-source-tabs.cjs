@@ -4,12 +4,31 @@ const { workPath } = require('./paths.cjs');
 const { CDP } = require('./cdp.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { observeVariationReplies } = require('./recipe-helpers.cjs');
+const { canonicalEntryUrl, recordEntryRead, assertExactEntryReads } = require('./entry-read-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18261';
 const OTHER = process.env.E2E_FAKE2 || 'http://127.0.0.1:18262';
 const KZ = '(await import("/store/instance.js")).appStore';
 
 module.exports = async ({ cdp, check }) => {
+  const replies = await observeVariationReplies(cdp);
+  await cdp.send('Runtime.enable');
+  // Native fetch otherwise supplies only its immediate readInput frame.
+  // Retain the caller chain so the exact burn consumer remains asserted.
+  await cdp.send('Debugger.enable');
+  await cdp.send('Debugger.setAsyncCallStackDepth', { maxDepth: 32 });
+  const network = new Map(), expectedReads = [];
+  let entryPhase = 'selection';
+  const record = event => {
+    const { method, params } = JSON.parse(event.data);
+    recordEntryRead(network, method, params, entryPhase);
+  };
+  const expectBurn = async (name, phase, fixture) => {
+    entryPhase = phase;
+    const url = canonicalEntryUrl(await cdp.evaluate(`document.querySelector('[data-input-name="${name}"] img').src`));
+    expectedReads.push({ phase, url, bytes: fs.statSync(workPath('tests/fixtures', fixture)).size, caller: 'readBurnItem' });
+  };
   const extraSources = ['a-very-long-source-name-that-must-truncate', 'Studio', 'remote-workstation', 'third-renderer'];
   const invoke = (command, args = {}) => cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(command)},${JSON.stringify(args)}))()`);
   const capture = async name => {
@@ -80,19 +99,17 @@ module.exports = async ({ cdp, check }) => {
     await cdp.poll("document.querySelectorAll('.vz-input-option').length===1");
     await cdp.clickAt('.vz-search-clear');
     await cdp.poll("document.querySelectorAll('.vz-input-option').length===4");
-    await cdp.evaluate(`window.__inputReads=0;window.fetch=(...args)=>{
-      const url=String(args[0]);
-      if(url.includes('/another/entries/remote-only.png/bytes')&&!url.includes('intent=')) {
-        window.__inputReads++;return Promise.resolve(new Response('Browser acquisition is forbidden',{status:502}));
-      }
-      return window.__tabsFetch(...args);
-    }`);
+    await cdp.evaluate('window.fetch=window.__tabsFetch');
+    cdp.ws.addEventListener('message', record);
+    await expectBurn('retry-image.png', 'retry image selected', 'flux-basic.png');
     await cdp.clickAt('[data-input-name="retry-image.png"]');
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')");
+    await settledCount(cdp, '1');
     assert.equal(await cdp.evaluate("document.querySelector('.vz-image-tile').dataset.imageKind"), 'reference');
     await cdp.clickAt('[data-input-name="retry-image.png"]');
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===0");
     const tile = '[data-input-name="remote-only.png"]';
+    await expectBurn('remote-only.png', 'remote image selected', 'flux-lora.png');
     await cdp.clickAt(tile);
     await cdp.poll("document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')");
     assert.equal(await cdp.evaluate("!!document.querySelector('.vz-thumbnail-acquiring')"), false);
@@ -101,8 +118,9 @@ module.exports = async ({ cdp, check }) => {
     assert.equal(await cdp.evaluate("document.querySelector('.vz-input-summary [role=status]').textContent"), '1 selected in listing; 1 in image set.');
     assert.equal(await settledCount(cdp), '1');
     await cdp.clickAt(tile); await cdp.poll("document.querySelectorAll('.vz-image-tile').length===0");
+    await expectBurn('remote-only.png', 'remote image reselected', 'flux-lora.png');
     await cdp.clickAt(tile); await cdp.poll("document.querySelectorAll('.vz-image-tile').length===1");
-    assert.equal(await cdp.evaluate('window.__inputReads'), 0);
+    await settledCount(cdp, '1');
     await cdp.evaluate("document.querySelector('[role=tab][data-value=another]').focus()");
     await cdp.keyTrusted('ArrowLeft', { vk: 37 });
     await cdp.poll("document.activeElement.dataset.value==='fake'&&document.activeElement.getAttribute('aria-selected')==='true'");
@@ -124,14 +142,18 @@ module.exports = async ({ cdp, check }) => {
     await capture('source-tabs-selected-focus');
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...(await cdp.evaluate("(()=>{const r=document.querySelector('[role=tab][data-value=another]').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()")) });
     await capture('source-tabs-hover');
+    fs.writeFileSync(workPath('artifacts', 'source-tabs-entry-reads.json'), JSON.stringify([...network.values()], null, 2));
+    assertExactEntryReads(network, expectedReads);
     await cdp.keyTrusted('Escape', { vk: 27 });
     const result = await invoke('variations.run');
     assert.equal(result.adopted, true, JSON.stringify({ result, message: await cdp.evaluate("document.querySelector('.vz-messages').textContent") }));
     const jobs = await (await fetch(FAKE + '/__test/enqueues')).json();
     assert(jobs.some(job => job.prompt['43'].inputs.image === 'remote-only.png'));
     assert((await (await fetch(FAKE + '/internal/files/input')).json()).some(name => name.startsWith('remote-only.png')));
+    assertExactEntryReads(network, expectedReads);
+    cdp.ws.removeEventListener('message', record);
     await cdp.poll("!document.querySelector('.vz-panel')", 6000);
-    check('source tabs: target first, foreign listing, zero-byte reference toggle, dispatcher arrows, one row, engine upload and Run receipt', true);
+    check('source tabs: target first, foreign listing, exact advisory reads, dispatcher arrows, one row, engine upload and Run receipt', true);
     for (const name of extraSources) assert((await invoke('source.add', { name, address: new URL(OTHER).host })).ok);
     await open();
     const overflow = await cdp.evaluate("(()=>{const strip=document.querySelector('.tabs'),tabs=[...strip.querySelectorAll('[role=tab]')];return {overflow:strip.scrollWidth>strip.clientWidth,sameRow:tabs.every(el=>Math.abs(el.getBoundingClientRect().top-tabs[0].getBoundingClientRect().top)<1),labels:tabs.every(el=>getComputedStyle(el.querySelector('.single-line-text')).whiteSpace==='nowrap')}})()");
@@ -153,7 +175,12 @@ module.exports = async ({ cdp, check }) => {
     assert.equal(await cdp.evaluate("!!document.querySelector('.vz-input-tabs [role=tablist]')"), false);
     await capture('source-tabs-single-source');
     check('source tabs: strip absent with a single ComfyUI source', true);
+  } catch (error) {
+    await replies.report(error); throw error;
   } finally {
+    replies.close();
+    cdp.ws.removeEventListener('message', record);
+    await cdp.send('Debugger.disable');
     if (await cdp.evaluate("!!document.querySelector('.vz-panel')")) await close();
     await cdp.evaluate("if(window.__tabsFetch)window.fetch=window.__tabsFetch");
     for (const id of extraSources) if (await cdp.evaluate(`(async()=>!!${KZ}.state.hosts[${JSON.stringify(id)}])()`)) await invoke('source.remove', { id });
