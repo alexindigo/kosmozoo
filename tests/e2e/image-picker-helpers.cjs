@@ -43,6 +43,12 @@ exports.waitForSelectedPreviews = async cdp => {
   await exports.waitForVisibleImages(cdp, '.vz-image-tile img');
 };
 
+function inputWindowReady(state, requireFocus) {
+  if (requireFocus && !state.focus) throw new Error('Picker focus changed: ' + JSON.stringify(state));
+  return state.ready && (!requireFocus || state.visible) ? state : null;
+}
+exports.inputWindowReady = inputWindowReady;
+
 // Focus can settle before native scrolling reaches the virtualizer. Observe
 // public row geometry against the existing idle policy, not an instantaneous
 // option count or a private virtualizer/debug port.
@@ -66,8 +72,9 @@ exports.waitForIdleInputWindow = async (cdp, expectedName) => {
     return {ready:JSON.stringify(actual)===JSON.stringify(expected),focus,visible,actual,expected,range,columns,step,scrollTop:list.scrollTop,mounted:document.querySelectorAll('.vz-input-option').length};
   })()`;
   try {
-    const settled=await cdp.poll(`(async()=>{const state=await ${snapshot};if(!state.focus)throw new Error('Picker focus changed: '+JSON.stringify(state));return state.ready&&state.visible?state:null})()`,3000);
+    const settled=await cdp.poll(`(async()=>(${inputWindowReady.toString()})(await ${snapshot},${expectedName !== undefined}))()`,3000);
     console.log('SETTLED_INPUT_WINDOW',JSON.stringify(settled));
+    return settled;
   } catch(error) {
     error.message+=' '+JSON.stringify(await cdp.evaluate(snapshot));throw error;
   }

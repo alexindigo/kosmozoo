@@ -1,6 +1,17 @@
 import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
 import { createRequire } from "node:module";
-const { matchesJudgment, holdJudgment } = createRequire(import.meta.url)("./e2e/image-picker-helpers.cjs");
+const { matchesJudgment, holdJudgment, inputWindowReady } = createRequire(import.meta.url)("./e2e/image-picker-helpers.cjs");
+
+Deno.test("idle picker window requires exact mounted range and retains optional keyboard focus proof", () => {
+  const state = { ready: true, focus: false, visible: false, mounted: 99 };
+  assertEquals(inputWindowReady(state, false), state);
+  assertEquals(inputWindowReady({ ...state, ready: false }, false), null);
+  assertThrows(() => inputWindowReady(state, true), Error, "Picker focus changed");
+  assertEquals(inputWindowReady({ ...state, focus: true }, true), null);
+  const focused = { ...state, focus: true, visible: true };
+  assertEquals(inputWindowReady(focused, true), focused);
+  assertEquals(inputWindowReady({ ...focused, ready: false }, true), null);
+});
 
 Deno.test("judgment hold matches encoded paths and arbitrary query order but fences exact identity", () => {
   const expected = { collection: "fake", name: "nested/a #?.png", origin: { source: "fake", address: "http://source", kind: "comfy", incarnation: "one" }, outputRevision: 7 };
