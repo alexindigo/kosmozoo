@@ -65,6 +65,66 @@ Deno.test("engine references: recovered input/temp bytes reach ordinary serving 
   } finally { await engine.close(); await fake.shutdown(); await Deno.remove(dir, { recursive: true }); }
 });
 
+Deno.test("engine references: address-only preview counts two, preparation excludes the foreign temp-equal reference", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "kz-reference-estimate-" });
+  const name = "same.png", filename = "target.png";
+  const graph = {
+    input: { class_type: "LoadImage", inputs: { image: name } },
+    output: { class_type: "LoadImage", inputs: { image: `${name} [output]` } },
+    temp: { class_type: "LoadImage", inputs: { image: `${name} [temp]` } },
+    save: { class_type: "SaveImage", inputs: { images: ["temp", 0], filename_prefix: "roots" } },
+  };
+  const pixels = { input: testPng(12, 12, [200, 40, 40, 255]),
+    output: testPng(12, 12, [40, 160, 60, 255]), temp: testPng(12, 12, [40, 70, 200, 255]) };
+  const targetBytes = testPng(12, 12, [4, 5, 6, 255], graph);
+  let foreignReads = 0;
+  const hosts = ["source", "foreign"].map(host => Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, req => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/object_info") return Response.json({
+      LoadImage: { output: ["IMAGE"], input: { required: { image: [[name], { image_upload: true }] } } },
+      SaveImage: { output_node: true, input: { required: { images: ["IMAGE"], filename_prefix: ["STRING", {}] } } },
+    });
+    if (url.pathname !== "/api/view") return new Response(null, { status: 404 });
+    const file = url.searchParams.get("filename"), root = url.searchParams.get("type");
+    const bytes = host === "foreign" ? pixels.temp : file === filename ? targetBytes : pixels[root];
+    if (host === "foreign" && req.method !== "HEAD") foreignReads++;
+    return bytes ? new Response(req.method === "HEAD" ? null : bytes,
+      { headers: { ETag: `"${host}/${root}/${file}"`, "Content-Length": String(bytes.length) } }) : new Response(null, { status: 404 });
+  }));
+  const engine = await buildContext({ start: false, env: { HOME: dir, KOZMOZOO_STATE: dir, KOZMOZOO_CACHE: `${dir}/cache`,
+    KOZMOZOO_HOSTS: hosts.map((server, i) => `${["source", "foreign"][i]}=127.0.0.1:${server.addr.port}`).join(","), KOZMOZOO_PLUGINS: `${dir}/plugins` } });
+  async function call(method, path, body) {
+    const response = await engine.router.handle(new Request(`http://local/api/features/variations${path}`, { method,
+      ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: stringifyExactJson(body) }) }));
+    const data = parseExactJson(await response.text());
+    assert(response.ok, stringifyExactJson(data)); return data;
+  }
+  try {
+    await engine.ctx.ingest.ensure("source", filename);
+    const probe = await call("GET", `/probe/source%3A${filename}`);
+    const recipe = makeVariationRecipe(), parameter = probe.parameters.find(p => p.id === "temp.image");
+    recipe.seed("naming", "root", {}, { prefix: "", suffix: "" });
+    recipe.seed("images", "temp.image", parameter, { enabled: true, items: [] });
+    recipe.write("images", "temp.image", "items", [
+      sourceImage(probe.context.origin, name, "input"),
+      sourceImage(sourceOrigin("foreign", engine.ctx.sourceActivity.source("foreign")), "temp-copy.png", "input"),
+    ]);
+    const runId = crypto.randomUUID(), encoded = encodeHistoryRecipe(recipe.capture(), runId);
+    const body = { cohortMode: "single", targets: [{ id: `source:${filename}`, host: "source", filename,
+      origin: probe.context.origin, context: probe.context }], recipe: encoded.recipe, resources: encoded.resources };
+    assertEquals(encoded.files.size, 0, "source-tab selections remain references");
+    assertEquals((await call("POST", "/plan", body))[0].count, 2);
+    assertEquals(foreignReads, 0, "address-only preview does not fetch foreign bytes");
+    await call("POST", "/history", { ...body, runId, format: 1 });
+    assertEquals((await call("POST", `/history/${runId}/prepare`)).admittedTotal, 1);
+    assertEquals(foreignReads, 1, "preparation acquires bytes before excluding current-equivalent content");
+  } finally {
+    await engine.close();
+    for (const server of hosts) await server.shutdown();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("engine references: 20 source/root resources archive cache-first, upload by destination receipt, Run and old File recall", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-engine-refs-" });
   const graph = { load: { class_type: "LoadImage", inputs: { image: "original.png" } },
