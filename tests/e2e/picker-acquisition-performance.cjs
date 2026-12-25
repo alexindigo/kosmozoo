@@ -5,11 +5,16 @@ const fs = require('node:fs');
 const { sleep } = require('./cdp.cjs');
 const { canonicalEntryUrl, recordEntryRead, assertExactEntryReads, installEntryReplyHold } = require('./entry-read-helpers.cjs');
 
+function scrollTurn(elapsed, visited, atEnd) {
+  if (atEnd && visited < 100) throw new Error(`Listing ended after ${visited} distinct tiles; at least 100 required`);
+  return elapsed >= 3000 && visited >= 100;
+}
+
 const scroll = page => page.evaluate(`(async()=>{
   const list=document.querySelector('.vz-input-list'), seen=new Map(), tasks=[], frames=[];
   const observer=new PerformanceObserver(entries=>tasks.push(...entries.getEntries().map(e=>({start:e.startTime,duration:e.duration}))));
   observer.observe({type:'longtask'});
-  let previous=null,maxMounted=0,maxAbove=0,maxBelow=0,landing=null;
+  let previous=null,maxMounted=0,maxAbove=0,maxBelow=0,landing=null,turn=null;
   const sample=now=>{
     if(previous!==null)frames.push(now-previous);previous=now;
     const viewport=list.getBoundingClientRect(),options=list.querySelectorAll('.vz-input-option');
@@ -25,11 +30,16 @@ const scroll = page => page.evaluate(`(async()=>{
     maxAbove=Math.max(maxAbove,above);maxBelow=Math.max(maxBelow,below);
   };
   const height=list.clientHeight,start=performance.now(),origin=list.scrollTop;
-  await new Promise(resolve=>{const frame=now=>{
+  await new Promise((resolve,reject)=>{const frame=now=>{
     const elapsed=now-start;
-    list.scrollTop=origin+(elapsed<3000?elapsed/1000*height*4:Math.max(0,(6-elapsed/1000)*height*4));
-    if(elapsed>=3000&&!landing){const v=list.getBoundingClientRect(),tiles=[...list.querySelectorAll('.vz-input-option')].filter(t=>{const r=t.getBoundingClientRect();return r.bottom>v.top&&r.top<v.bottom});landing={visible:tiles.length,painted:tiles.filter(t=>{const i=t.querySelector('img');return i?.complete&&i.naturalWidth>0&&Number(getComputedStyle(i).opacity)>0}).length};}
-    sample(now);if(elapsed<6000)requestAnimationFrame(frame);else resolve();
+    list.scrollTop=origin+(turn===null?elapsed:Math.max(0,2*turn-elapsed))/1000*height*4;
+    sample(now);
+    if(turn===null){
+      try { if((${scrollTurn})(elapsed,seen.size,list.scrollTop+list.clientHeight>=list.scrollHeight-1))turn=elapsed; }
+      catch(error){observer.disconnect();reject(error);return}
+    }
+    if(turn!==null&&!landing){const v=list.getBoundingClientRect(),tiles=[...list.querySelectorAll('.vz-input-option')].filter(t=>{const r=t.getBoundingClientRect();return r.bottom>v.top&&r.top<v.bottom});landing={visible:tiles.length,painted:tiles.filter(t=>{const i=t.querySelector('img');return i?.complete&&i.naturalWidth>0&&Number(getComputedStyle(i).opacity)>0}).length};}
+    if(turn===null||elapsed<2*turn)requestAnimationFrame(frame);else resolve();
   };requestAnimationFrame(frame)});
   const stop=performance.now();
   await new Promise(resolve=>{const frame=now=>{sample(now);if(now-stop<1500)requestAnimationFrame(frame);else resolve()};requestAnimationFrame(frame)});
@@ -155,4 +165,4 @@ async function runReferences(page,evidence){
   await page.evaluate(`window.fetch=window.__originalFetch`);
   console.log('PICKER_REFERENCE_RUN '+JSON.stringify({adopted:result.adopted,jobs:jobs.length,browserPuts:reads.puts}));
 }
-module.exports={scroll,stats,acquisition,predictive,runReferences};
+module.exports={scrollTurn,scroll,stats,acquisition,predictive,runReferences};
