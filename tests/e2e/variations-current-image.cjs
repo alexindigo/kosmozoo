@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { openImageAdd, pickInput, waitForSelectedPreviews } = require('./image-picker-helpers.cjs');
 const { workPath } = require('./paths.cjs');
-const { addParameter } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 module.exports = async ({ cdp, KZ, FAKE, check }) => {
   const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
   const jobs = async () => (await fetch(FAKE+'/__test/enqueues')).json();
@@ -59,6 +59,7 @@ module.exports = async ({ cdp, KZ, FAKE, check }) => {
         fs.writeFileSync(workPath('artifacts','current-image-row-2x.png'),Buffer.from(crop.data,'base64'));
       }
       if(!bulk) { await pickInput(cdp,'canny.png'); await openImageAdd(cdp); }
+      await settledCount(cdp, names.length * 2);
       const before = (await jobs()).length;
       const result = await invoke('variations.run');
       assert.equal(result.status,'submitted',JSON.stringify(result)+' '+await cdp.evaluate("document.querySelector('.vz-error')?.textContent"));assert.equal(result.submitted,names.length*2);

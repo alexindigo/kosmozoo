@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { pickInput, openImageAdd, waitForSelectedPreviews } = require('./image-picker-helpers.cjs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
-const { addParameter, removeRecordedImage } = require('./variation-add-helpers.cjs');
+const { addParameter, removeRecordedImage, releaseImageDrag } = require('./variation-add-helpers.cjs');
 
 module.exports = async ({ cdp, check, FAKE, KZ }) => {
   const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
@@ -109,7 +109,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     const from=await box(0),edge=await cdp.evaluate("(()=>{const r=document.querySelector('.vz-image-picked').getBoundingClientRect();return{x:r.x+r.width/2,y:r.bottom-8}})()");
     await cdp.mouse('mousePressed',from.x,from.y,{buttons:1});await cdp.mouse('mouseMoved',edge.x,edge.y,{buttons:1});
     await cdp.poll("document.querySelector('.vz-image-picked').scrollTop>50");
-    await cdp.mouse('mouseReleased',edge.x,edge.y,{buttons:0});
+    await releaseImageDrag(cdp, edge);
     check('image order: dragging near the image-grid edge auto-scrolls its bounded surface',true);
     await cdp.send('Emulation.setDeviceMetricsOverride',{width:1600,height:1000,deviceScaleFactor:1,mobile:false});
     for(const key of ['Delete','Backspace']){

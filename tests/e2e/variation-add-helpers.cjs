@@ -67,4 +67,12 @@ async function installFileIdentityProbe(cdp) {
     })()`),
   };
 }
-module.exports = { addParameter, toggleParameter, removeRecordedImage, settledCount, variationInvoker, acceptedRun, installFileIdentityProbe };
+async function releaseImageDrag(cdp, point) {
+  // Edge scrolling can change the preview until pointerup. Capture the order
+  // at that boundary, then join its recipe publication before focusing again.
+  await cdp.evaluate("window.__imageDropOrder=null;document.addEventListener('pointerup',()=>{window.__imageDropOrder=[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName)},{capture:true,once:true})");
+  await cdp.mouse('mouseReleased', point.x, point.y, { buttons: 0 });
+  await cdp.poll("window.__imageDropOrder&&JSON.stringify([...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName))===JSON.stringify(window.__imageDropOrder)");
+  await cdp.evaluate("delete window.__imageDropOrder");
+}
+module.exports = { addParameter, toggleParameter, removeRecordedImage, settledCount, variationInvoker, acceptedRun, installFileIdentityProbe, releaseImageDrag };
