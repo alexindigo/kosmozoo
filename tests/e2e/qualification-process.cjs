@@ -157,6 +157,9 @@ function createArguments(spec) {
     '--label', `${labelKey}=${spec.ownership}`, '--network', spec.network ?? 'host',
     '--user', spec.user, '--workdir', spec.cwd, '--memory', caps.memory, '--memory-swap', caps.memorySwap,
     '--pids-limit', String(caps.pids), '--cpus', String(caps.cpus)];
+  // Reap finished browser children in jobs. Services retain the image's own
+  // process lifecycle so qualification does not hide faults in the engine.
+  if (spec.kind === 'job') args.push('--init');
   for (const mount of spec.mounts ?? []) {
     for (const key of ['source', 'target']) {
       text(mount[key], `mount ${key}`);

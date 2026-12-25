@@ -139,6 +139,14 @@ function dockerHarness(overrides = {}) {
   return { adapter, io, timers, calls, states, id, control, finishWait, waiters };
 }
 
+Deno.test("process jobs reap finished children while services retain their own lifecycle", () => {
+  for (const kind of ["job", "service"]) {
+    const args = createArguments({ ...materialized(), kind });
+    assertEquals(args.includes("--init"), kind === "job");
+    assertEquals(args[args.indexOf("--pids-limit") + 1], "256");
+  }
+});
+
 Deno.test("process argv preserves literal arguments, caps, explicit env and bind mounts", () => {
   const args = createArguments(materialized());
   assertEquals(args.slice(0, 9), ["create", "--pull", "never", "--name", "owned-engine-unique", "--cidfile", "/run/engine.cid", "--label", `${labelKey}=acquisition-unique`]);
