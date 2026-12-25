@@ -1,6 +1,6 @@
 import { assertEquals, assertThrows, assertRejects } from "jsr:@std/assert";
 import { createRequire } from "node:module";
-const { canonicalEntryUrl, entryReadCallers, recordEntryRead, assertExactEntryReads, waitForEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies } = createRequire(import.meta.url)("./e2e/entry-read-helpers.cjs");
+const { canonicalEntryUrl, entryReadCallers, recordEntryRead, assertExactEntryReads, assertExplicitFileInspections, waitForEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies } = createRequire(import.meta.url)("./e2e/entry-read-helpers.cjs");
 const url = "http://engine/api/collections/fake/entries/a.png/bytes?kind=input&origin=fake&outputRevision=r1";
 
 function recorded(method = "GET", type = "Fetch", caller = "readBurnItem", address = url) {
@@ -57,6 +57,21 @@ Deno.test("entry reads retain failure and settlement evidence", () => {
   assertEquals(network.get("one").error, "cancelled");
   assertThrows(() => assertExactEntryReads(network, expected));
   assertExactEntryReads(network, [{ ...expected[0], settled: "failed" }]);
+});
+
+Deno.test("explicit File inspections require exact phases, endpoint, consumer, multipart and successful settlement", () => {
+  const address = "http://engine/api/features/variations/inspect-image/fake";
+  const expectedFiles = [{ phase: "selected", url: address }];
+  const network = recorded("POST", "Fetch", "inspectImage", address);
+  network.get("one").contentType = "multipart/form-data; boundary=native-file";
+  assertEquals(assertExplicitFileInspections(network, expectedFiles).length, 1);
+  assertThrows(() => assertExplicitFileInspections(network, []));
+  for (const [key, value] of Object.entries({ phase: "reference selection", url, method: "PUT", type: "Image", status: 500, settled: "failed", callers: ["readBurnItem"], contentType: "application/json" })) {
+    const changed = new Map([["one", { ...network.get("one"), [key]: value }]]);
+    assertThrows(() => assertExplicitFileInspections(changed, expectedFiles));
+  }
+  const repeated = new Map([...network, ["two", { ...network.get("one"), id: "two" }]]);
+  assertThrows(() => assertExplicitFileInspections(repeated, expectedFiles));
 });
 
 Deno.test("entry reply hold lets metadata finish before selected bytes are released", async () => {

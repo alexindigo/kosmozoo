@@ -1,11 +1,13 @@
 // Real picker and image set tiles: size badge shape/color from decoded pixels,
 // corner geometry, on-demand byte counts in the tooltip and label, local Files,
-// and picker suffix admission (the fake serves PNG payloads for these names).
+// and picker suffix admission, including native WebP and AVIF payloads.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { canonicalEntryUrl: canonical, recordEntryRead, assertExactEntryReads, assertExplicitFileInspections, waitForEntryReads } = require('./entry-read-helpers.cjs');
+const { clippedPreviewRect, captureImagesReady } = require('./recipe-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const target = 'sizes-target.png';
@@ -18,20 +20,17 @@ const inputs = [
   ['over-large.png', 2560, 1440, 'large', true], ['over-mixed.png', 900, 2100, 'mixed', true],
   ['over-square.png', 1024, 2049, 'square', true],
   ['c1000.png', 1000, 1000, 'small', false],
+  ['offered.webp', 640, 480, 'small', false], ['offered.avif', 640, 480, 'small', false],
 ];
 const probeRow = 'large.png'; // neither preselected nor used by the Space peek
-const skipped = ['skipped.webp', 'skipped.bmp'];
+const skipped = ['skipped.bmp'];
+const encodedFixtures = { 'offered.webp': 'media/picker.webp', 'offered.avif': 'media/picker.avif' };
+const formatOutputs = [['generated.webp', 640, 480, 'small', false], ['generated.avif', 640, 480, 'small', false]];
 const generated = ['sizes-generated.png', 1280, 1408, 'large', false];
 const shapeSizes = { small: [7, 10], square: [11, 11], large: [15, 11], mixed: [11, 11] };
 const option = name => `.vz-input-option[data-input-name=${JSON.stringify(name)}]`;
 const tileSel = name => `.vz-image-tile[data-image-name=${JSON.stringify(name)}]`;
 const title = selector => `document.querySelector(${JSON.stringify(selector + ' .vz-size-badge')})?.getAttribute('title')`;
-const canonical = url => {
-  const address = new URL(url);
-  address.searchParams.delete('priority');
-  address.searchParams.delete('_r');
-  return address.href;
-};
 const fmtBytes = n => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 (async () => {
@@ -43,24 +42,8 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
   let failPreview = null, faultError;
   page.ws.addEventListener('message', event => {
     const { method, params: p } = JSON.parse(event.data);
-    const request = network.get(p?.requestId);
-    if (method === 'Network.requestWillBeSent' && /\/entries\/[^/]+\/bytes(?:\?|$)/.test(p.request.url)) {
-      const { url, method: verb } = p.request;
-      const entry = { id: p.requestId, url, method: verb, type: p.type };
-      if (verb === 'GET' && p.type !== 'Image') {
-        entry.phase = entryPhase;
-        entry.callers = p.initiator.stack?.callFrames.map(frame => frame.functionName) ?? [];
-      }
-      network.set(p.requestId, entry);
-    } else if (request && method === 'Network.responseReceived') {
-      request.status = p.response.status;
-      request.length = Number(Object.entries(p.response.headers).find(([key]) => key.toLowerCase() === 'content-length')?.[1]);
-    } else if (request && method === 'Network.loadingFinished') {
-      request.settled = 'finished';
-    } else if (request && method === 'Network.loadingFailed') {
-      request.settled = 'failed';
-      request.error = p.errorText;
-    } else if (method === 'Fetch.requestPaused') {
+    recordEntryRead(network, method, p, entryPhase);
+    if (method === 'Fetch.requestPaused') {
       const fail = p.resourceType === 'Image' && p.request.method === 'GET' && canonical(p.request.url) === failPreview;
       if (fail) failPreview = null;
       page.send(fail ? 'Fetch.failRequest' : 'Fetch.continueRequest', {
@@ -149,7 +132,13 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
       await evaluate(`document.querySelector('.vz-input-list').scrollTop=0`);
       await page.poll(`!!document.querySelector(${JSON.stringify(option(inputs[0][0]))})`, 15000);
     }
-    await page.poll(`document.fonts.status==='loaded'&&[...document.querySelectorAll('.vz-input-option img,.vz-image-tile img')].every(img=>img.complete&&img.naturalWidth>0)&&!document.querySelector('.vz-image-tile .vz-thumbnail-pending')`, 15000);
+    // Every set member is revealed and decoded individually below. A viewport
+    // capture cannot demand native pixels from a fully clipped lazy member.
+    await page.poll(`document.fonts.status==='loaded'&&(${captureImagesReady})([...document.querySelectorAll('.vz-input-option img,.vz-image-tile img')].map(img=>{
+      const clippers=[];for(let p=img.parentElement;p;p=p.parentElement){const s=getComputedStyle(p);
+        clippers.push({box:p.getBoundingClientRect(),x:/auto|scroll|hidden|clip/.test(s.overflowX),y:/auto|scroll|hidden|clip/.test(s.overflowY)})}
+      return {visible:(${clippedPreviewRect})(img.getBoundingClientRect(),{width:innerWidth,height:innerHeight},clippers),
+        complete:img.complete,naturalWidth:img.naturalWidth,pending:!!img.closest('.vz-thumbnail')?.querySelector('.vz-thumbnail-pending')}}))`, 15000);
     await frames();
     const png = await screenshot();
     fs.writeFileSync(`${E}/${surface}-size-badges-${width}x${height}.png`, png);
@@ -299,12 +288,15 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
   try {
     const graph = { '11': { class_type: 'LoadImage', inputs: { image: inputs[0][0] } }, '14': { class_type: 'SaveImage', inputs: { images: ['11', 0], filename_prefix: 'sizes' } } };
     const fillers = Array.from({ length: 80 }, (_, i) => [`zz-size-scroll-${String(i).padStart(2, '0')}.png`, 16, 16]);
-    const publishInputs = [...inputs, ...skipped.map(name => [name, 640, 480]), ...fillers].map(([name, width, height], i) => ({ name, fixture: 'flux-basic.png', width, height, color: [40 + i % 12 * 17, 90, 160, 255] }));
+    const publishInputs = [...inputs, ...skipped.map(name => [name, 640, 480]), ...fillers].map(([name, width, height], i) => encodedFixtures[name]
+      ? { name, fixture: encodedFixtures[name] } : { name, fixture: 'flux-basic.png', width, height, color: [40 + i % 12 * 17, 90, 160, 255] });
     assert((await control({ reset: true, publishInputs, publish: [{ name: generated[0], fixture: 'flux-basic.png', width: generated[1], height: generated[2] },
-      { name: 'skipped-generated.webp', fixture: 'flux-basic.png', width: 640, height: 480 }, { name: target, fixture: 'flux-lora.png', graph, mtime: 2100020000 }] })).ok);
+      ...formatOutputs.map(([name]) => ({ name, fixture: `media/picker.${name.split('.').pop()}` })),
+      { name: target, fixture: 'flux-lora.png', graph, mtime: 2100020000 }] })).ok);
     const bytes = {};
     for (const [name] of inputs) bytes[name] = (await (await fetch(`${FAKE}/api/view?filename=${encodeURIComponent(name)}&type=input`)).arrayBuffer()).byteLength;
     bytes[generated[0]] = (await (await fetch(`${FAKE}/api/view?filename=${encodeURIComponent(generated[0])}&type=output`)).arrayBuffer()).byteLength;
+    for (const [name] of formatOutputs) bytes[name] = (await (await fetch(`${FAKE}/api/view?filename=${encodeURIComponent(name)}&type=output`)).arrayBuffer()).byteLength;
     await resize(1440, 900);
     await page.goto(ENGINE + '/#fake#' + target);
     await page.poll(`!!document.querySelector('.card[data-name="${target}"]')`, 20000);
@@ -339,7 +331,7 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
     await resize(1440, 900);
     await page.clickAt('.vz-input-feeds [data-value="output"]');
     await page.poll(`!!document.querySelector(${JSON.stringify(option(generated[0]))})`, 15000);
-    assert(!await evaluate(`!!document.querySelector(${JSON.stringify(option('skipped-generated.webp'))})`), 'generated WebP is not offered');
+    for (const row of formatOutputs) results.push(await verify(row, bytes[row[0]]));
     results.push(await verify(generated, bytes[generated[0]]));
     await invoke('judgment.apply', { id: 'fake:' + generated[0], intent: { type: 'set', patch: { vote: 'up', favorite: true, bookmark: true } } });
     const marked = option(generated[0]);
@@ -354,6 +346,8 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
     await frames();
     const markedFrame = await screenshot();
     const dots = await evaluate(`[...document.querySelectorAll(${JSON.stringify(marked + ' .vz-input-judgment')})].map(el=>{const r=el.getBoundingClientRect();return {name:el.dataset.judgment,color:getComputedStyle(el).backgroundColor,center:{x:r.x+r.width/2,y:r.y+r.height/2}}})`);
+    fs.writeFileSync(`${E}/selected-output-dots.png`, markedFrame);
+    fs.writeFileSync(`${E}/selected-output-dots.json`, JSON.stringify({ markedTile, dots, viewport: await evaluate('({width:innerWidth,height:innerHeight})') }, null, 2));
     assert.deepEqual(dots.map(dot => dot.name), ['up', 'favorite', 'bookmark']);
     for (const dot of dots) await assertPaint(`judgment dot ${dot.name}`, dot, markedFrame);
     await verifyIconPaint(check, markedFrame);
@@ -368,7 +362,7 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
           hit:h.toJSON(), controls:[...el.querySelectorAll('.vz-image-remove button,.vz-image-rotate button')].map(control=>control.getBoundingClientRect().toJSON()),
           natural:[img.naturalWidth,img.naturalHeight],hittable:badge.contains(document.elementFromPoint(h.left+h.width/2,h.top+h.height/2))}})()`);
     await page.clickAt('.vz-input-feeds [data-value="input"]');
-    for (const name of ['over-large.png', 'square.png']) {
+    for (const name of ['over-large.png', 'square.png', ...Object.keys(encodedFixtures)]) {
       await reveal(name);
       // Plan installation is async; burn metadata reads may start after the picker closes.
       await expectEntryRead('chosen input selection and plan', 'readBurnItem', `${option(name)} img`, bytes[name]);
@@ -377,11 +371,13 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
     }
     await page.keyTrusted('Escape', { vk: 27 });
     await page.poll("!document.querySelector('.vz-input-search')");
+    await waitForEntryReads(network, ownReads);
     const { root: doc } = await page.send('DOM.getDocument');
     const { nodeId } = await page.send('DOM.querySelector', { nodeId: doc.nodeId, selector: '.vz-image-set input[type=file]' });
+    entryPhase = 'add local file';
     await page.send('DOM.setFileInputFiles', { nodeId, files: ['/work/tests/fixtures/flux-basic.png'] });
     const localBytes = fs.statSync('/work/tests/fixtures/flux-basic.png').size;
-    const setRows = [[...inputs[0], bytes[inputs[0][0]]], ['over-large.png', 2560, 1440, 'large', true, bytes['over-large.png']], ['square.png', 1024, 1536, 'square', false, bytes['square.png']], ['flux-basic.png', 1024, 1024, 'square', false, localBytes]];
+    const setRows = [[...inputs[0], bytes[inputs[0][0]]], ['over-large.png', 2560, 1440, 'large', true, bytes['over-large.png']], ['square.png', 1024, 1536, 'square', false, bytes['square.png']], ...inputs.filter(([name]) => encodedFixtures[name]).map(row => [...row, bytes[row[0]]]), ['flux-basic.png', 1024, 1024, 'square', false, localBytes]];
     const setResults = [];
     const verifySetTile = async ([name, width, height, shape, oversized, size]) => {
       await page.poll(`!!${title(tileSel(name))}`, 15000);
@@ -436,8 +432,11 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
       } finally { await dispatchKey('keyUp', 'Alt', 'AltLeft', 18); }
       await page.poll(`${title(tileSel(original))}===${JSON.stringify(`1024×1536px · ${fmtBytes(bytes[original])}`)}&&!document.querySelector(${JSON.stringify(tileSel(rotated))})`);
     } finally { await evaluate('(window.restoreObjectURL(),true)'); }
-    const rotationTransfers = [...network.values()].filter(request => !beforeRotation.has(request.id) && request.type !== 'Image');
-    assert.equal(rotationTransfers.length, 1, 'rotation reads the original once and does not probe the replacement File');
+    const rotationTraffic = [...network.values()].filter(request => !beforeRotation.has(request.id) && request.type !== 'Image');
+    assert.deepEqual(rotationTraffic.map(request => request.method), ['GET', 'POST'], 'rotation reads the original and inspects its new File, without a size-count HEAD');
+    const rotationTransfers = rotationTraffic.filter(request => request.method === 'GET');
+    fs.writeFileSync(`${E}/rotation-entry-reads.json`, JSON.stringify({ rotationTransfers, entries: [...network.values()].filter(request => request.type !== 'Image'), expected: ownReads }, null, 2));
+    assert.equal(rotationTransfers.length, 1, 'rotation reads the original once without a replacement File GET');
     assert.deepEqual([rotationTransfers[0].method, rotationTransfers[0].status, rotationTransfers[0].settled], ['GET', 200, 'finished']);
     assert(new URL(rotationTransfers[0].url).pathname.endsWith('/square.png/bytes'), 'the rotation GET is for the original');
     entryPhase = 'current image and bird\'s-eye';
@@ -450,6 +449,7 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
     await capture('image-set', 600, 800);
     for (const [name] of setRows) {
       await evaluate(`document.querySelector(${JSON.stringify(tileSel(name))}).scrollIntoView({block:'nearest'})`);
+      await page.poll(`(()=>{const img=document.querySelector(${JSON.stringify(tileSel(name)+' img')});return img?.complete&&img.naturalWidth>0})()`);
       await frames();
       const center = await evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(tileSel(name))}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
       await page.mouse('mouseMoved', center.x, center.y, { buttons: 0 });
@@ -457,6 +457,9 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
       const png = await screenshot();
       for (const action of ['remove', 'rotate']) await verifyIconPaint(`${tileSel(name)} .vz-image-${action} svg`, png);
     }
+    await evaluate(`document.querySelector('.vz-image-tile[data-image-kind="target"]').scrollIntoView({block:'nearest'})`);
+    await page.poll(`!!document.querySelector('.vz-image-tile[data-image-kind="target"] .vz-thumbnail-loaded')`);
+    assert(!await evaluate(`!!document.querySelector('.vz-image-tile[data-image-kind="target"] .vz-size-badge')`), 'revealed Current image stays unbadged at the narrow viewport');
     await resize(1440, 900);
     await page.clickAt('.vz-close');
     await page.poll("!!document.querySelector('.vz-discard-confirm')");
@@ -471,15 +474,13 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
     assert.deepEqual(birdProof, { dots: ['up', 'favorite', 'bookmark'], badge: false }, 'decoded bird\'s-eye tile keeps markers without a badge');
     results.push(...setResults);
     assert.deepEqual(errors, []);
-    const entryFetches = [...network.values()].filter(request => request.type !== 'Image');
-    const gets = entryFetches.filter(request => request.method === 'GET');
-    assert.deepEqual(gets.map(({ phase, url, length, status, settled }) => ({ phase, url, length, status, settled })),
-      ownReads.map(({ phase, url, bytes }) => ({ phase, url, length: bytes, status: 200, settled: 'finished' })),
-      'only the exact qualified selection and rotation reads occurred, not count GETs');
-    for (const [index, get] of gets.entries()) {
-      assert(get.callers.includes(ownReads[index].caller), `${get.phase}: originalBytes consumer ${ownReads[index].caller}; got ${get.callers.join(' -> ')}`);
-    }
-    fs.writeFileSync(E + '/size-badges-proof.json', JSON.stringify({ tokens, results, probePhases, entryFetches, birdProof, pageErrors: errors }, null, 2));
+    // Add files and rotation explicitly create native Files; those use the
+    // comparison POST lane. Reference selection must still perform no inspection.
+    const fileInspections = assertExplicitFileInspections(network, ['add local file', 'rotate original']
+      .map(phase => ({ phase, url: ENGINE + '/api/features/variations/inspect-image/fake' })));
+    const explicitFileIds = new Set(fileInspections.map(request => request.id));
+    const entryFetches = assertExactEntryReads(new Map([...network].filter(([id]) => !explicitFileIds.has(id))), ownReads);
+    fs.writeFileSync(E + '/size-badges-proof.json', JSON.stringify({ tokens, results, probePhases, entryFetches, fileInspections, birdProof, pageErrors: errors }, null, 2));
     console.log(`PASS ${results.length} size badges (DOM, geometry, hit-testing; ${results.filter(row => row.paint).length} painted centers): edges, oversize, exact counts, marker clearance, decoded bird's-eye negative, filename suffix admission`);
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

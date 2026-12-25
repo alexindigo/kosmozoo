@@ -160,3 +160,9 @@ function previewPointer(rect) {
   return { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
 }
 exports.previewPointer = previewPointer;
+
+function captureImagesReady(images) {
+  const visible = images.filter(image => image.visible.width > 0 && image.visible.height > 0);
+  return visible.length > 0 && visible.every(image => image.complete && image.naturalWidth > 0 && !image.pending);
+}
+exports.captureImagesReady = captureImagesReady;

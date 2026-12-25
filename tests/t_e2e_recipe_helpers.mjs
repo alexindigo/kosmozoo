@@ -133,6 +133,18 @@ Deno.test("preview pointer uses the visible intersection and rejects fully clipp
   assertThrows(() => previewPointer({ width: 10, height: 0 }), Error, "no visible area");
 });
 
+Deno.test("capture readiness requires every visible image while fully clipped lazy images may remain unloaded", () => {
+  const { captureImagesReady } = createRequire(import.meta.url)("./e2e/recipe-helpers.cjs");
+  const ready = { visible: { width: 10, height: 10 }, complete: true, naturalWidth: 640, pending: false };
+  const clipped = { visible: { width: 10, height: 0 }, complete: true, naturalWidth: 0, pending: true };
+  assertEquals(captureImagesReady([ready, clipped]), true);
+  assertEquals(captureImagesReady([clipped]), false);
+  assertEquals(captureImagesReady([]), false);
+  for (const changed of [{ complete: false }, { naturalWidth: 0 }, { pending: true }]) {
+    assertEquals(captureImagesReady([ready, { ...ready, ...changed }]), false);
+  }
+});
+
 Deno.test("disabled Run traversal requires its visible reason and reveals every enabled control", async () => {
   const controls = [{ index: 3, label: "Seed" }, { index: 6, label: "Downscale" }];
   let tabs = 0;

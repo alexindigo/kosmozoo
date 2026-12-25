@@ -19,7 +19,9 @@ function recordEntryRead(network, method, params, phase) {
   const request = network.get(params?.requestId);
   if (method === 'Network.requestWillBeSent' &&
       (params.request.method === 'PUT' || params.request.url.includes('/inspect-image/'))) {
-    network.set(params.requestId, { id: params.requestId, url: params.request.url, method: params.request.method, type: params.type, mutation: true });
+    network.set(params.requestId, { id: params.requestId, url: params.request.url, method: params.request.method, type: params.type, mutation: true,
+      phase, callers: entryReadCallers(params.initiator?.stack),
+      contentType: Object.entries(params.request.headers ?? {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1] });
   } else if (method === 'Network.requestWillBeSent' && /\/entries\/[^/]+\/bytes(?:\?|$)/.test(params.request.url)) {
     const { url, method: verb } = params.request;
     const entry = { id: params.requestId, url, method: verb, type: params.type };
@@ -62,6 +64,18 @@ function assertExactEntryReads(network, expected) {
     assert(get.callers.includes(expected[index].caller), `${get.phase}: originalBytes consumer ${expected[index].caller}; got ${get.callers.join(' -> ')}`);
   }
   return entries;
+}
+
+function assertExplicitFileInspections(network, expected) {
+  const inspections = [...network.values()].filter(request => request.mutation);
+  assert.deepEqual(inspections.map(({phase,url,method,type,status,settled}) => ({phase,url,method,type,status,settled})),
+    expected.map(({phase,url}) => ({phase,url,method:'POST',type:'Fetch',status:200,settled:'finished'})),
+    'only the exact explicitly created native Files are inspected');
+  for (const request of inspections) {
+    assert(request.callers.includes('inspectImage'), 'native File comparison consumer');
+    assert.match(request.contentType, /^multipart\/form-data; boundary=/);
+  }
+  return inspections;
 }
 
 // Hold only fetch GET replies for entry bytes. HEAD metadata and native Image
@@ -122,4 +136,4 @@ async function holdNativeEntryReplies(cdp, origin, count = 4) {
   };
 }
 
-module.exports = { canonicalEntryUrl, entryReadCallers, recordEntryRead, assertExactEntryReads, waitForEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies };
+module.exports = { canonicalEntryUrl, entryReadCallers, recordEntryRead, assertExactEntryReads, assertExplicitFileInspections, waitForEntryReads, createEntryReplyHold, installEntryReplyHold, holdNativeEntryReplies };
