@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { workPath } = require('./paths.cjs');
+const { workPath, engineFixturePath } = require('./paths.cjs');
 const { pickInput, waitForSelectedPreviews, openImageAdd, openImageFolder, waitForInputPicker, waitForIdleInputWindow } = require('./image-picker-helpers.cjs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
 const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
@@ -123,7 +123,7 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => {
     check('image set: 553 inputs stay row-virtual/lazy; grid geometry, filename tooltips, four-way keyboard multi-selection, anchored search, repeated Files, removal, exact count and acknowledged auto-close', true);
 
     // A second run exercises the actual engine filesystem, not a mocked list.
-    const folder = workPath('artifacts', 'engine-folder');
+    const folder = engineFixturePath('image-set');
     fs.mkdirSync(folder + '/nested', { recursive: true });
     fs.writeFileSync(folder + '/nested/turn-folder.png', fs.readFileSync(workPath('tests/fixtures/flux-ipadapter.png')));
     fs.writeFileSync(folder + '/ignore.mp4', 'not an image');
