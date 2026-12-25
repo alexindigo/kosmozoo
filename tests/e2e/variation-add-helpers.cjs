@@ -39,4 +39,32 @@ const variationInvoker = (cdp, store) => async (id, args = {}) => {
   if (id === 'variations.run') await settledCount(cdp);
   return cdp.evaluate(`(async()=>${store}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
 };
-module.exports = { addParameter, toggleParameter, removeRecordedImage, settledCount, variationInvoker };
+async function acceptedRun(cdp, count) {
+  const heading = `Run accepted: ${count} of ${count} jobs sent`;
+  const effects = `${count} confirmed, 0 partial, 0 unknown, 0 unsent; ${count} sent.`;
+  await cdp.poll(`document.querySelector('.vz-queued')?.textContent===${JSON.stringify(heading)}`);
+  await cdp.poll(`[...document.querySelectorAll('.vz-queued')].filter(row=>row.textContent===${JSON.stringify(effects)}).length===1`);
+}
+// Observe the File passed to the browser's upload boundary, not its deliberately
+// cleared native input. The original append still receives exactly the same args.
+async function installFileIdentityProbe(cdp) {
+  await cdp.evaluate(`(()=>{
+    const original=FormData.prototype.append, files=[];
+    window.__fileIdentityProbe={original,files};
+    FormData.prototype.append=function(...args){
+      if(args[0]==='image'&&args[1] instanceof File)files.push(args[1]);
+      return original.apply(this,args);
+    };
+  })()`);
+  return {
+    consumed: expected => cdp.evaluate(`(()=>{
+      const expected=${expected}, actual=window.__fileIdentityProbe.files.filter(file=>expected.some(original=>original.name===file.name));
+      return expected.length>0&&actual.length===expected.length&&expected.every(file=>actual.includes(file));
+    })()`),
+    restore: () => cdp.evaluate(`(()=>{
+      FormData.prototype.append=window.__fileIdentityProbe.original;
+      delete window.__fileIdentityProbe;
+    })()`),
+  };
+}
+module.exports = { addParameter, toggleParameter, removeRecordedImage, settledCount, variationInvoker, acceptedRun, installFileIdentityProbe };

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
-const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount, acceptedRun } = require('./variation-add-helpers.cjs');
 module.exports = async ({ cdp, check, KZ, FAKE }) => {
   const row = '[data-param-key="9.denoise"]';
   const open = async () => {
@@ -69,7 +69,7 @@ module.exports = async ({ cdp, check, KZ, FAKE }) => {
     const before = (await (await fetch(FAKE+'/__test/enqueues')).json()).length;
     await settledCount(cdp, '1');
     await cdp.clickAt('.vz-run');
-    await cdp.poll("document.querySelector('.vz-queued')?.textContent==='1 confirmed, 0 partial, 0 unknown, 0 unsent; 1 sent.'");
+    await acceptedRun(cdp, 1);
     const jobs = (await (await fetch(FAKE+'/__test/enqueues')).json()).slice(before);
     assert.equal(jobs.length,1); assert.equal(jobs[0].prompt['9'].inputs.denoise,.9);
     check('numeric modes: Value Run enqueues exactly one final graph with denoise 0.9',true);

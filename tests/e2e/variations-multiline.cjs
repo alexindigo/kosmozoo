@@ -1,6 +1,6 @@
 // Real typing -> shared count/Run expansion -> engine -> actual fake enqueue graphs.
 const assert=require('node:assert/strict');
-const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount, acceptedRun } = require('./variation-add-helpers.cjs');
 module.exports=async({cdp,FAKE,KZ,check,closeAndDiscard})=>{
   const textField='.vz-textrow[data-text-id="2.text"] .vz-text-values';
   const textToggle='.vz-textrow[data-text-id="2.text"] .vz-parameter-remove';
@@ -19,7 +19,8 @@ module.exports=async({cdp,FAKE,KZ,check,closeAndDiscard})=>{
     await type(textField,literal);
     await settledCount(cdp, '1');
     await control({captureEnqueue:true});const before=(await enqueues()).length;
-    await cdp.clickAt('.vz-run');await cdp.poll("document.querySelector('.vz-queued')?.textContent==='1 confirmed, 0 partial, 0 unknown, 0 unsent; 1 sent.'",10000);
+    await cdp.clickAt('.vz-run');
+    await acceptedRun(cdp, 1);
     const plain=(await enqueues()).slice(before);assert.equal(plain.length,1);assert.equal(plain[0].prompt['2'].inputs.text,literal);
     assert.equal(await cdp.evaluate(`document.querySelector(${JSON.stringify(textField)}).value`),literal);
     check('multiline text: real typed paragraphs count once and reach one actual enqueue unchanged, editor retained',true,JSON.stringify({jobs:plain.length,text:plain[0].prompt['2'].inputs.text}));
@@ -30,7 +31,7 @@ module.exports=async({cdp,FAKE,KZ,check,closeAndDiscard})=>{
     await type('.vz-textrow .vz-tpl-row:nth-of-type(2) .vz-tpl-input','oil; ; ink');
     await settledCount(cdp, '6');
     const start=(await enqueues()).length;await cdp.clickAt('.vz-run');
-    await cdp.poll("document.querySelector('.vz-queued')?.textContent==='6 confirmed, 0 partial, 0 unknown, 0 unsent; 6 sent.'",10000);
+    await acceptedRun(cdp, 6);
     const expected=['cat','dog'].flatMap(animal=>['oil','','ink'].map(style=>`First ${animal}.\n\nSecond ${style}.\nAgain ${animal}.\n`));
     const templates=(await enqueues()).slice(start).map(job=>job.prompt['2'].inputs.text);
     assert.deepEqual(templates,expected);

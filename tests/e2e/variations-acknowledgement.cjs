@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const { pickInput } = require('./image-picker-helpers.cjs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
 const { installRunTransport } = require('./run-transport.cjs');
-const { addParameter, toggleParameter, settledCount, removeRecordedImage } = require('./variation-add-helpers.cjs');
+const { addParameter, toggleParameter, settledCount, removeRecordedImage, installFileIdentityProbe } = require('./variation-add-helpers.cjs');
 module.exports=async({cdp,FAKE,KZ,check})=>{
   const invoke=async(id,args={})=>{if(id==='variations.run')await settledCount(cdp);return cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);};
   const open=async(file='flux-basic.png',fresh=true)=>{await invoke('variations.open',{id:'fake:'+file});await cdp.poll("document.querySelectorAll('.vz-catalogue-row').length>0");if(fresh)await freshRecipe(cdp);await addParameter(cdp,'9.denoise');};
@@ -28,6 +28,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
   };
   const stays=async()=>{await new Promise(resolve=>setTimeout(resolve,3200));assert(await cdp.evaluate("!!document.querySelector('.vz-panel')"));};
   await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
+  const fileProbe=await installFileIdentityProbe(cdp);
   try{
     await open();await type('.vz-prefix','ack-auto_');const before=(await enqueues()).length;
     assert.equal((await invoke('variations.run')).status,'submitted');
@@ -154,6 +155,7 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await open('flux-controlnet.png');await addParameter(cdp,'43.image');
     await removeRecordedImage(cdp,'43.image');
     await pickInput(cdp, 'ref.png');
+    await settledCount(cdp, { test: 'Number(count)>0' });
     const newStart=(await enqueues()).length;assert.equal((await invoke('variations.run')).status,'submitted');
     assert((await enqueues()).slice(newStart).every(job=>job.prompt['43'].inputs.image==='ref.png'));
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')");
@@ -162,14 +164,17 @@ module.exports=async({cdp,FAKE,KZ,check})=>{
     await open('flux-controlnet.png');await addParameter(cdp,'43.image');
     await removeRecordedImage(cdp,'43.image');
     await cdp.poll("!!document.querySelector('.vz-imgfilespick')");
-    await cdp.evaluate("(async()=>{const e=document.querySelector('.vz-imgfilespick'),data=new DataTransfer();for(const [name,fixture]of [['ack-a.png','flux-lora.png'],['ack-b.png','flux-controlnet.png']]){const bytes=await(await fetch('/api/collections/fake/entries/'+fixture+'/bytes')).arrayBuffer();data.items.add(new File([bytes],name,{type:'image/png'}))}e.files=data.files;e.dispatchEvent(new Event('change',{bubbles:true}));window.__ackFiles=[...e.files];window.__ackInput=e})()");
+    await cdp.evaluate("(async()=>{const e=document.querySelector('.vz-imgfilespick'),data=new DataTransfer();for(const [name,fixture]of [['ack-a.png','flux-lora.png'],['ack-b.png','flux-controlnet.png']]){const bytes=await(await fetch('/api/collections/fake/entries/'+fixture+'/bytes')).arrayBuffer();data.items.add(new File([bytes],name,{type:'image/png'}))}e.files=data.files;window.__ackFiles=[...e.files];window.__ackInput=e;e.dispatchEvent(new Event('change',{bubbles:true}))})()");
     await cdp.poll("document.querySelectorAll('[data-image-kind=upload]').length===2&&!document.querySelector('.vz-image-check')");
+    await settledCount(cdp, { test: 'Number(count)>0' });
     const fileStart=(await enqueues()).length;assert.equal((await invoke('variations.run')).status,'submitted');
     const fileJobs=(await enqueues()).slice(fileStart);assert.deepEqual([...new Set(fileJobs.map(job=>job.prompt['43'].inputs.image))],['ack-a.png','ack-b.png']);
-    assert(await cdp.evaluate("document.querySelector('.vz-imgfilespick')===window.__ackInput && [...window.__ackInput.files].every((file,i)=>file===window.__ackFiles[i])"));
+    assert(await cdp.evaluate("document.querySelector('.vz-imgfilespick')===window.__ackInput && window.__ackFiles.length===2"));
+    assert(await fileProbe.consumed('window.__ackFiles'), 'acknowledged Run consumed both original Files');
     await cdp.clickAt('.vz-close');await cdp.poll("!document.querySelector('.vz-panel')");
     check('actual validated uploads and accepted LoadImage writes acknowledge ordered native Files without replacing them',true);
   }finally{
+    await fileProbe.restore();
     if(transport)await transport.restore();
     await cdp.evaluate("if(window.__presentationFetch)window.fetch=window.__presentationFetch");
     if(await cdp.evaluate("!!document.querySelector('.vz-panel')"))await close();

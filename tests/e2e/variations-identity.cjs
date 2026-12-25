@@ -1,7 +1,7 @@
 // Real browser -> private editor -> Run -> accepted fake-Comfy graphs and proof.
 const assert = require('node:assert/strict');
 const { pickInput } = require('./image-picker-helpers.cjs');
-const { addParameter } = require('./variation-add-helpers.cjs');
+const { addParameter, installFileIdentityProbe } = require('./variation-add-helpers.cjs');
 
 module.exports = async ({ cdp, FAKE, KZ, check }) => {
   const http = async (path, body) => {
@@ -19,7 +19,8 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => {
   await http('/__test/activity', { captureEnqueue: true });
   // This scenario explicitly requires a scrolled second image trigger, not
   // the viewport inherited from whichever filtered scenario ran previously.
-  await cdp.send('Emulation.setDeviceMetricsOverride',{width:1280,height:700,deviceScaleFactor:1,mobile:false});
+  await cdp.send('Emulation.setDeviceMetricsOverride',{width:1280,height:600,deviceScaleFactor:1,mobile:false});
+  const fileProbe = await installFileIdentityProbe(cdp);
   try {
     const history = await http('/api/history');
     const source = Object.values(history).find(entry => entry.outputs?.['9']?.images?.some(image => image.filename === 'flux-lora.png'));
@@ -48,7 +49,7 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => {
     await cdp.poll("!!document.querySelector('[data-image-id=\"76.image\"] .vz-imgfilespick')");
     await cdp.evaluate(`(async()=>{const input=document.querySelector('[data-image-id="76.image"] .vz-imgfilespick'),dt=new DataTransfer(),bytes=await(await fetch('/api/collections/fake/entries/flux-controlnet.png/bytes')).arrayBuffer();
       dt.items.add(new File([bytes],'identity-content.png',{type:'image/png'}));input.files=dt.files;
-      input.dispatchEvent(new Event('change',{bubbles:true}));window.__identityInput=input;window.__identityFile=input.files[0]})()`);
+      window.__identityInput=input;window.__identityFile=input.files[0];input.dispatchEvent(new Event('change',{bubbles:true}))})()`);
     // A scrolled second trigger must admit a real visible row, not merely create
     // an empty popup. Placement observes ancestor travel, never writes it.
     await require('./image-picker-helpers.cjs').openImageAdd(cdp, '[data-image-id="81.image"]');
@@ -92,8 +93,9 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => {
     }
     await addParameter(cdp,'20.lora_name');
     await cdp.clickAt('[data-enum-id="20.lora_name"] .vz-enum-opt:last-child .checkbox');
-    // Changing every other kind must preserve the first image's exact native File.
-    assert(await cdp.evaluate("document.querySelector('[data-image-id=\"76.image\"] .vz-imgfilespick')===window.__identityInput&&window.__identityInput.files[0]===window.__identityFile&&!!document.querySelector('[data-image-id=\"81.image\"] [data-image-name=\"ref.png\"]')"));
+    // The native input clears after acquisition; the selected upload stays in the
+    // editor and its exact File is checked at the real upload boundary below.
+    assert(await cdp.evaluate("document.querySelector('[data-image-id=\"76.image\"] .vz-imgfilespick')===window.__identityInput&&window.__identityFile instanceof File&&!!document.querySelector('[data-image-id=\"76.image\"] [data-image-name=\"identity-content.png\"]')&&!!document.querySelector('[data-image-id=\"81.image\"] [data-image-name=\"ref.png\"]')"));
     await type('.vz-prefix', 'identity_');
     await type('.vz-suffix', '_{76.image}_{81.image}_{20.strength_model}_{20.lora_name}_{2.text}_{92:105.text}');
     const start = (await http('/__test/enqueues')).length;
@@ -116,10 +118,11 @@ module.exports = async ({ cdp, FAKE, KZ, check }) => {
       const textTokens=await cdp.evaluate("(async()=>{const {textName}=await import('/shared/features/variations/shared.mjs');return '_'+textName('positive-own')+'_'+textName('negative-own')})()");
       assert(names.length); assert(names.every(name => !/[{}]/.test(name) && name.includes('_identity-content_ref_') && name.includes(textTokens)),JSON.stringify(names));
     }
-    assert(await cdp.evaluate("window.__identityInput.files[0]===window.__identityFile"));
+    assert(await fileProbe.consumed('[window.__identityFile]'), 'Run uploads the exact selected File after edits to other row kinds');
     await cdp.poll("!document.querySelector('.vz-panel')", 6000);
     check('identity: two LoadImages, two LoRAs, two text nodes and enum choices reach six own-node graphs, expanded names and clean proof adoption', true);
   } finally {
+    await fileProbe.restore();
     await cdp.send('Emulation.clearDeviceMetricsOverride');
     if (await cdp.evaluate("!!document.querySelector('.vz-panel')")) {
       await cdp.evaluate(`(async()=>{window.__identityLeave=${KZ}.handles.invoke('variations.close');return true})()`);

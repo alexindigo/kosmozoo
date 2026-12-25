@@ -3,16 +3,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { workPath } = require('./paths.cjs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
-const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount, installFileIdentityProbe } = require('./variation-add-helpers.cjs');
 const { installRunTransport } = require('./run-transport.cjs');
 const fileControl = '.vz-imgrow:not(.vz-enumrow):not(.vz-textrow) .vz-parameter-remove';
 const fileSetup = async (cdp) => {
   await addParameter(cdp, '43.image');
   await cdp.poll(`!!document.querySelector('.vz-imgfilespick')`);
-  await cdp.evaluate(`(async()=>{const e=document.querySelector('.vz-imgfilespick'),dt=new DataTransfer(),key=crypto.randomUUID();for(const [name,fixture]of [['a','flux-lora.png'],['b','flux-controlnet.png']]){const bytes=await(await fetch('/api/collections/fake/entries/'+fixture+'/bytes')).arrayBuffer();dt.items.add(new File([bytes],name+'-'+key+'.png',{type:'image/png'}))}e.files=dt.files;e.dispatchEvent(new Event('change',{bubbles:true}));window.__fileInput=e;window.__files=[...e.files]})()`);
+  await cdp.evaluate(`(async()=>{const e=document.querySelector('.vz-imgfilespick'),dt=new DataTransfer(),key=crypto.randomUUID();for(const [name,fixture]of [['a','flux-lora.png'],['b','flux-controlnet.png']]){const bytes=await(await fetch('/api/collections/fake/entries/'+fixture+'/bytes')).arrayBuffer();dt.items.add(new File([bytes],name+'-'+key+'.png',{type:'image/png'}))}e.files=dt.files;window.__fileInput=e;window.__files=[...e.files];e.dispatchEvent(new Event('change',{bubbles:true}))})()`);
 };
 
-async function verifyFileReadiness({ cdp, KZ, check }) {
+async function verifyFileReadiness({ cdp, KZ, FAKE, check }) {
   const invoke = (id, args = {}) => cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
   for (const [name, args] of [
     ['single', { id: 'fake:flux-controlnet.png' }],
@@ -30,6 +30,7 @@ async function verifyFileReadiness({ cdp, KZ, check }) {
       };
     })()`);
     const transport=await installRunTransport(cdp,[{id:'resource',kind:'resource'},{id:'target',kind:'target'}]);
+    const fileProbe=await installFileIdentityProbe(cdp);
     try {
       await invoke('variations.open', args);
       await cdp.poll(`document.querySelectorAll('.vz-catalogue-row').length>0 && typeof window.__fileReadyRelease==='function'`);
@@ -43,17 +44,23 @@ async function verifyFileReadiness({ cdp, KZ, check }) {
       await cdp.evaluate('window.__fileReadyRelease()');
       await task; if (setupError) throw setupError;
       assert.equal(state, 'complete');
-      assert(await cdp.evaluate(`document.querySelector('.vz-imgfilespick')===window.__fileInput && [...window.__fileInput.files].every((file,index)=>file===window.__files[index])`));
+      assert(await cdp.evaluate(`document.querySelector('.vz-imgfilespick')===window.__fileInput && window.__files.length===2`));
       if (name === 'mixed batch') {
         // Targets from different sources share one Run destination (the
         // header's ComfyUI), so local Files are no longer split across backends.
         assert.equal(await cdp.evaluate(`document.querySelector('.vz-run-on .select-face')?.textContent`), `Run on ${await cdp.evaluate(`(async()=>${KZ}.state.host())()`)}`);
-        assert(await cdp.evaluate(`document.querySelector('.vz-imgfilespick')===window.__fileInput && [...window.__fileInput.files].every((file,index)=>file===window.__files[index])`));
+        assert(await cdp.evaluate(`window.__files.every(file=>[...document.querySelectorAll('[data-image-kind="upload"]')].some(tile=>tile.dataset.imageName===file.name))`));
       }
       assert.deepEqual((await transport.snapshot()).rules.map(rule=>rule.matches),[0,0]);
       assert.deepEqual((await transport.snapshot()).events,[]);
-      check(`File setup owns delayed input readiness: ${name}, matched response, exact Files and no effects`, true);
+      await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
+      await settledCount(cdp, { test: 'Number(count)>0' });
+      assert.equal((await invoke('variations.run')).status,'submitted');
+      assert(await fileProbe.consumed('window.__files'), 'Run consumes both exact Files after late catalogue readiness');
+      check(`File setup owns delayed input readiness: ${name}, no setup effects, later Run consumes exact Files`, true);
     } finally {
+      await fileProbe.restore();
+      await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:false})});
       await transport.restore();
       await cdp.evaluate('window.__fileReadyRelease?.();window.fetch=window.__fileReadyFetch');
       await task;
@@ -98,7 +105,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
   };
 
   await test('File setup readiness follows the input catalogue across single, batch and reopened modals',
-    () => verifyFileReadiness({ cdp, KZ, check }));
+    () => verifyFileReadiness({ cdp, KZ, FAKE, check }));
 
   await test('owned decision: raw incomplete increment, DOM/widget identity, caret, Tab and Escape', async () => {
     await open();
@@ -149,6 +156,8 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
   });
 
   await test('editable domains and exact File objects survive Cancel and SPA navigation', async () => {
+    const fileProbe=await installFileIdentityProbe(cdp);
+    try {
     await open('flux-controlnet.png');
     await fileSetup(cdp);
     await addParameter(cdp, '2.text');
@@ -162,14 +171,22 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     await cdp.clickAt('.vz-keep');
     assert.deepEqual(await cdp.evaluate('window.__leave'), { status: 'cancelled' });
     assert.deepEqual(await state(), before);
-    assert(await cdp.evaluate(`document.querySelector('.vz-imgfilespick')===window.__fileInput && [...window.__fileInput.files].every((f,i)=>f===window.__files[i])`));
+    assert(await cdp.evaluate(`document.querySelector('.vz-imgfilespick')===window.__fileInput && window.__files.length===2`));
     await invoke('source.folder', { folder: 'missing-scope' });
     await invoke('feed.filter', { value: 'excluded' });
     assert.equal((await state()).session, before.session);
     assert.equal(await cdp.evaluate(`document.querySelector('.vz-prefix').value`), 'files-kept');
+    await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:true})});
+    await settledCount(cdp, { test: 'Number(count)>0' });
+    assert.equal((await invoke('variations.run')).status,'submitted');
+    assert(await fileProbe.consumed('window.__files'), 'Run consumes exact Files after Cancel and SPA navigation');
     await discard();
     await invoke('source.folder', { folder: '' });
     await invoke('feed.filter', { value: '' });
+    } finally {
+      await fileProbe.restore();
+      await fetch(FAKE+'/__test/activity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({captureEnqueue:false})});
+    }
   });
 
   await test('held slider drag stays quiescent through confirmation, Cancel and physical release', async () => {
@@ -236,6 +253,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     const before=(await(await fetch(FAKE+'/__test/enqueues')).json()).length;
     const destination = await cdp.evaluate(`(async()=>${KZ}.state.host())()`);
     const address=await cdp.evaluate(`(async()=>${KZ}.state.hosts[${JSON.stringify(destination)}].address)()`);
+    await settledCount(cdp, { test: 'Number(count)>0' });
     const outcome = await invoke('variations.run');
     const record=await transport.snapshot(),runs=record.events.filter(event=>event.kind==='target');
     assert.deepEqual(record.rules.map(rule=>rule.matches),[1,2]);

@@ -28,6 +28,7 @@ module.exports = async ({ cdp, KZ, FAKE, check }) => {
       assert(labels.at(-1).startsWith('Current image'),JSON.stringify(labels));
       const buttonWidth = await cdp.evaluate("document.querySelector('.vz-current-image').getBoundingClientRect().width");
       await cdp.clickAt('.vz-current-image');
+      await cdp.poll("document.querySelector('.vz-current-image').getAttribute('aria-pressed')==='true'");
       assert.equal(await cdp.evaluate("document.querySelector('.vz-current-image').getAttribute('aria-pressed')"),'true');
       assert.equal(await cdp.evaluate("document.querySelector('.vz-current-image').textContent.trim()"),'Current image');
       assert(await cdp.evaluate("document.querySelector('.vz-current-image').classList.contains('is-on')"));

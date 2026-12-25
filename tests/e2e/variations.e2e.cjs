@@ -53,6 +53,7 @@ async function main() {
   };
   try {
     await cdp.goto(ENGINE);
+    await cdp.readySource('fake');
     await cdp.poll(`(async () => ${KZ}.state.images.length > 0)()`);
     await cdp.poll(`!!document.querySelector('.card[data-idx="0"]')`);
     await attempt('input scaling controls and destination persistence', async () => {

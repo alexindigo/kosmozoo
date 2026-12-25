@@ -91,6 +91,7 @@ module.exports = async ({ cdp, ENGINE, FAKE, KZ, check }) => {
           assert.equal(counts.unsent,0);
           assert.equal(counts.partial,mode === 'partial' ? planned : 0);
           assert.equal(counts.unknown,mode === 'uncertain' ? planned : 0);
+          await settledCount(cdp);
           const text = await cdp.evaluate("document.querySelector('.vz-messages').textContent");
           assert(text.includes(mode === 'uncertain' ? 'Run acceptance not confirmed' : mode === 'partial' ? 'Run partially sent' : 'Run rejected'),text);
           assert(text.includes(`${counts.confirmed} confirmed, ${counts.partial} partial, ${counts.unknown} unknown, ${counts.unsent} unsent; ${counts.sent} sent.`),text);
