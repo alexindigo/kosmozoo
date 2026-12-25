@@ -6,6 +6,106 @@ const { captureReviewRegions } = require('./variation-capture-helpers.cjs');
 const { tabFromSuffixToRun, decodedImagePixel } = require('./recipe-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
+
+async function catalogueLifetime({ cdp, write, colors }) {
+  await cdp.poll(`[...document.querySelectorAll('.vz-catalogue-picture img')].length===3&&[...document.querySelectorAll('.vz-catalogue-picture img')].every(img=>img.complete&&img.naturalWidth>0)`);
+  await cdp.evaluate(`Promise.all([...document.querySelectorAll('.vz-catalogue-picture img')].map(img=>img.decode()))`);
+  await cdp.poll(`[...document.querySelectorAll('.vz-catalogue-picture img')].every(img=>img.complete&&img.naturalWidth>0)`);
+  await cdp.evaluate(`(()=>{window.cataloguePictures=[...document.querySelectorAll('.vz-catalogue-picture img')];return true})()`);
+  const addresses = await cdp.evaluate('window.cataloguePictures.map(img=>img.currentSrc)');
+  const requests = [], observations = [];
+  const observe = event => {
+    const { method, params } = JSON.parse(event.data);
+    if (method === 'Network.requestWillBeSent' && addresses.includes(params.request.url)) requests.push(params.request.url);
+  };
+  await cdp.send('Network.enable');
+  cdp.ws.addEventListener('message', observe);
+  try {
+    for (const [selector, value] of [['.vz-suffix', '_stable'], ['.vz-prefix', 'stable_']]) {
+      await write(selector, value);
+      const immediate = await cdp.evaluate(`window.cataloguePictures.map((img,i)=>({same:document.querySelectorAll('.vz-catalogue-picture img')[i]===img,connected:img.isConnected,src:img.currentSrc,width:img.naturalWidth}))`);
+      fs.writeFileSync(`${E}/catalogue-lifetime.json`, JSON.stringify([...observations,{selector,immediate,requests:[...requests]}],null,2));
+      assert(immediate.every((image,i)=>image.same&&image.connected&&image.src===addresses[i]&&image.width>0), selector+': edit retains each decoded native element immediately');
+      await cdp.evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+      const settled = await cdp.evaluate(`Promise.all(window.cataloguePictures.map(async(img,i)=>({same:document.querySelectorAll('.vz-catalogue-picture img')[i]===img,connected:img.isConnected,src:img.currentSrc,pixels:await (${decodedImagePixel})(img)})))`);
+      observations.push({selector, immediate, settled, requests:[...requests]});
+      fs.writeFileSync(`${E}/catalogue-lifetime.json`, JSON.stringify(observations,null,2));
+      for (const [i,image] of settled.entries()) {
+        assert(image.same&&image.connected, selector+': same connected native element after publication');
+        assert.equal(image.src,addresses[i]);assert.deepEqual(image.pixels,colors[i]);
+      }
+      assert.deepEqual(requests,[], selector+': no request for unchanged pictures');
+    }
+  } finally {
+    cdp.ws.removeEventListener('message',observe);
+    await cdp.evaluate('delete window.cataloguePictures');
+  }
+}
+
+// Exercise the same production component with controlled public props, so a
+// changed resource is independent of catalogue row removal/recreation.
+async function thumbnailTransitions({ cdp, addresses, colors }) {
+  await cdp.evaluate(`(async()=>{
+    const {createSignal,createComponent}=await import('/vendor/solid/solid.mjs'),{render}=await import('/vendor/solid/web.mjs');
+    const {Thumbnail}=await import('/features/variations/Thumbnail.js');
+    const register=${KZ}.actions.images.surface;
+    const [resource,setResource]=createSignal({src:${JSON.stringify(addresses[0])},local:false});
+    const root=document.createElement('div');root.id='thumbnail-lifetime-proof';root.style.cssText='position:fixed;left:400px;top:100px;width:120px;height:120px;z-index:100';
+    document.querySelector('.vz-panel').append(root);
+    const natural=[],invalidated=[];
+    const dispose=render(()=>createComponent(Thumbnail,{get src(){return resource()?.src},get local(){return resource()?.local},
+      name:'lifetime proof',register,onNatural:value=>natural.push(value),onInvalidate:src=>invalidated.push(src)}),root);
+    window.thumbnailLifetime={setResource,natural,invalidated,dispose:()=>{dispose();root.remove()}};
+  })()`);
+  const selector = '#thumbnail-lifetime-proof img', proof = [];
+  let failNext = false;
+  const intercept = event => {
+    const {method,params:p}=JSON.parse(event.data);
+    if(method!=='Fetch.requestPaused')return;
+    if(failNext && p.request.url.startsWith(addresses[0])) {
+      failNext=false;
+      cdp.send('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:503,body:''});
+    } else cdp.send('Fetch.continueRequest',{requestId:p.requestId});
+  };
+  cdp.ws.addEventListener('message',intercept);
+  try {
+    await cdp.poll(`document.querySelector('${selector}')?.naturalWidth>0`);
+    await cdp.evaluate(`window.thumbnailLifetime.previous=document.querySelector('${selector}')`);
+    const initialNatural = await cdp.evaluate('window.thumbnailLifetime.natural');
+    await cdp.evaluate(`window.thumbnailLifetime.setResource({src:${JSON.stringify(addresses[0])},local:false})`);
+    await cdp.evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    const retained = await cdp.evaluate(`({same:document.querySelector('${selector}')===window.thumbnailLifetime.previous,natural:window.thumbnailLifetime.natural,invalidated:window.thumbnailLifetime.invalidated})`);
+    assert(retained.same,'equal public resource values retain the native owner');
+    assert.deepEqual(retained.natural,initialNatural,'equal projections do not clear native dimensions or badges');
+    assert.deepEqual(retained.invalidated,[],'equal projections do not invalidate byte counts');
+    proof.push({change:'equal values',...retained});
+    await cdp.evaluate(`window.thumbnailLifetime.setResource({src:${JSON.stringify(addresses[1])},local:false})`);
+    await cdp.poll(`document.querySelector('${selector}')?.naturalWidth>0`);
+    const changed = await cdp.evaluate(`(async()=>{const img=document.querySelector('${selector}'),old=window.thumbnailLifetime.previous;return {same:img===old,oldConnected:old.isConnected,pixels:await (${decodedImagePixel})(img)}})()`);
+    assert.equal(changed.same,false);assert.equal(changed.oldConnected,false);assert.deepEqual(changed.pixels,colors[1]);
+    proof.push({change:'address',...changed});
+    await cdp.send('Network.setCacheDisabled',{cacheDisabled:true});
+    await cdp.send('Fetch.enable',{patterns:[{urlPattern:'*/entries/*/bytes*',resourceType:'Image'}]});
+    failNext=true;
+    await cdp.evaluate(`window.thumbnailLifetime.setResource({src:${JSON.stringify(addresses[0])},local:false})`);
+    await cdp.poll(`!!document.querySelector('#thumbnail-lifetime-proof .vz-thumbnail-failure:not([hidden])')`);
+    await cdp.evaluate(`window.thumbnailLifetime.previous=document.querySelector('${selector}')`);
+    await cdp.clickAt('#thumbnail-lifetime-proof .vz-thumbnail-retry');
+    await cdp.poll(`document.querySelector('${selector}')?.naturalWidth>0`);
+    const retried = await cdp.evaluate(`(async()=>{const img=document.querySelector('${selector}'),old=window.thumbnailLifetime.previous;return {same:img===old,oldConnected:old.isConnected,src:img.currentSrc,pixels:await (${decodedImagePixel})(img),natural:window.thumbnailLifetime.natural,invalidated:window.thumbnailLifetime.invalidated}})()`);
+    assert.equal(retried.same,false);assert.equal(retried.oldConnected,false);assert.deepEqual(retried.pixels,colors[0]);
+    assert.equal(new URL(retried.src).searchParams.get('_r'),'1');
+    assert.deepEqual(retried.invalidated,[addresses[1],addresses[0],addresses[0]]);
+    assert(retried.natural.some(value=>value?.width===96&&value?.height===64));
+    proof.push({change:'retry',...retried});
+    fs.writeFileSync(`${E}/thumbnail-resource-transitions.json`,JSON.stringify(proof,null,2));
+  } finally {
+    await cdp.send('Fetch.disable');
+    cdp.ws.removeEventListener('message',intercept);
+    await cdp.send('Network.setCacheDisabled',{cacheDisabled:false});
+    await cdp.evaluate('window.thumbnailLifetime.dispose();delete window.thumbnailLifetime');
+  }
+}
 (async () => {
   const cdp = await CDP.launch(19454, {windowSize:'1600,1000'}), errors = await collectPageErrors(cdp);
   const shot = async name => { const {data} = await cdp.send('Page.captureScreenshot',{format:'png'}); fs.writeFileSync(`${E}/${name}.png`,Buffer.from(data,'base64')); await captureReviewRegions(cdp,E,name); };
@@ -29,21 +129,24 @@ const KZ = `(await import('/store/instance.js')).appStore`;
       await cdp.poll('!!document.querySelector(".card .variations")',20000);
       await cdp.evaluate(`(async()=>{await fetch('/api/collections/fake/entries/catalogue-roots.png/bytes');return ${KZ}.handles.invoke('variations.open',{id:'fake:catalogue-roots.png'})})()`);
       await cdp.poll('document.querySelectorAll(".vz-catalogue-picture").length===3');
+      await catalogueLifetime({cdp,write,colors});
       const pixels=[];
       for (const [i,root] of roots.entries()) {
         const selector=`[data-catalogue-id="${11+i}.image"]`;
         await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'})`);
         await cdp.poll(`document.querySelector(${JSON.stringify(selector+' img')})?.naturalWidth>0`);
         const actual=await cdp.evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)}),img=el.querySelector('img'),c=document.createElement('canvas');c.width=c.height=1;const x=c.getContext('2d');x.drawImage(img,0,0,1,1);return {pixels:[...x.getImageData(0,0,1,1).data],src:img.currentSrc,hint:el.querySelector('.vz-catalogue-picture').title,aria:el.querySelector('[role=img]').getAttribute('aria-label'),title:el.querySelector('.vz-catalogue-node-name').textContent}})()`);
-        const decoded=await cdp.evaluate(`(async()=>{const img=document.querySelector(${JSON.stringify(selector+' img')}),pixels=await (${decodedImagePixel})(img),response=await fetch(img.currentSrc),bytes=new Uint8Array(await response.arrayBuffer());return {pixels,src:img.currentSrc,complete:img.complete,contentType:response.headers.get('content-type'),bytesBase64:btoa(String.fromCharCode(...bytes))}})()`);
+        const decoded=await cdp.evaluate(`(async()=>{await document.querySelector(${JSON.stringify(selector+' img')}).decode();const img=document.querySelector(${JSON.stringify(selector+' img')});return {pixels:await (${decodedImagePixel})(img),src:img.currentSrc,connected:img.isConnected,complete:img.complete}})()`);
         console.log('CATALOGUE_IMAGE_DECODE',JSON.stringify({root,before:actual,decoded}));
         fs.writeFileSync(`${E}/catalogue-${root}-decode.json`,JSON.stringify({before:actual,decoded},null,2));
         actual.pixels=decoded.pixels;
+        assert(decoded.connected&&decoded.complete&&decoded.src,'current decoded catalogue element has an address');
         assert.deepEqual(actual.pixels,colors[i]);assert.equal(actual.hint,`${name} (${root})`);assert.equal(actual.aria,actual.hint);assert.equal(actual.title,'Repeated image');
         assert.equal(new URL(actual.src).searchParams.get('kind')??'output',root);pixels.push({root,...actual});
       }
       assert.equal(await cdp.evaluate('document.querySelector("[data-catalogue-id=\\"14.filename_prefix\\"] .vz-catalogue-current").textContent'),fullText);
       fs.writeFileSync(`${E}/catalogue-root-pixels.json`,JSON.stringify({pixels,fullText},null,2));
+      await thumbnailTransitions({cdp,addresses:pixels.map(image=>image.src),colors});
       await cdp.evaluate('document.querySelector(".vz-catalogue-list").scrollTop=0');await shot('catalogue-roots');
       for (const [i,root] of roots.entries()) {
         await addParameter(cdp,`${11+i}.image`);

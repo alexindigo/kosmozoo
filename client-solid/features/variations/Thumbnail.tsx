@@ -5,6 +5,7 @@ import { SingleLineText } from "../../components/SingleLineText.js";
 import { variationProblem, problemText } from "/shared/features/variations/problems.mjs";
 import { ProblemFeedback } from "./ProblemFeedback.js";
 import { startsNewThumbnailAttempt } from "./size-badge.js";
+import { sameThumbnailResource } from "./thumbnail-resource.js";
 
 // One thumbnail presentation/native lifetime for both contact sheets. The
 // optional surface slot lets a consumer wrap the picture in its own action;
@@ -12,7 +13,8 @@ import { startsNewThumbnailAttempt } from "./size-badge.js";
 export function Thumbnail(props) {
   const [attempt, setAttempt] = createSignal(0);
   const [phase, setPhase] = createSignal("pending");
-  const resource = createMemo(() => props.src ? { src: props.src, local: !!props.local, attempt: attempt() } : null);
+  const resource = createMemo(() => props.src ? { src: props.src, local: !!props.local, attempt: attempt() } : null,
+    undefined, { equals: sameThumbnailResource });
   createEffect(function resetAttempt(previous) {
     const next = resource();
     setPhase("pending");
