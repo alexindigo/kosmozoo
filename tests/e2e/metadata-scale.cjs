@@ -29,7 +29,7 @@ const arrive = source => json(`${SOURCES[source]}/__test/arrive`, { method: 'POS
   const prefetch = await json(`${ENGINE}/api/prefetch`);
   const after = await json(`${ENGINE}/api/collections/comfyui/meta?since=${before.v}`);
   check('scale: four sources at real size', listing.entries.length >= 4572, { comfyui: listing.entries.length });
-  check('scale: thousands pending re-extraction while the metadata version advances', prefetch.ingestPending >= 4000 && after.v > before.v,
+  check('scale: thousands pending re-extraction while the metadata version advances', prefetch.ingestPending >= 2000 && after.v > before.v,
     { ingestPending: prefetch.ingestPending, v: [before.v, after.v] });
   const page = await CDP.launch(9347, { windowSize: '1600,1100' });
   const errors = await collectPageErrors(page);

@@ -54,6 +54,10 @@ export function graph(source, i, token) {
 
 export const bytesOf = (row) => testPng(48, row.index % 2 ? 36 : 48, [row.index & 255, row.index * 7 & 255, 96, 255], row.graph);
 
+export function prepareScaleRow(row) {
+  return { ...row, size: bytesOf(row).length };
+}
+
 async function seed([stateDir, cacheDir, ...specs]) {
   const { Settings } = await import("../../src/settings.mjs");
   const { Store } = await import("../../src/store.mjs");
@@ -84,24 +88,26 @@ async function seed([stateDir, cacheDir, ...specs]) {
 }
 
 function serve(specs) {
-  for (const spec of specs) {
+  const inventories = specs.map(spec => {
     const [source, port, flag] = spec.split("=");
-    const rows = Array.from({ length: SCALE[source] }, (_, i) => output(source, i));
+    const rows = Array.from({ length: SCALE[source] }, (_, i) => prepareScaleRow(output(source, i)));
+    return { source, port, flag, rows };
+  });
+  for (const { source, port, flag, rows } of inventories) {
     let arrivals = 0;
     const byName = new Map(rows.map((row) => [row.name, row]));
-    const sizes = new Map(), history = {};
-    const size = (row) => sizes.get(row.name) ?? sizes.set(row.name, bytesOf(row).length).get(row.name);
+    const history = {};
     const sorted = () => [...byName.values()].sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? -1 : 1));
     const headers = (row) => {
-      const n = size(row), ns = BigInt(row.mtime) * 1_000_000_000n;
+      const n = row.size, ns = BigInt(row.mtime) * 1_000_000_000n;
       return { "Content-Type": "image/png", "Content-Length": String(n), "Last-Modified": new Date(row.mtime * 1000).toUTCString(), ETag: `"${ns.toString(16)}-${n.toString(16)}"` };
     };
     Deno.serve({ port: Number(port), hostname: "127.0.0.1", onListen: () => console.log(`scale source ${source} on :${port} — ${rows.length} outputs${flag === "failing" ? ", failing reads" : ""}`) }, async (req) => {
       const url = new URL(req.url), p = url.pathname;
       if (p === "/__test/arrive" && req.method === "POST") {
         const i = 900_000 + ++arrivals, token = `${source}-arrival-${arrivals}`;
-        const row = { name: `${PREFIX[source]}_arrival_${String(arrivals).padStart(5, "0")}_.png`, token, index: i,
-          mtime: Math.floor(Date.now() / 1000), graph: graph(source, i, token) };
+        const row = prepareScaleRow({ name: `${PREFIX[source]}_arrival_${String(arrivals).padStart(5, "0")}_.png`, token, index: i,
+          mtime: Math.floor(Date.now() / 1000), graph: graph(source, i, token) });
         byName.set(row.name, row);
         history[`arrival-${arrivals}`] = { prompt: [arrivals, `arrival-${arrivals}`, {}, { client_id: "external-fixture-client" }],
           outputs: { "9": { images: [{ ...splitEntryPath(row.name), type: "output" }] } },
@@ -116,10 +122,10 @@ function serve(specs) {
       if (p === "/api/history") return Response.json(history);
       if (p === "/api/object_info") return Response.json({});
       if (p === "/internal/files/input") return Response.json([]);
-      if (p === "/internal/files/output") return Response.json(sorted().filter((row) => !row.name.includes("/")).map((row) => `${row.name} [${size(row)}]`));
+      if (p === "/internal/files/output") return Response.json(sorted().filter((row) => !row.name.includes("/")).map((row) => `${row.name} [${row.size}]`));
       if (p === "/api/assets_plus/config") return Response.json({ allowed_extensions: [".png"], recursive: true, scan_depth: null, list_limit: 200 });
       if (p === "/api/assets_plus/output/list") {
-        let items = sorted().map((row) => ({ relpath: row.name, filename: row.name.split("/").at(-1), size: size(row), mtime: row.mtime, type: "image", has_workflow: true }));
+        let items = sorted().map((row) => ({ relpath: row.name, filename: row.name.split("/").at(-1), size: row.size, mtime: row.mtime, type: "image", has_workflow: true }));
         const query = url.searchParams.get("query") ?? url.searchParams.get("q");
         if (query) items = items.filter((item) => item.relpath.toLowerCase().includes(query.toLowerCase()));
         const latest_mtime = items[0]?.mtime ?? 0, cursor = url.searchParams.get("cursor"), since = url.searchParams.get("since");
