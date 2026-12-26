@@ -461,7 +461,7 @@ function metaFromZipBytes(buf) {
 // no filename, so use the same readers selected by the container signature.
 export async function metaFromBytes(buf, name) {
   const mime = sniffMime(buf);
-  const ext = name == null ? ({ "image/png": "png", "image/webp": "webp",
+  const ext = mime ? ({ "image/png": "png", "image/webp": "webp",
     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
     "audio/flac": "flac", "audio/ogg": "opus", "audio/mpeg": "mp3", "audio/wav": "wav",
     "application/zip": "zip" })[mime] : mediaExtension(name);
