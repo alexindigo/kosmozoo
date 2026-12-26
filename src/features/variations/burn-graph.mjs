@@ -13,10 +13,11 @@ const samplerNodes = nodes => [
   ...nodes.filter(([, node]) => node.class_type === "KSampler"),
   ...nodes.filter(([, node]) => {
     const type = String(node.class_type ?? "").toLowerCase();
-    return node.class_type !== "KSampler" && type.includes("sampler") && !type.includes("select") && typeof node.inputs?.steps === "number" && node.inputs?.seed != null;
+    return node.class_type === "KSamplerAdvanced" ||
+      node.class_type !== "KSampler" && type.includes("sampler") && !type.includes("select") && typeof node.inputs?.steps === "number" && node.inputs?.seed != null;
   }),
 ];
-const seedRoots = (nodes, samplers = samplerNodes(nodes)) => samplers.map(entry => [entry, "seed"])
+const seedRoots = (nodes, samplers = samplerNodes(nodes)) => samplers.map(entry => [entry, entry[1].class_type === "KSamplerAdvanced" ? "noise_seed" : "seed"])
   .concat(nodes.filter(([, node]) => String(node.class_type ?? "").toLowerCase().includes("randomnoise")).map(entry => [entry, "noise_seed"]));
 const followedSeed = (graph, value) => {
   const id = String(value[0]);
