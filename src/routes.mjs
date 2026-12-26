@@ -160,6 +160,12 @@ export function makeRouter(ctx) {
     };
   };
 
+  function entryMetadataShape(id, name, record, generationTimeMs) {
+    const { hash, outputRevision, meta, width, height } = entryShape(name, record);
+    const extracted = ctx.ingest.metadataFresh(id, name);
+    return { name, hash, outputRevision, extracted, meta: extracted ? meta : null, width, height, generationTimeMs };
+  }
+
   // --- collections -----------------------------------------------------------
 
   add("GET", "/api/events", req => ctx.sourceActivity.open(req));
@@ -474,7 +480,7 @@ export function makeRouter(ctx) {
       } finally { done.abort(); }
       if (token && !ctx.inventory.isCurrent(token)) return Response.json({ error: "Source incarnation changed" }, { status: 409 });
     }
-    const { name: entry, hash, outputRevision, extracted, meta, width, height } = entryShape(name, ctx.store.entryJoined(id, name));
+    const { hash, outputRevision } = entryShape(name, ctx.store.entryJoined(id, name));
     const generationTimeMs = await ctx.comfy?.(id)?.generationTime?.(name) ?? null;
     const finalOriginError = byteOriginError(req, id);
     if (finalOriginError) return finalOriginError;
@@ -483,7 +489,7 @@ export function makeRouter(ctx) {
     if (hash !== (latest?.hash ?? null) || outputRevision !== (latest?.output_revision ?? 0)) {
       return Response.json({ error: "Entry content changed" }, { status: 409 });
     }
-    return Response.json({ name: entry, hash, outputRevision, extracted, meta, width, height, generationTimeMs });
+    return Response.json(entryMetadataShape(id, name, latest, generationTimeMs));
   });
 
   // --- judgments (entry columns) ------------------------------------------------

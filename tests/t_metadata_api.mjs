@@ -8,6 +8,7 @@ import { Settings } from "../src/settings.mjs";
 import { Store } from "../src/store.mjs";
 import { Prefetch } from "../src/prefetch.mjs";
 import { Ingest } from "../src/ingest.mjs";
+import { EXTRACTOR_VERSION } from "../src/extractor.mjs";
 import { Cache } from "../src/cache.mjs";
 import { mkStateRig, makeTestInventory } from "./helpers/rig.mjs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
@@ -35,7 +36,7 @@ Deno.test("entry meta: generation timing is additive, path-specific and source/c
     cache: rig.cache, ingest: rig.ingest, prefetch: {}, comfy: () => ({ generationTime: name => { requests.push(name); return timing(); } }) });
   try {
     await rig.store.ingestFile("local", "nested/a.png", "aa".repeat(32), 10);
-    await rig.store.metaPut("local", "nested/a.png", { seed: 1 }, { ext: 1 });
+    await rig.store.metaPut("local", "nested/a.png", { seed: 1 }, { ext: EXTRACTOR_VERSION });
     const pending = router.handle(new Request("http://x/api/collections/local/entries/nested%2Fa.png/meta"));
     await Promise.resolve(); await Promise.resolve();
     release(140138);
