@@ -185,29 +185,33 @@ const get = async url => {
     await page.evaluate(`document.addEventListener('click',event=>{
       if(event.target.closest(${JSON.stringify(cancel)}))window.__cancelClickedAt=Date.now();
     },true)`);
-    await activity({ enqueueGate: { after: beforeHold } });
+    const gateResponse = await fetch(`${fake}/__fixture/enqueue-gate`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ after: beforeHold }),
+    });
+    assert(gateResponse.ok, 'fresh backend admission gate armed');
     await layoutHold.restore();
     layoutHold = null;
     const heldDeadline = performance.now() + 15000;
-    let heldJobs;
+    let heldGate;
     do {
-      heldJobs = await jobs();
-      if (heldJobs.length >= beforeHold + 3) break;
+      heldGate = await get(`${fake}/__fixture/enqueue-gate`);
+      if (heldGate?.waiting === 3) break;
       await sleep(20);
     } while (performance.now() < heldDeadline);
-    admitted = heldJobs.length;
-    assert.equal(admitted, beforeHold + 3, 'fresh backend hold owns all three in-flight requests');
-    const inFlight = [...starts.values()].filter(request => request.inFlight);
+    assert.equal(heldGate?.waiting, 3, 'fresh backend hold owns all three in-flight requests');
+    admitted = heldGate.recorded + heldGate.waiting;
+    const inFlight = [...starts.values()].filter(request => request.inFlight).map(request => ({ ...request }));
     assert.equal(inFlight.length, 3, 'held requests are still in flight immediately before Cancel');
     await page.clickAt(cancel);
     const clickedAt = await page.evaluate('window.__cancelClickedAt');
     assert(Number.isFinite(clickedAt), 'native Cancel click timestamp recorded');
     await page.poll(`document.querySelector(${JSON.stringify(cancel)})?.disabled === true`);
-    await activity({ releaseEnqueues: true });
+    assert((await fetch(`${fake}/__fixture/enqueue-gate`, { method: 'DELETE' })).ok, 'held admissions released');
     await page.poll('!document.querySelector(".vz-submitting") && !!document.querySelector(".vz-queued")', 45000);
     stage = 'saved run detail';
     const posted = await jobs();
-    const ordering = { clickedAt, beforeHold, held: inFlight, requests: [...starts.values()] };
+    const ordering = { clickedAt, beforeHold, heldGate, held: inFlight, requests: [...starts.values()] };
     fs.writeFileSync(`${evidence}/streamed-run-ordering.json`, JSON.stringify(ordering, null, 2));
     console.log('STREAMED_RUN_ORDERING', JSON.stringify(ordering));
     assert(ordering.requests.every(request => request.startedAt <= clickedAt), 'no request started after Cancel');
@@ -245,6 +249,7 @@ const get = async url => {
     assert.deepEqual(errors, []);
     console.log(`PASS: ${visible}; ${admitted - 1} confirmed, one rejected sibling, ${count - admitted} unsent; recalled ${count} original targets and Steps=30; no page errors`);
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     const traffic = await Promise.all([...inspections].map(async ([requestId, request]) => {
       if (request.status >= 400) {
         try { request.body = await page.send('Network.getResponseBody', { requestId }); }
@@ -253,13 +258,14 @@ const get = async url => {
       return request;
     }));
     fs.writeFileSync(`${evidence}/streamed-run-inspection-traffic.json`, JSON.stringify({ stage, traffic }, null, 2));
-    await diagnostics.report(error);
+    }, () => diagnostics.report(error)]);
     console.error(`Streamed run failed at ${stage}:`, error);
     throw error;
   } finally {
     diagnostics.close();
     page.ws.removeEventListener('message', recordStart);
     await layoutHold?.restore();
+    await fetch(`${fake}/__fixture/enqueue-gate`, { method: 'DELETE' });
     await activity({ releaseEnqueues: true }).finally(() => page.close());
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

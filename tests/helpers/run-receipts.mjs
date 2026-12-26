@@ -1,6 +1,7 @@
 // Loopback-only test fixture. One owner for actual backend effects and controls.
 import { uploadCandidate } from "../../src/features/variations/shared.mjs";
 import { parseExactJson, stringifyExactJson } from "../../src/parameters.mjs";
+import { createEnqueueGate } from "./enqueue-gate.mjs";
 
 export const RUN_RECEIPT_HOSTS = ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4"];
 
@@ -66,6 +67,7 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
   if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) throw new Error("Explicit upstreamPort required");
   const requests = [], uploadReceipts = [], bridges = new Set(), controllers = new Set();
   let acceptance = "confirmed", delay = 0, gate = null, orderedGate = null, bodyGate = null, disposed = false;
+  let enqueueGate = null, promptSequence = 0;
   let orderedForwardTail = Promise.resolve();
   function orderedForwardTurn() {
     const previous = orderedForwardTail, turn = Promise.withResolvers();
@@ -111,6 +113,7 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
   }
   function dispose() {
     disposed = true; releaseUpload(); orderedGate?.resolve(); orderedGate = null; releaseBody();
+    enqueueGate?.release(); enqueueGate = null;
     for (const close of bridges) close();
     for (const controller of controllers) controller.abort();
     controllers.clear();
@@ -175,6 +178,18 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
     }
   }
   async function control(request, path) {
+    if (path === "/__fixture/enqueue-gate") {
+      if (request.method === "POST") {
+        const value = await request.json();
+        if (!Number.isSafeInteger(value.after) || value.after < 0)
+          return Response.json({ error: "Invalid enqueue threshold" }, { status: 400 });
+        enqueueGate?.release();
+        enqueueGate = createEnqueueGate({ after: value.after });
+      } else if (request.method === "DELETE") {
+        enqueueGate?.release(); enqueueGate = null;
+      } else if (request.method !== "GET") return new Response(null, { status: 405 });
+      return Response.json(enqueueGate?.snapshot(promptSequence) ?? null);
+    }
     if (path === "/__ordered") {
       if (request.method === "POST") {
         const value = await request.json();
@@ -226,6 +241,7 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
     }
     if (request.method === "POST" && url.pathname === "/api/upload/image") return upload(request, url);
     const prompt = request.method === "POST" && url.pathname === "/api/prompt";
+    const admission = prompt ? { gate: enqueueGate, number: ++promptSequence } : null;
     const mode = acceptance, replyDelay = delay, heldReply = orderedGate;
     // Every prompt takes a forwarding turn, independently of the reply gate.
     // Neither cloned-body reading nor concurrent upstream connections may
@@ -233,6 +249,9 @@ export function createRunReceipts({ upstreamPort, typed = false, evidenceDirecto
     const turn = prompt ? orderedForwardTurn() : null;
     let record = null;
     try {
+      // Count held arrivals before the serial forwarding turn. A gate behind
+      // that turn can see only its first request until an upstream timeout.
+      if (admission?.gate) await admission.gate.wait(admission.number);
       if (turn) await turn.previous;
       if (prompt) await waitForBody(request);
       record = prompt ? { body: await request.clone().text(), arrived: now(), mode, forwarded: false } : null;

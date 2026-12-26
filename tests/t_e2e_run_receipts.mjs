@@ -44,6 +44,27 @@ Deno.test("ordered reply gate: explicit release, atomic re-arm and disposal drai
   } finally { owner.dispose(); }
 });
 
+Deno.test("enqueue admission gate observes three held requests before serial upstream forwarding", async () => {
+  const forwarded = [];
+  const owner = createRunReceipts({ upstreamPort: 19914, fetch: async req => {
+    forwarded.push((await req.json()).n);
+    return Response.json({ prompt_id: String(forwarded.length) });
+  } });
+  let held = [];
+  try {
+    await (await owner.handle(request("/api/prompt", { n: 0 }))).text();
+    await control(owner, "/__fixture/enqueue-gate", { after: 1 });
+    held = [1, 2, 3].map(n => owner.handle(request("/api/prompt", { n })));
+    // Let the async control-dispatch boundary admit the three request handlers.
+    await Promise.resolve();
+    assertEquals(await control(owner, "/__fixture/enqueue-gate"), { after: 1, recorded: 1, waiting: 3 });
+    assertEquals(forwarded, [0], "waiting requests have not been enqueued upstream");
+    await control(owner, "/__fixture/enqueue-gate", undefined, "DELETE");
+    await Promise.all((await Promise.all(held)).map(response => response.text()));
+    assertEquals(forwarded, [0, 1, 2, 3], "all held requests drain exactly once in order");
+  } finally { owner.dispose(); await Promise.allSettled(held); }
+});
+
 for (const hold of [false, true]) Deno.test(`receipt forwarding preserves slow-body order with reply gate=${hold}`, async () => {
   const forwarded = [], bothForwarded = deferred();
   let controller, first, second;
