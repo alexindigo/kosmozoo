@@ -107,6 +107,9 @@ const request = async (base, path, body) => {
     await settledCount(c, '0', { and: `document.querySelector('.vz-messages')?.textContent.includes('Original input is unavailable')`, timeout: 20000 });
     const forced = await record('forced problem without strip'); assert(!forced.strip); assert(forced.disabled); await shot('problem-single-target');
     assert.deepEqual(errors, []); console.log(JSON.stringify({ cases: observations.map(({name,count}) => ({name,count})), pageErrors: errors }));
-  } catch (error) { await record('failure'); await shot('failure'); throw error; }
+  } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [() => record('failure'), () => shot('failure')]);
+    throw error;
+  }
   finally { await c.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

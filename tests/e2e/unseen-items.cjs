@@ -71,8 +71,8 @@ async function run(page, { nativeViewport = false, captureFull } = {}) {
 module.exports={run};
 if(require.main===module)(async()=>{const page=await CDP.launch(9353,{windowSize:'1600,1200'});const errors=await collectPageErrors(page);
   try{await run(page);assert.deepEqual(errors,[],'zero uncaught page errors');}
-  catch(error){const out=process.env.E2E_EVIDENCE; if(out){fs.mkdirSync(out,{recursive:true});
+  catch(error){await require('./failure-report.cjs').reportFailure(error, [async () => {const out=process.env.E2E_EVIDENCE; if(out){fs.mkdirSync(out,{recursive:true});
     fs.writeFileSync(path.join(out,'failure.json'),JSON.stringify({error:error.message,errors,model:await page.evaluate(`(async()=>{const s=${KZ};return {delivery:s.state.sourceDelivery(),inventory:s.state.inventory,activity:s.state.sourceActivity,images:s.state.images.filter(e=>e.filename.startsWith('unseen/')),source:s.state.sourceHasNew('another')}})()`)},null,2));
-    const shot=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,'failure.png'),Buffer.from(shot.data,'base64'));}throw error;
+    const shot=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,'failure.png'),Buffer.from(shot.data,'base64'));}}]);throw error;
   }finally{await page.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

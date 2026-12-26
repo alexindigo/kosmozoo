@@ -113,8 +113,11 @@ if (require.main === module) (async () => {
   const errors = await collectPageErrors(page);
   try { await run({page,errors,ENGINE:process.env.E2E_ENGINE,FAKE:process.env.E2E_FAKE,E:process.env.E2E_EVIDENCE,scenario:process.env.E2E_SCENARIO,phase:process.env.E2E_PHASE}); }
   catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     const state = await page.evaluate(`(async()=>({errors:${JSON.stringify(errors)},text:document.body.innerText,opening:${KZ}.state.variations,form:document.querySelector('.vz-panel')?.outerHTML}))()`);
-    fs.writeFileSync(process.env.E2E_EVIDENCE + '/failure.json', JSON.stringify(state)); console.error(JSON.stringify(state)); throw error;
+    fs.writeFileSync(process.env.E2E_EVIDENCE + '/failure.json', JSON.stringify(state)); console.error(JSON.stringify(state));
+    }]);
+    throw error;
   }
   finally { await page.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1});

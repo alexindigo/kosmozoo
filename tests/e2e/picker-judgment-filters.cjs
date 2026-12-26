@@ -28,7 +28,9 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
   const waitNames = async expected => {
     try { await page.poll(`JSON.stringify([...document.querySelectorAll('.vz-input-option')].map(el=>el.dataset.inputName).sort())===${JSON.stringify(JSON.stringify([...expected].sort()))}`, 15000); }
     catch (error) {
-      error.message += ' ' + JSON.stringify(await evaluate(`({expected:${JSON.stringify(expected)},names:[...document.querySelectorAll('.vz-input-option')].map(el=>el.dataset.inputName),focus:document.activeElement?.outerHTML,filters:[...document.querySelectorAll('.vz-input-filters button')].map(el=>el.outerHTML)})`));
+      await require('./failure-report.cjs').reportFailure(error, [async () => {
+        console.error(await evaluate(`({expected:${JSON.stringify(expected)},names:[...document.querySelectorAll('.vz-input-option')].map(el=>el.dataset.inputName),focus:document.activeElement?.outerHTML,filters:[...document.querySelectorAll('.vz-input-filters button')].map(el=>el.outerHTML)})`));
+      }]);
       throw error;
     }
   };

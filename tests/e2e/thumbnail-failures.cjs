@@ -140,9 +140,10 @@ async function thumbnails({ cdp, check }) {
     check('selected-set tile shares failed/pending/retry/loaded states', true);
     await shot('selected-recovered');
   } catch (error) {
-    console.log('THUMB_ERROR ' + error.message);
-    console.log('THUMB_DOM ' + await cdp.evaluate("document.querySelector('.vz-input-tile')?.outerHTML"));
-    await shot('error');
+    await require('./failure-report.cjs').reportFailure(error, [
+      async () => console.log('THUMB_DOM ' + await cdp.evaluate("document.querySelector('.vz-input-tile')?.outerHTML")),
+      () => shot('error'),
+    ]);
     throw error;
   } finally {
     if (held) await cdp.send('Fetch.continueRequest', { requestId: held }).catch(error => console.log('THUMB_RETIRED ' + error.message));

@@ -79,6 +79,7 @@ const post = async (base, path, body) => { const r = await fetch(base + path, {m
     fs.writeFileSync(D+'/result.json',JSON.stringify(proof,null,2));
     console.log(JSON.stringify({result,arrivalOrder:jobs.map(job=>job.prompt.n.inputs.choice),pending:pending.submission,final:final.submission,diff,pageErrors:errors}));
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     const diagnostic = {
       dialog: await c.evaluate(`document.querySelector('.vz-panel')?.innerText`),
       requests: await get(F, '/__ordered'),
@@ -86,6 +87,7 @@ const post = async (base, path, body) => { const r = await fetch(base + path, {m
     };
     fs.writeFileSync(D+'/failure.json', JSON.stringify(diagnostic, null, 2));
     console.error('ORDERED_FAILURE', JSON.stringify(diagnostic));
+    }]);
     throw error;
   } finally { await post(F, '/__ordered', {action:'release'}); await c.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1});

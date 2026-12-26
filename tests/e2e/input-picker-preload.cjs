@@ -141,6 +141,7 @@ async function preload(cdp, check) {
     try {
       await cdp.poll("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.complete&&img.naturalWidth>0)", 15000);
     } catch (error) {
+      await require('./failure-report.cjs').reportFailure(error, [async () => {
       console.error('PRELOAD_COLD_WINDOW', JSON.stringify(await cdp.evaluate(`(()=>{
         const list=document.querySelector('.vz-input-list');
         return {scrollTop:list.scrollTop,viewport:list.getBoundingClientRect().toJSON(),
@@ -149,6 +150,7 @@ async function preload(cdp, check) {
             return {name:el.dataset.inputName,rect:el.getBoundingClientRect().toJSON(),src:img?.currentSrc,complete:img?.complete,width:img?.naturalWidth};
           })};
       })()`)));
+      }]);
       throw error;
     }
     const band = await cdp.evaluate(`(()=>{

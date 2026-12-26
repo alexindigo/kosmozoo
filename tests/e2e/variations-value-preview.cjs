@@ -85,6 +85,7 @@ module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
     await cdp.mouse('mouseMoved',pointer.x,pointer.y);
     try { await cdp.poll(`!!document.querySelector('${popup}')`); }
     catch (error) {
+      await require('./failure-report.cjs').reportFailure(error, [async () => {
       const observation = await cdp.evaluate(`(async()=>{
         const {valuePreviewPlacement}=await import('/lib/value-preview.js');
         const {sameOrigin,sourceOrigin}=await import('/shared/source-origin.mjs');
@@ -100,6 +101,7 @@ module.exports = async ({cdp,shot,ENGINE,FAKE,E,KZ,write}) => {
       })()`);
       fs.writeFileSync(`${E}/preview-hover-${width}x${height}.json`, JSON.stringify(observation,null,2));
       console.error('PREVIEW_HOVER_DIAGNOSTIC', JSON.stringify(observation));
+      }]);
       throw error;
     }
     const g=await cdp.evaluate(`(()=>{const p=document.querySelector('${popup}'),b=p.getBoundingClientRect(),t=document.querySelector('${trigger}').getBoundingClientRect();return {width:innerWidth,height:innerHeight,above:p.classList.contains('value-preview-above'),p:b.toJSON(),t:t.toJSON(),path:p.querySelector('path').getAttribute('d')}})()`);

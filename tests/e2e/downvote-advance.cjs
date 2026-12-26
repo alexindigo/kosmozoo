@@ -56,10 +56,13 @@ async function checkGridLandingYield(page) {
     await page.poll(`gridLanding.events.some(e=>e.event==='reveal'&&e.target===${q(name(24))}) &&
       document.querySelector('#candidatesCol').scrollHeight-document.querySelector('#candidatesCol').clientHeight>300`);
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     const setup=await page.evaluate(`(()=>{const col=document.querySelector('#candidatesCol');return {
       label:col.getAttribute('aria-label'), max:col.scrollHeight-col.clientHeight,
       events:gridLanding.events.map(({event,target,top})=>({event,target,top})), ...gridLanding.snapshot()};})()`);
-    throw new Error(`Grid landing setup: ${q(setup)}`,{cause:error});
+    console.error(`Grid landing setup: ${q(setup)}`);
+    }]);
+    throw error;
   } finally { await page.evaluate('gridLanding.restoreRegistration()'); }
 
   for (const [origin, dest, wheel] of [[24,23,false],[22,21,true]]) {

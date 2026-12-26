@@ -269,7 +269,9 @@ async function thumbnailTransitions({ cdp, addresses, colors }) {
     assert.deepEqual(errors,[]);
     console.log('PASS presentation: flat bordered cards, exact full hover values, palette roles, six layouts, full identity filter, seven kinds, raw/File re-add, connection controls, symmetric icons, active filter independence');
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.error('PRESENTATION_STATE', JSON.stringify(await cdp.evaluate('({disabled:document.querySelector(".vz-run")?.disabled,reason:document.querySelector(".vz-messages")?.textContent})')));
+    }]);
     throw error;
   } finally {await cdp.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

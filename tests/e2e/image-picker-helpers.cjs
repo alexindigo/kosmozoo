@@ -76,7 +76,10 @@ exports.waitForIdleInputWindow = async (cdp, expectedName) => {
     console.log('SETTLED_INPUT_WINDOW',JSON.stringify(settled));
     return settled;
   } catch(error) {
-    error.message+=' '+JSON.stringify(await cdp.evaluate(snapshot));throw error;
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
+      console.error('image picker snapshot', await cdp.evaluate(snapshot));
+    }]);
+    throw error;
   }
 };
 

@@ -79,8 +79,10 @@ const request = async (base, path, body) => {
       try {
         await c.poll(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(visibleText)})`, 5000);
       } catch (error) {
+        await require('./failure-report.cjs').reportFailure(error, [async () => {
         console.error('CLEAR_ERROR_MISMATCH', JSON.stringify({ test, visibleText,
           actual: await c.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent`) }));
+        }]);
         throw error;
       }
       if (scoped) {
@@ -102,6 +104,9 @@ const request = async (base, path, body) => {
     assert.equal(observations.length, cases.length); assert.deepEqual(errors, []);
     fs.writeFileSync(D + '/rows.json', JSON.stringify({ observations, pageErrors: errors, integrated: [16, 19, 84] }, null, 2));
     console.log(JSON.stringify({ rows: observations.length, integrated: [16, 19, 84], pageErrors: errors }));
-  } catch (error) { await shot('failure'); throw error; }
+  } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [() => shot('failure')]);
+    throw error;
+  }
   finally { await c.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

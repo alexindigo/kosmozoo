@@ -112,11 +112,13 @@ async function observeVariationReplies(cdp) {
   return {
     async snapshot() { await Promise.all([...pending]); return replies; },
     async report(error, log = console.error) {
+      await require('./failure-report.cjs').reportFailure(error, [async () => {
       const observed = await this.snapshot();
       const visible = await cdp.evaluate("({reason:document.querySelector('.vz-messages')?.textContent,dialog:document.querySelector('.vz-panel')?.textContent})");
       const diagnostic = 'VARIATIONS_DIAGNOSTIC ' + JSON.stringify({ replies: observed, visible });
       error.message += '\n' + diagnostic;
       log(diagnostic);
+      }], log);
     },
     close() { cdp.ws.removeEventListener('message', listener); },
   };

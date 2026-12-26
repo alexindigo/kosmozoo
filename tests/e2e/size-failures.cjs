@@ -95,7 +95,9 @@ module.exports = async function sizeFailures({ page, ENGINE, KZ, check, capture 
     check('unfiltered footer: judgment-hidden entries are not counted as feed cards',
       unfiltered.ready < unfiltered.folder && unfiltered.footer.includes('all ' + unfiltered.ready + ' images'), JSON.stringify(unfiltered));
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.log('SIZE FAILURE DIAGNOSTICS', JSON.stringify(await page.evaluate(audit)));
+    }, async () => {
     console.log('SIZE FAILURE DISPLAYS', JSON.stringify(await page.evaluate(`(async () => {
       const s = ${KZ}; return { activity: s.state.feedActivity(), current: s.state.current(),
         cards: [...document.querySelectorAll('.card')].map(c => ({ name: c.dataset.name,
@@ -104,7 +106,7 @@ module.exports = async function sizeFailures({ page, ENGINE, KZ, check, capture 
         entries: s.state.view().map(i => ({ name: s.state.images[i].filename, hash: s.state.images[i].hash,
           size: s.state.cardSize(i), src: s.state.window.getSrc(s.state.feedPositionOf(s.state.images[i].id), s.state.images[i]) })) };
     })()`)));
-    await capture(page, 'size-failure-diagnostic');
+    }, () => capture(page, 'size-failure-diagnostic')]);
     throw error;
   } finally {
     if (downloadDir) fs.rmSync(downloadDir, { recursive: true, force: true });

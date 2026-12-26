@@ -81,7 +81,9 @@ const range = `({top:Number(document.querySelector('.fr-top').textContent),botto
     assert.deepEqual(errors, []);
     console.log('PASS rail-scroll (5 consumer contracts, no page errors)');
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.error('rail diagnostics', await page.evaluate(`(async()=>{const s=${KZ};return{host:s.state.host(),images:s.state.images.length,known:s.state.entriesWithKnownSize().length,current:s.state.current(),activity:s.state.feedActivity(),ticks:document.querySelectorAll('.fr-tick').length,text:document.body.innerText.slice(0,500)}})()`), errors);
+    }]);
     throw error;
   } finally { await page.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});

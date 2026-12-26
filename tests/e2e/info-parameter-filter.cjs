@@ -231,8 +231,11 @@ const graph = (withImage, value = amount) => ({
     assert.deepEqual(errors, []);
     console.log('ok Info filter: exact occurrence, atomic replacement, feed/selection, both branches/layouts, literal CRLF, native edit, URL/Back, hover/focus/keyboard/touch geometry and reference/disclosure');
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.error('fixture diagnostics', await state('({model:s.state.feedFilter(),current:s.state.current(),count:s.state.entriesWithKnownSize().length,late:(()=>{const e=s.state.images.find(e=>e.filename==="info-filter/registry.png");return e&&{name:e.filename,extracted:e.extracted,hasMeta:!!e.meta,hash:e.hash}})(),registry:!!s.state.nodesRegistry.LateFilterFixture})'), errors);
+    }, async () => {
     console.error('engine late registry', (await (await fetch(ENGINE+'/api/nodes')).json()).LateFilterFixture ?? null);
+    }]);
     throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

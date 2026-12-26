@@ -28,7 +28,10 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
   const setup = async (caseName = 'newer') => {
     for (const name of ['object', 'array', 'wrapped', 'nullable', 'unknown', 'connection', 'flag', 'choice']) {
       try { await addParameter(cdp, `92:105.${name}`); }
-      catch (error) { await shot('add-failure'); throw error; }
+      catch (error) {
+        await require('./failure-report.cjs').reportFailure(error, [() => shot('add-failure')]);
+        throw error;
+      }
     }
     await write(row('object') + ' textarea', ' { "kept": 9007199254740993 } ');
     await write(row('array') + ' textarea', '[false, null]');
@@ -44,7 +47,13 @@ module.exports = async ({ cdp, errors, FAKE, E, KZ, write, shot }) => {
     transport = await installRunTransport(cdp, [{ id: 'held', kind: 'target', action: 'hold' }]);
     await cdp.evaluate(`(async()=>{window.__rawRun=${KZ}.handles.invoke('variations.run');return true})()`);
     try { await transport.waitForMatch('held'); }
-    catch (error) { await shot('held-run-failure'); error.message += ' ' + JSON.stringify(await cdp.evaluate('({message:document.querySelector(".vz-messages").textContent,fields:[...document.querySelectorAll(".vz-candidate-row textarea")].map(el=>el.value)})')); throw error; }
+    catch (error) {
+      await require('./failure-report.cjs').reportFailure(error, [
+        () => shot('held-run-failure'),
+        async () => console.error(await cdp.evaluate('({message:document.querySelector(".vz-messages")?.textContent,fields:[...document.querySelectorAll(".vz-candidate-row textarea")].map(el=>el.value)})')),
+      ]);
+      throw error;
+    }
   };
   const release = async () => {
     try {

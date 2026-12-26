@@ -136,7 +136,9 @@ const get = async (base, path) => (await fetch(base + path)).json();
     fs.writeFileSync(D + '/result.json', JSON.stringify({ ...proof, pageErrors: errors }, null, 2));
     console.log(JSON.stringify({ hostCounted: proof.hostCounted, header: proof.header, suggestions: proof.suggestions, blocked: proof.blocked.status, hosts: proof.hosts, pageErrors: errors }));
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.error('run-on state', await c.evaluate(`({count:document.querySelector('.vz-count')?.textContent,message:document.querySelector('.vz-messages')?.textContent,batch:document.querySelector('.vz-batch')?.textContent})`));
-    await shot('run-on-diagnostic'); throw error;
+    }, () => shot('run-on-diagnostic')]);
+    throw error;
   } finally { await c.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

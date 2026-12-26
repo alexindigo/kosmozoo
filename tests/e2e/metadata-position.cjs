@@ -139,12 +139,16 @@ module.exports = async ({ ENGINE, FAKE, check }) => {
           }
         } catch (error) {
           failure = error;
-          const state = await page.evaluate(`(async()=>{const s=${KZ};return{current:s.state.current(),details:document.querySelector('#workspace .info-body')?.innerText}})()`);
-          results.push({ delay, scenario, activeBytes, byteStarts, state, trace, error: String(error) });
+          let state = null;
+          await require('./failure-report.cjs').reportFailure(error, [async () => {
+          state = await page.evaluate(`(async()=>{const s=${KZ};return{current:s.state.current(),details:document.querySelector('#workspace .info-body')?.innerText}})()`);
+          }, async () => {
           if (delay && scenario === 'initial') {
             const shot = await page.send('Page.captureScreenshot', { format: 'png' });
             fs.writeFileSync(workPath('tests/e2e/.shots/metadata-slow-top-failed.png'), Buffer.from(shot.data, 'base64'));
           }
+          }]);
+          results.push({ delay, scenario, activeBytes, byteStarts, state, trace, error: String(error) });
           check(`metadata positions: ${delay ? 'slow' : 'fast'} ${scenario}`, false, `${error.message}; ${JSON.stringify({activeBytes,byteStarts,state})}`);
         } finally {
           await page.close(); page = null;

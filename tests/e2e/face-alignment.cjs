@@ -349,11 +349,12 @@ const fixtures = { a: [[256, 256, 160], [75, 75, 32]], b: [[210, 210, 40], [360,
     fs.writeFileSync(path.join(E, 'consumer-proofs.json'), JSON.stringify({ proofs, requests:await requests(), errors }, null, 2));
     console.log('FACE ALIGNMENT CONSUMER: ALL PASS');
   } catch (error) {
-    await capture('failure').catch(()=>{});
+    await require('./failure-report.cjs').reportFailure(error, [() => capture('failure'), async () => {
     const consumer = await page.evaluate(`(async()=>({alignment:${KZ}.state.diff.alignment,selector:document.querySelector('#diffAlignment')?.value,
       status:document.querySelector('.face-status')?.textContent,pair:${KZ}.state.diffPair(),
       sources:Object.keys(${KZ}.state.hosts),images:[...document.querySelectorAll('#diffStage img')].map(i=>({src:i.src,w:i.naturalWidth,h:i.naturalHeight}))}))()`).catch(()=>null);
     fs.writeFileSync(path.join(E, 'failure.json'), JSON.stringify({ message:String(error.stack), errors, proofs,consumer }, null, 2));
+    }]);
     throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

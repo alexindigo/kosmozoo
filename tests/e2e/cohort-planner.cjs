@@ -125,7 +125,9 @@ const graph = (name, choice) => ({
     fs.writeFileSync(D + '/result.json', JSON.stringify({ problem, first, second, newer, geometry, jobs: finalJobs.length + queuedSetup.length, history: (await request(B, '/api/features/variations/history')).items.length, pageErrors: errors }, null, 2));
     console.log(JSON.stringify({ first, second, newer, jobs: finalJobs.length + queuedSetup.length, pageErrors: errors }));
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.error('cohort state', await c.evaluate(`({count:document.querySelector('.vz-count')?.textContent,message:document.querySelector('.vz-messages')?.textContent,batch:document.querySelector('.vz-batch')?.textContent})`));
-    await shot('cohort-diagnostic'); throw error;
+    }, () => shot('cohort-diagnostic')]);
+    throw error;
   } finally { await c.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

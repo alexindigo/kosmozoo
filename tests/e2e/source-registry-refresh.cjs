@@ -97,11 +97,13 @@ async function run() {
     if (!didRender) {
       try { await page.poll(newCard, 15000); eventual = performance.now() - t; }
       catch (error) {
+        await require('./failure-report.cjs').reportFailure(error, [async () => {
         console.error('feed diagnostics', JSON.stringify({
           cards: await page.evaluate(`[...document.querySelectorAll('.card[data-name]')].map(c=>({name:c.dataset.name,top:c.getBoundingClientRect().top,loaded:c.querySelector('img')?.naturalWidth}))`),
           requests: traffic.requests.slice(-18).map(r => [r.method, r.url.replace(engine, ''), traffic.responses.find(s => s.id === r.id)?.status]),
           assetsContains: JSON.stringify(await request(fake + '/api/assets_plus/output/list')).includes('registry-refresh.png'),
         }));
+        }]);
         throw error;
       }
     }

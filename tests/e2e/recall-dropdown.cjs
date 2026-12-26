@@ -393,6 +393,10 @@ const clone = value => JSON.parse(JSON.stringify(value));
     fs.writeFileSync(E + '/facts.json', JSON.stringify({ facts, visible, geometry, sources, narrow, historyRequests }, null, 1));
     console.log('PASS: option content, keyboard/focus, AX names/roles, whole-row recall, selected caption, fixed error/loading bands, 34 runs, long names, outcomes, 760/1024/1920 geometry');
   } catch (error) {
-    await shot('failure').catch(() => {}); fs.writeFileSync(E + '/failure.json', JSON.stringify({ errors, text: await page.evaluate('document.body.innerText').catch(() => '') })); throw error;
+    await require('./failure-report.cjs').reportFailure(error, [
+      () => shot('failure'),
+      async () => fs.writeFileSync(E + '/failure.json', JSON.stringify({ errors, text: await page.evaluate('document.body.innerText') })),
+    ]);
+    throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

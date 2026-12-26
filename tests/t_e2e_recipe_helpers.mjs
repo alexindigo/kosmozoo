@@ -87,13 +87,29 @@ Deno.test("variation diagnostics record only actual plan/probe replies including
   const error = new Error("catalogue missing");
   const output = [];
   await observer.report(error, line => output.push(line));
-  assertEquals(output.length, 1);
-  assertEquals(output[0].includes('"status":503'), true);
+  assertEquals(output.length, 2);
+  assertEquals(output[0], "Original scenario failure:");
+  assertEquals(output[1].includes('"status":503'), true);
   assertEquals(error.message.includes('"reason":"source unavailable"'), true);
   assertEquals(error.message.includes('"failure":"cancelled"'), true);
   assertEquals(calls.filter(call => call.method === "Network.getResponseBody").length, 2);
   observer.close();
   assertEquals(listeners.size, 0);
+});
+
+Deno.test("variation reply diagnostics preserve a failure when the page is gone", async () => {
+  const cdp = {
+    ws: { addEventListener() {}, removeEventListener() {} },
+    send: async () => ({}),
+    evaluate() { throw Error("page gone"); },
+  };
+  const observer = await observeVariationReplies(cdp);
+  const error = new Error("original"), output = [];
+  await observer.report(error, (...args) => output.push(args));
+  assertEquals(error.message, "original");
+  assertEquals(output[0][1], error);
+  assertEquals(output[1][1].message, "page gone");
+  observer.close();
 });
 
 Deno.test("summary traversal uses native Tab for every enabled intermediate control before Run", async () => {
