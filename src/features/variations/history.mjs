@@ -695,6 +695,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
       const size = 64 * 1024;
       const bytes = store.variationLogEffectSlice(id, index, job === null ? "plan" : `job-${job}`, job === null ? "request" : "result", offset, size + 1);
       if (!bytes?.length) throw reject("history-record", { runId: id, target: { index }, detail: "Target proof page unavailable" }, 410);
+      streams.get(id)?.proofProgress();
       return bytes.length > size ? { bytes: bytes.subarray(0, size), next: offset + size } : { bytes, next: null };
     },
     finish(id, error = null) { return single(`finish-${id}`, async () => {

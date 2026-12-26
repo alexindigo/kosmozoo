@@ -42,6 +42,10 @@ export function makeTargetStream(indices, pool, signal, refused, onDrained, { id
   queueSignal.addEventListener("abort", abort, { once: true });
   updateDeadline();
   return {
+    proofProgress() {
+      clearDeadline();
+      updateDeadline();
+    },
     run(index, work) {
       queueSignal.throwIfAborted();
       if (expiry) throw expiry;

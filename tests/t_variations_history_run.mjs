@@ -12,7 +12,52 @@ import { sha256 } from "../src/cache.mjs";
 import { register as registerVariations } from "../src/features/variations/server.mjs";
 import { makeVariationEditor, validateHistoryOpening } from "../client-solid/features/variations/editor.js";
 import { Database } from "@db/sqlite";
+import { makeTargetStream } from "../src/features/variations/target-stream.mjs";
+import { makeTargetPool } from "../src/features/variations/target-pool.mjs";
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+
+function admissionClock(idleMs) {
+  const set = globalThis.setTimeout, clear = globalThis.clearTimeout, timers = new Map();
+  let now = 0, serial = 0;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== idleMs) return set(callback, delay, ...args);
+    const id = --serial;
+    timers.set(id, { at: now + delay, callback: () => callback(...args) });
+    return id;
+  };
+  globalThis.clearTimeout = id => {
+    if (!timers.delete(id)) clear(id);
+  };
+  return {
+    advance(ms) {
+      now += ms;
+      for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.callback(); }
+    },
+    restore() { globalThis.setTimeout = set; globalThis.clearTimeout = clear; },
+  };
+}
+
+Deno.test("target stream: proof progress renews the unchanged idle window without reviving expired admission", async () => {
+  const clock = admissionClock(60_000), expired = [], drained = [];
+  const stream = makeTargetStream([0, 1, 2], makeTargetPool(), null, () => new Error("refused"),
+    error => drained.push(error), { idleMs: 60_000, onExpire: (_next, remaining) => {
+      expired.push(remaining); return new Error("expired");
+    } });
+  try {
+    await stream.run(0, () => "first");
+    clock.advance(59_999);
+    stream.proofProgress();
+    clock.advance(59_999);
+    assertEquals(expired, []);
+    assertEquals(await stream.run(1, () => "second"), "second");
+    clock.advance(60_000);
+    assertEquals(expired, [[2]], "abandoned work expires after the same idle interval");
+    assertEquals(drained.length, 1);
+    stream.proofProgress();
+    clock.advance(60_000);
+    assertEquals(expired, [[2]], "progress cannot revive an expired stream");
+  } finally { await stream.drain(); clock.restore(); }
+});
 
 Deno.test("history list projects only captured destination names, including old pages without live sources", async () => {
   const dir = await Deno.makeTempDir({ prefix: "kz-history-sources-" });
@@ -1018,6 +1063,31 @@ Deno.test("history HTTP: immutable raw capture/archive barrier, engine plan and 
       }
     };
     try {
+      await t.step("valid proof pages renew admission; rejected pages and abandoned verification do not", async () => {
+        const clock = admissionClock(200);
+        try {
+          const a = await start([nextTarget, nextTarget, nextTarget]), first = await sendHttp(a, 0);
+          assertEquals(first.status, 200);
+          const proof = query => call("GET", `/history/${a.id}/targets/0/proof?${new URLSearchParams({
+            manifestDigest: a.prepared.manifestDigest, handle: first.data.proofHandle, ...query,
+          })}`);
+          for (const query of [{}, { job: 0 }, {}]) {
+            clock.advance(199);
+            assertEquals((await proof(query)).status, 200);
+          }
+          assertEquals((await sendHttp(a, 1)).status, 200, "next target still admits beyond the original deadline");
+          clock.advance(199);
+          assertEquals((await proof({ handle: "invalid" })).status, 400);
+          assertEquals((await proof({ handle: crypto.randomUUID() })).status, 409);
+          assertEquals((await proof({ manifestDigest: "0".repeat(64) })).status, 409);
+          assertEquals((await proof({ offset: 1_000_000 })).status, 410);
+          clock.advance(1);
+          timeoutEffects(a, [2]);
+          assertEquals((await sendHttp(a, 2)).status, 409, "invalid reads do not extend admission");
+          assertEquals((await proof({})).status, 200, "expired runs retain readable proofs");
+          assertEquals((await sendHttp(a, 2)).status, 409, "late proof cannot revive admission");
+        } finally { clock.restore(); }
+      });
       await t.step("prepared Run expires durably without a browser request or finish", async () => {
         const a = await start([nextTarget, nextTarget]), before = jobs.length;
         const detail = await waitForOutcome(a.id, "rejected");
