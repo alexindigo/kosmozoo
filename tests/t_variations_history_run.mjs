@@ -591,6 +591,13 @@ Deno.test("recall: converted snapshot fallback is digest checked and cannot supp
     assertEquals(finished.status, 200, mode);
     assertEquals(finished.data.effects.sent, 0, mode);
     assertEquals(finished.data.leftovers.map(target => target.index), [0], mode);
+    const independent = "Another target's response was lost";
+    const aggregate = `${finished.data.leftovers[0].problem.message}\n${independent}`;
+    const updated = await call("POST", `/history/${prepared.id}/finish`, { error: aggregate });
+    assertEquals(updated.data.error, independent);
+    const detail = await call("GET", `/history/${prepared.id}`);
+    assertEquals(detail.data.summary.error, independent);
+    assert(detail.data.summary.problems.some(problem => problem.message.includes(independent)));
   }
   assertEquals(f.jobs.length, 0);
 }));

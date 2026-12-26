@@ -18,7 +18,8 @@ import { VARIATION_TARGET_SLOTS } from "./limits.mjs";
 import { inspectSource, projectInspection, missingRecallDeclaration, projectLocalRecall } from "./inspection.mjs";
 import { inspectDestination, inspectDestinationGraph } from "./destination.mjs";
 import { readImage } from "./folder-images.mjs";
-import { problemFrom, variationProblem, problemError } from "./problems.mjs";
+import { problemFrom, variationProblem, problemError, remainingRunError } from "./problems.mjs";
+export { remainingRunError } from "./problems.mjs";
 import { inputScalingClasses, inputScalingEnabled } from "./graph-edits.mjs";
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -268,7 +269,7 @@ export function makeVariationHistory(app, { pexels, executeTarget, streamIdleMs 
       index, problem: problemFrom(data(problem_json), { phase: "saved Run", target: { index, name, source } }),
     }));
     const problems = leftovers.map(target => target.problem), submitted = effects.confirmed + effects.partial;
-    const failure = typeof error === "string" && !problems.some(problem => error.includes(problem.message)) ? error : null;
+    const failure = remainingRunError(error, problems);
     if (failure) problems.push(problemFrom(new Error(failure), { phase: "saved Run" }));
     const outcome = dispositions.uncertain || effects.unknown ? "uncertain"
       : dispositions.active ? "preparing"

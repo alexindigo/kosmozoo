@@ -481,6 +481,17 @@ export function problemFrom(error, context = {}) {
     detail: error?.detail ?? error?.message ?? error?.error ?? String(error ?? "Unknown failure") });
 }
 export const problemError = problem => Object.assign(new Error(problem.message), { problem, code: problem.code });
+
+// Both saved projection and its reader remove only complete represented causes.
+// Recognize the old summary envelope, never infer coverage from a substring.
+export function remainingRunError(error, problems) {
+  if (typeof error !== "string") return null;
+  const represented = new Set(problems.map(problem => problem.message));
+  const legacy = /^Captured Run result: \d+ jobs confirmed\. ([\s\S]*) Keep editing and inspect saved effects\.$/.exec(error);
+  const detail = legacy ? legacy[1] : error;
+  if (represented.has(detail)) return null;
+  return [...new Set(detail.split("\n").filter(line => line && !represented.has(line)))].join("\n") || null;
+}
 export function backendDetails(result) {
   const describe = issue => typeof issue === "string" ? issue : [issue?.message, issue?.details].filter(Boolean).join(": ") || JSON.stringify(issue);
   const nodes = Object.entries(result.nodeErrors ?? result.failure?.nodeErrors ?? {}).map(([id, detail]) => `${id}: ${(detail.errors ?? [detail]).map(describe).join("; ")}`);

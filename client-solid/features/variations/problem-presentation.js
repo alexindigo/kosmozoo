@@ -1,6 +1,6 @@
 // One readonly projection for summaries, targets, parameters and saved evidence.
 // Producers retain scoped problems; views render these records, not catch strings.
-import { isVariationProblem, problemFrom, problemText, problemTextWithin, variationProblem, backendProblem } from "/shared/features/variations/problems.mjs";
+import { isVariationProblem, problemFrom, problemText, problemTextWithin, variationProblem, backendProblem, remainingRunError } from "/shared/features/variations/problems.mjs";
 import { historyOption, historyFull } from "./history-presentation.js";
 import { INPUT_SCALING_LABELS, inputScalingSkipLabel } from "./input-scaling.js";
 // The one summary precedence: blocking problems and conflicts, then zero-work and
@@ -72,9 +72,9 @@ export function historyPresentation(entry, context) {
   const recorded = summary.problems ?? (summary.leftovers ?? []).map(leftover => leftover.problem);
   // Older saved records may already contain the aggregate that the engine no
   // longer writes. Prefer its structured causes without rewriting the archive.
-  const coveredError = summary.error && recorded.some(problem => problem.detail !== summary.error && summary.error.includes(problem.message));
-  const issues = recorded.filter(problem => !coveredError || problem.detail !== summary.error);
-  if (summary.error && !coveredError && !issues.some(problem => problem.message?.includes(summary.error))) issues.push(problemFrom(new Error(summary.error), { phase: "saved Run" }));
+  const failure = remainingRunError(summary.error, recorded.filter(problem => problem.detail !== summary.error));
+  const issues = recorded.filter(problem => problem.detail !== summary.error || failure === summary.error);
+  if (failure && !issues.some(problem => problem.message === failure || problem.detail === failure)) issues.push(problemFrom(new Error(failure), { phase: "saved Run" }));
   return { option: historyOption(entry, context), full: historyFull(entry), counts: effects ? Object.entries({ queued: effects.confirmed, partial: effects.partial, unconfirmed: effects.unknown, unsent: effects.unsent, sent: effects.sent })
       .filter(([, count]) => count > 0).map(([label, count]) => `${count} ${label}`).join(", ") || "No jobs queued." : "Confirmed effect counts unavailable for this saved Run.",
     state: `Archive: ${entry.captureState ?? "unknown"}; Run: ${entry.outcome ?? "unknown"}; ${(summary.leftovers ?? []).length} ${(summary.leftovers ?? []).length === 1 ? "image" : "images"} left.`,
