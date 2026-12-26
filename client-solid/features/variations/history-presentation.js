@@ -54,6 +54,8 @@ export function historyFull(entry) {
     datetime: datetime(entry.createdAt) };
 }
 export function fitHistoryChanges(width, minimums, moreWidth, gap = 12) {
+  const completeWidth = minimums.reduce((sum, value) => sum + value, 0) + Math.max(0, minimums.length - 1) * gap;
+  if (completeWidth <= width) return minimums.length;
   let used = 0;
   for (let i = 0; i < minimums.length; i++) {
     used += minimums[i] + (i ? gap : 0);

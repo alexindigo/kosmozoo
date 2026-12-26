@@ -56,6 +56,9 @@ Deno.test("duplicate field names gain node identity; other labels remain short",
   assertEquals(changes[3].label, "CLIPTextEncode #7 text");
 });
 Deno.test("history fit reserves whole labels and overflow count; navigation has one active option", () => {
+  assertEquals(fitHistoryChanges(130, [80, 30], 45), 2);
+  assertEquals(fitHistoryChanges(122, [80, 30], 45), 2);
+  assertEquals(fitHistoryChanges(121, [80, 30], 45), 0);
   assertEquals(fitHistoryChanges(180, [65, 65, 65], 50), 1);
   assertEquals(fitHistoryChanges(300, [65, 65, 65], 50), 3);
   assertEquals(historyKey("ArrowDown", 0, 3), { active: 1 });
