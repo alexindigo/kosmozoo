@@ -457,7 +457,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   };
 
   const planInput = () => {
-    const snapshot = captureRows(), encoded = encodeHistoryRecipe(snapshot, previewId), bindings = new Map(), rows = new Map();
+    const snapshot = captureRows(), encoded = encodeHistoryRecipe(snapshot, previewId, anchorTarget.origin), bindings = new Map(), rows = new Map();
     for (const [id, entry] of Object.entries(snapshot.images)) if (entry.values.enabled) {
       rows.set(id, entry.values.items.map((item, index) => {
         if (item.kind === "target") return "target";
@@ -1100,7 +1100,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       if (destinationPending) { publish({ text: `Still checking ${destination.source}; nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (services.plan ? !canRun() : unresolvedConflicts()) { publish({ text: `${services.plan ? withCohort({}).message || "No image has work to submit." : conflictMessage(unresolvedConflicts())} Nothing was sent.`, ok: false, state: "invalid" }); return { status: "invalid" }; }
       invalidateClose();
-      const ticket = Object.freeze({ runId: createRunId(), editRevision: recipe.revision(), closeGeneration, snapshot: freeze(captureRows()), targets: selectedTargets, cohortMode: batch ? "bulk" : "single", destination, inputScaling });
+      const ticket = Object.freeze({ runId: createRunId(), editRevision: recipe.revision(), closeGeneration, snapshot: freeze(captureRows()), targets: selectedTargets, referenceOrigin: anchorTarget.origin, cohortMode: batch ? "bulk" : "single", destination, inputScaling });
       const contexts = new Map([...catalogues].map(([id, catalogue]) => [id, catalogue.context]));
       const checkRun = target => check(ticket, { ...target, ...(ticket.destination ? { origin: ticket.destination, host: ticket.destination.source } : {}) });
       const stopIssuing = () => !owns(ticket) || cancelled || (ticket.destination

@@ -51,7 +51,7 @@ export function compactHistoryMetadata(domain, metadata) {
   return compact;
 }
 
-export function encodeHistoryRecipe(snapshot, runId) {
+export function encodeHistoryRecipe(snapshot, runId, referenceOrigin = null) {
   if (!historyId(runId)) throw problemError(variationProblem("history-id", { runId, operation: "encode" }));
   dataTree(snapshot);
   ownRecord(snapshot, Object.keys(RECIPE_FIELDS));
@@ -62,9 +62,10 @@ export function encodeHistoryRecipe(snapshot, runId) {
       ownRecord(item, ["kind", "name", "file", "path", "value", "runId", "resourceId", "hash", "sourceKind", "root", "leaseId", "source", "origin", "service", "photo", "url"]);
       if (item.kind === "target") return { kind: "target" };
       const id = `image-${resources.length}`, reference = item.kind === "input" ? resourceReference(item.name) : item.kind === "reference" ? resourceReference(item.value) : null;
+      const origin = item.origin ?? referenceOrigin;
       const descriptor = { id, kind: item.kind, name: reference?.name ?? item.name,
          ...(reference ? { root: reference.root, value: item.kind === "input" ? item.name : item.value } : {}),
-         ...(reference && item.origin ? { source: item.source, origin: cloneJsonValue(item.origin) } : {}),
+         ...(reference && origin ? { source: origin.source, origin: cloneJsonValue(origin) } : {}),
          ...(item.kind === "pexels" ? { service: item.service, photo: item.photo, url: item.url } : {}),
         ...(item.kind === "server-path" ? { path: item.path } : {}),
         ...(item.kind === "archive" ? { runId: item.runId, resourceId: item.resourceId, leaseId: item.leaseId ?? null, hash: item.hash ?? null, sourceKind: item.sourceKind } : {}) };

@@ -213,7 +213,7 @@ export function makeHistoryClient({ api, changed = () => {}, notifyProblem = () 
     async capture(ticket, contexts, check) {
       // Observe existing release settlements without making them Run work.
       if (alive && pendingRelease.size) void retryCleanup();
-      const encoded = encodeHistoryRecipe(ticket.snapshot, ticket.runId);
+      const encoded = encodeHistoryRecipe(ticket.snapshot, ticket.runId, ticket.referenceOrigin);
       const targets = ticket.targets.map(target => ({ id: target.id, host: target.host, filename: target.filename, origin: target.origin,
         ...(contexts.get(target.id) ?? target.context ? { context: contexts.get(target.id) ?? target.context } : {}),
         ...(target.historyRef ? { historyRef: target.historyRef } : {}) }));
