@@ -6,6 +6,7 @@
 // browser on a 6 MB/s link (a Wi-Fi LAN). In every scenario the selected top
 // entry's own graph fields must render in Details within 2 s of selecting it.
 const { CDP, sleep, collectPageErrors } = require('./cdp.cjs');
+const { navigateWithSlowData } = require('./scale-navigation.cjs');
 const fs = require('node:fs');
 const { workPath } = require('./paths.cjs');
 const ENGINE = process.env.E2E_ENGINE;
@@ -34,7 +35,6 @@ const arrive = source => json(`${SOURCES[source]}/__test/arrive`, { method: 'POS
   const page = await CDP.launch(9347, { windowSize: '1600,1100' });
   const errors = await collectPageErrors(page);
   await page.send('Network.enable');
-  await page.send('Network.emulateNetworkConditions', { offline: false, latency: 3, downloadThroughput: THROUGHPUT, uploadThroughput: THROUGHPUT / 2 });
   const ready = source => `(async()=>{const s=${KZ};return s.state.host()===${JSON.stringify(source)}&&s.state.view().length>0&&!s.state.inventory?.loading})()`;
   const selectTop = `(async()=>{const s=${KZ},v=s.state.view(),f=s.state.images[v[0]].filename;
     s.handles.invoke('entry.select',{source:s.state.host(),file:f});return f})()`;
@@ -62,7 +62,7 @@ const arrive = source => json(`${SOURCES[source]}/__test/arrive`, { method: 'POS
     // 1. Load: the newest output arrived just before; it is not ingested yet.
     let arrival = await arrive('comfyui');
     await scenario('initial load (top not yet ingested)', async () => {
-      await page.goto(`${ENGINE}/#comfyui`);
+      await navigateWithSlowData(page, `${ENGINE}/#comfyui`, THROUGHPUT);
       await page.poll(`(async()=>{try{${KZ}.actions.ui.setWorkspace('details');return true}catch{return false}})()`, 20000);
       await page.poll(ready('comfyui'), 90000);
       return page.evaluate(selectTop);
