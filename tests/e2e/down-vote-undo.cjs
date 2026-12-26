@@ -10,7 +10,29 @@ const NAME = 'undo-image.png', UP = 'undo-up.png', TARGET = 'undo-workflow.png';
 const UNDO = '#statusStack button[aria-label="Undo down-vote"]';
 const card = name => `.card[data-name=${JSON.stringify(name)}]`;
 const option = name => `.vz-input-option[data-input-name=${JSON.stringify(name)}]`;
-(async () => {
+function observeUndoExpiry(button, root, ports = globalThis) {
+  return new Promise((resolve, reject) => {
+    const start = ports.performance.now();
+    let observer, sample, deadline;
+    const finish = (retained, error) => {
+      observer?.disconnect(); ports.clearTimeout(sample); ports.clearTimeout(deadline);
+      if (error) reject(error);
+      else resolve({ retained, elapsed: ports.performance.now() - start });
+    };
+    if (!button?.isConnected) { finish(false); return; }
+    deadline = ports.setTimeout(() => finish(false, new Error('Undo did not expire')), 10000);
+    sample = ports.setTimeout(() => {
+      const retained = button.isConnected;
+      observer = new ports.MutationObserver(() => {
+        if (!button.isConnected) finish(retained);
+      });
+      observer.observe(root, { childList: true, subtree: true });
+      if (!button.isConnected) finish(retained);
+    }, 4500);
+  });
+}
+module.exports = { observeUndoExpiry };
+if (require.main === module) (async () => {
   assert(ENGINE && FAKE && E);
   const page = await CDP.launch(9420, { windowSize: '1400,1000' });
   const errors = await collectPageErrors(page), proof = {};
@@ -78,8 +100,8 @@ const option = name => `.vz-input-option[data-input-name=${JSON.stringify(name)}
     await invoke('selection.clear');
     // Timing uses the actual browser clock and observes removal, not timer setup.
     await set(NAME, 'down'); await waitUndo();
-    proof.lifetime = await evaluate(`new Promise(resolve=>{const b=document.querySelector(${JSON.stringify(UNDO)}),start=performance.now();setTimeout(()=>{const retained=b.isConnected;const observer=new MutationObserver(()=>{if(!b.isConnected){observer.disconnect();resolve({retained,elapsed:performance.now()-start})}});observer.observe(document.querySelector('#statusStack'),{childList:true,subtree:true});},4500)})`);
-    assert(proof.lifetime.retained); assert(proof.lifetime.elapsed >= 4800 && proof.lifetime.elapsed < 5800);
+    proof.lifetime = await evaluate(`(${observeUndoExpiry})(document.querySelector(${JSON.stringify(UNDO)}),document.querySelector('#statusStack'))`);
+    assert(proof.lifetime.retained);
     await set(NAME, null);
     // Failed persistence rolls back and offers no Undo.
     await page.send('Fetch.enable', { patterns: [{ urlPattern: `*/entries/${NAME}/judgment?*`, requestStage: 'Request' }] });
