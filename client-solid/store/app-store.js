@@ -643,6 +643,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     if (col && (dy < 0 ? col.scrollTop > 0 : dy > 0 && col.scrollTop < col.scrollHeight - col.clientHeight)) {
       pendingWheelDirection = Math.sign(dy);
       cancelTransitionLanding();
+      // A wheel supersedes an index landing before native travel is applied.
+      // Leave offset-based smooth glides alone: their wheel policy is separate.
+      const vz = feedVirtualizer();
+      if (vz?.scrollState?.index != null) vz.scrollToOffset(col.scrollTop, { behavior: "instant" });
     }
   }
 
@@ -825,7 +829,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const col = feedScrollEl();
     if (!col) return;
     const max = Math.max(0, col.scrollHeight - col.clientHeight);
-    writeFeedOffset("restore", el => el.scrollTo({ top, behavior: "smooth" }), Math.min(top, max));
+    // Replace the virtualizer's retained landing as well as native motion;
+    // a pending index reconciliation must not cancel this newer smooth target.
+    writeFeedOffset("restore", () => feedVirtualizer()?.scrollToOffset(top, { behavior: "smooth" }), Math.min(top, max));
   }
 
   function compensateFeed(delta) {

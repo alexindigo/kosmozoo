@@ -8,6 +8,7 @@ import { parseUrl, feedUrl, diffUrl } from "../client/js/route-parse.mjs";
 import { clientInventory } from "./helpers/client-inventory.mjs";
 import { sourceCollections } from "./helpers/source-stream.mjs";
 import { isEntryName } from "../src/entry-path.mjs";
+import { Virtualizer } from "../client/vendor/tanstack/virtual-core.mjs";
 
 function storage(initial = {}) {
   const values = new Map(Object.entries(initial));
@@ -655,6 +656,69 @@ Deno.test("rail ownership: obsolete callback cannot commit or cancel a newer scr
       const disposed = store.state.current();old();assertEquals(store.state.current(), disposed);
       assertEquals(store.state.feedActivity(), "settled");
     } finally { globalThis.setTimeout = realTimeout; }
+  });
+});
+
+Deno.test("feed back to top replaces a pending index landing before reconciliation", async () => {
+  await withBrowse(async ({ store }) => {
+    let smoothTarget = null, landing = 800;
+    const col = { scrollTop: 0, clientHeight: 100, scrollHeight: 1000,
+      scrollTo({ top, behavior }) {
+        smoothTarget = behavior === "smooth" ? top : null;
+        if (behavior !== "smooth") this.scrollTop = top;
+      } };
+    const virtualizer = new Virtualizer({ count: 4, estimateSize: () => 100,
+      getScrollElement: () => col,
+      scrollToFn: (top, options) => col.scrollTo({ top, behavior: options.behavior }),
+    });
+    virtualizer.scrollElement = col;
+    virtualizer.targetWindow = { requestAnimationFrame: () => 1 };
+    virtualizer.getScrollOffset = () => col.scrollTop;
+    virtualizer.getSize = () => col.clientHeight;
+    virtualizer.getMaxScrollOffset = () => col.scrollHeight - col.clientHeight;
+    virtualizer.getOffsetForIndex = () => [landing, "center"];
+    virtualizer.getVirtualItems = () => [];
+    store.actions.feed.register({ scrollEl: col, virtualizer });
+    store.actions.feed.restoreToIndex(0);
+    assertEquals(col.scrollTop, 800);
+    store.actions.feed.scrollTop();
+    assertEquals(smoothTarget, 0, "back to top remains native smooth motion");
+    landing = 832; // the mounted geometry settles before the next frame
+    virtualizer.reconcileScroll();
+    if (smoothTarget !== null) col.scrollTop = smoothTarget;
+    assertEquals(col.scrollTop, 0, "late reconciliation cannot reinstate the index landing");
+  });
+});
+
+Deno.test("feed wheel retires an index landing without cancelling an existing smooth glide", async () => {
+  await withBrowse(async ({ store }) => {
+    let smoothTarget = null, landing = 800;
+    const col = { scrollTop: 0, clientHeight: 100, scrollHeight: 1000,
+      scrollTo({ top, behavior }) {
+        smoothTarget = behavior === "smooth" ? top : null;
+        if (behavior !== "smooth") this.scrollTop = top;
+      } };
+    const virtualizer = new Virtualizer({ count: 4, estimateSize: () => 100,
+      getScrollElement: () => col,
+      scrollToFn: (top, options) => col.scrollTo({ top, behavior: options.behavior }),
+    });
+    virtualizer.scrollElement = col;
+    virtualizer.targetWindow = { requestAnimationFrame: () => 1 };
+    virtualizer.getScrollOffset = () => col.scrollTop;
+    virtualizer.getSize = () => col.clientHeight;
+    virtualizer.getMaxScrollOffset = () => col.scrollHeight - col.clientHeight;
+    virtualizer.getOffsetForIndex = () => [landing, "center"];
+    virtualizer.getVirtualItems = () => [];
+    store.actions.feed.register({ scrollEl: col, virtualizer });
+    store.actions.feed.restoreToIndex(0);
+    store.actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: -200 });
+    col.scrollTop -= 200; // the browser applies the accepted wheel after its handler
+    landing = 832;
+    virtualizer.reconcileScroll();
+    assertEquals(col.scrollTop, 600, "a retained index cannot pull accepted wheel travel back");
+    virtualizer.scrollToOffset(0, { behavior: "smooth" });
+    store.actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: -200 });
+    assertEquals(smoothTarget, 0, "the separate wheel-during-glide behavior remains unchanged");
   });
 });
 

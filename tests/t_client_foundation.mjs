@@ -553,6 +553,7 @@ Deno.test("feed: compensation re-bases the gesture origin, so a landing is never
       scrollEl: col,
       virtualizer: {
         scrollToIndex() {},
+        scrollToOffset(top, options) { col.scrollTo({ top, ...options }); },
         getVirtualItems: () => store.state.images.map((im, index) => ({
           key: im.id, index, start: index * 100, end: (index + 1) * 100,
         })),
