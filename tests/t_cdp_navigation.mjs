@@ -117,14 +117,14 @@ for (const message of ["Promise was collected", "Execution context was destroyed
       { method: "Runtime.evaluate", result: { result: { value: false } } },
       { method: "Runtime.evaluate", result: { result: { value: "ready" } } },
     ]);
-    assertEquals(await script.page.poll("window.ready", 10000, 0), "ready");
+    assertEquals(await script.page.poll("window.ready", 10000, 0, { firstLoad: "counts" }), "ready");
     script.verify();
   });
 }
 
 Deno.test("CDP poll does not retry ordinary evaluation errors", async () => {
   const script = scriptedPage([{ method: "Runtime.evaluate", error: "unexpected failure" }]);
-  await assertRejects(() => script.page.poll("window.ready"), Error, "unexpected failure");
+  await assertRejects(() => script.page.poll("window.ready", 10000, 50, { firstLoad: "counts" }), Error, "unexpected failure");
   script.verify();
 });
 
@@ -132,7 +132,7 @@ Deno.test("CDP poll retains its deadline and cause when every promise is collect
   const page = Object.create(CDP.prototype);
   let calls = 0;
   page.send = async () => { calls++; throw new Error("Promise was collected"); };
-  const error = await assertRejects(() => page.poll("window.ready", 0, 1), Error, "poll timeout");
+  const error = await assertRejects(() => page.poll("window.ready", 0, 1, { firstLoad: "counts" }), Error, "poll timeout");
   assertEquals(error.message.includes("window.ready"), true);
   assertEquals(error.cause?.message.includes("Promise was collected"), true);
   assertEquals(calls > 0, true);

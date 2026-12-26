@@ -59,7 +59,7 @@ async function preload(cdp, check) {
   const held = await holdNativeEntryReplies(cdp, ENGINE);
   try {
     await cdp.clickAt('.vz-input-trigger');
-    await cdp.poll("document.querySelectorAll('.vz-input-option').length>0");
+    await cdp.poll("document.querySelectorAll('.vz-input-option').length>0", 10000, 50, { firstLoad: "counts" });
     let holdTimeout;
     try {
       await Promise.race([held.ready, new Promise((_, reject) => {

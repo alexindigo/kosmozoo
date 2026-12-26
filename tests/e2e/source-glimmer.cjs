@@ -4,7 +4,7 @@ require('./loading-harness.cjs').run(async ({ page, release, waitHeld, shot, ENG
   const chrome = () => page.evaluate(`['#chrome','#feedRail'].map(s=>{const r=document.querySelector(s).getBoundingClientRect();return [r.x,r.y,r.width,r.height]})`);
   await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/collections/fake/entries?inventory=1*' }] });
   await page.goto(ENGINE + '/#fake');
-  await page.poll(`!!document.querySelector('#chrome') && !document.querySelector('#bootSplash')`);
+  await page.poll(`!!document.querySelector('#chrome') && !document.querySelector('#bootSplash')`, 10000, 50, { firstLoad: "counts" });
   assert(await page.evaluate(`!!document.querySelector('.feed-glimmer')`), 'initial source glimmer after boot');
   await release(); await page.send('Fetch.disable');
   await page.poll(`document.querySelectorAll('#grid .card').length>0`, 20000);

@@ -11,6 +11,133 @@ const fs = require("node:fs");
 const nodePath = require("node:path");
 const { temporaryPath } = require("./paths.cjs");
 
+function readProcessorCounters(read = () => fs.readFileSync("/proc/stat", "utf8")) {
+  try {
+    const line = read().split("\n").find(line => /^cpu\s/.test(line));
+    const values = line?.trim().split(/\s+/).slice(1).map(Number);
+    if (!values || values.length < 8 || values.some(value => !Number.isFinite(value) || value < 0)) return null;
+    return [values[0], values[1], values[2], values[5], values[6], values[7]];
+  } catch { return null; } // Other systems have no /proc/stat: ordinary wall time.
+}
+
+function processorShare(previous, current) {
+  if (!previous || !current) return 1;
+  const delta = current.map((value, index) => value - previous[index]);
+  if (delta.some(value => value < 0)) return 1; // Reset: establish a fresh baseline.
+  const busy = delta.slice(0, 5).reduce((sum, value) => sum + value, 0);
+  const steal = delta[5];
+  return steal ? Math.max(1 / 6, busy / (busy + steal)) : 1;
+}
+
+// Time denied by the hypervisor is not waiting time. Sample requested CPU
+// (user + nice + system + irq + softirq + steal), excluding idle/iowait.
+// Reuse the last measured share between samples, at most one read per second.
+// Each observation advances monotonically by wall delta * share; the 1/6
+// floor bounds hangs to six times their limit. Missing/reset counters use 1.
+function processorClock(now = Date.now, read = () => fs.readFileSync("/proc/stat", "utf8")) {
+  let last = now(), sampled = last, elapsed = 0, share = 1;
+  let counters = readProcessorCounters(read);
+  return {
+    now() {
+      const time = now();
+      if (time - sampled >= 1000) {
+        const next = readProcessorCounters(read);
+        share = processorShare(counters, next);
+        counters = next;
+        sampled = time;
+      }
+      elapsed += Math.max(0, time - last) * share;
+      last = time;
+      return elapsed;
+    },
+    diagnostic() { return share < 0.9 ? ` (processor share ${share.toFixed(3)})` : ""; },
+  };
+}
+
+// Test-driver state only. Each document owns its probe and settled latch.
+function firstLoadProbe(doc = document, timing = performance,
+  loadStore = async () => {
+    const [, store, solid] = await Promise.all([
+      import("/main.js"), import("/store/instance.js"), import("/vendor/solid/solid.mjs"),
+    ]);
+    return { ...store, createRoot: solid.createRoot, createEffect: solid.createEffect };
+  }) {
+  const key = "__kosmozooTestFirstLoad";
+  const documentId = timing.timeOrigin;
+  if (!doc.querySelector('#app') ||
+      !doc.querySelector('script[type="module"][src="/main.js"]')) return { pending: false, documentId };
+  let probe = doc[key];
+  function settled(state) {
+    const inventory = state.inventory;
+    return state.noSources() || (state.host() && !inventory.loading) ||
+      inventory.coverage !== null ||
+      state.chips.some(chip => chip.kind === "error" && /^load failed:/.test(chip.msg));
+  }
+  if (!probe) {
+    probe = doc[key] = { stage: "modules", store: null, settled: false, failed: false };
+    // Do not await modules inside an observation: the progress guard owns them.
+    loadStore().then(
+      module => {
+        probe.store = module.appStore;
+        // Latch acceptance even between polls (or during an intentional hold
+        // observed with firstLoad: "counts"). Retire the observer once settled.
+        if (module.createRoot) module.createRoot(dispose => module.createEffect(() => {
+          if (settled(probe.store.state)) { probe.settled = true; dispose(); }
+        }));
+      },
+      () => { probe.failed = true; },
+    );
+  }
+  if (probe.failed || probe.settled) return { pending: false, documentId };
+  const state = probe.store?.state;
+  if (state) {
+    const inventory = state.inventory;
+    if (settled(state)) {
+      probe.settled = true;
+      return { pending: false, documentId };
+    }
+    probe.stage = inventory.loading ? "list pending" :
+      doc.querySelector("#chrome") ? "first request" : "rendering";
+  }
+  const resources = timing.getEntriesByType("resource").filter(entry =>
+    /\/(?:store\/|main\.js|api\/(?:collections$|settings|nodes|prefetch)|entries\?inventory=1)/.test(entry.name));
+  return { pending: true, documentId, stage: probe.stage, progress: `${probe.stage}:${resources.length}` };
+}
+
+// A separate guard owns startup. The caller's original limit is unchanged.
+function firstLoadClock(now) {
+  let started = now, progressed = now, progress, pending = false, deadlineStart = now, documentId;
+  return {
+    observe(snapshot, time) {
+      if (snapshot.documentId !== documentId) {
+        const changed = documentId !== undefined;
+        documentId = snapshot.documentId;
+        if (changed) {
+          started = progressed = deadlineStart = time;
+          pending = false;
+          progress = undefined;
+        }
+      }
+      if (snapshot.pending) {
+        if (!pending) started = progressed = time;
+        if (snapshot.progress !== progress) progressed = time;
+        pending = true;
+        progress = snapshot.progress;
+        // An in-flight inventory has no intermediate browser-visible progress.
+        // Its owner supplies the request deadline; retain only our outer guard.
+        if (time - started >= 300000 || (snapshot.stage !== "list pending" && time - progressed >= 60000)) {
+          return `first load ${time - started >= 300000 ? "exceeded 5 minutes" : "stalled for 60s"} (${snapshot.stage})`;
+        }
+      } else {
+        if (pending) deadlineStart = time;
+        pending = false;
+      }
+      return null;
+    },
+    expired(time, limit) { return !pending && time - deadlineStart > limit; },
+  };
+}
+
 // the browser comes from the Playwright image — its build dir is DISCOVERED
 // from the image's own /ms-playwright content, never hand-synced with the
 // image tag in run.sh (I5)
@@ -238,7 +365,8 @@ class CDP {
   }
 
   async waitForDocument(matchesFrame, timeoutMessage) {
-    const deadline = Date.now() + 20000;
+    const clock = processorClock(this.pollNow, this.pollReadStat);
+    const pause = this.pollSleep ?? sleep;
     for (;;) {
       const frame = matchesFrame ? (await this.send("Page.getFrameTree")).frameTree.frame : null;
       if (!matchesFrame || matchesFrame(frame)) {
@@ -247,8 +375,8 @@ class CDP {
           if (!transientEvaluationError(error)) throw error;
         }
       }
-      if (Date.now() >= deadline) throw new Error(timeoutMessage);
-      await sleep(50);
+      if (clock.now() >= 20000) throw new Error(timeoutMessage + clock.diagnostic());
+      await pause(50);
     }
   }
 
@@ -259,11 +387,25 @@ class CDP {
 
   // Bounded polling — a condition that can't become true fails with a
   // timeout instead of freezing the page with an infinite rAF loop.
-  async poll(expression, timeoutMs = 10000, intervalMs = 50) {
-    const t0 = Date.now();
-    let lastError;
+  async poll(expression, timeoutMs = 10000, intervalMs = 50, { firstLoad = "waits" } = {}) {
+    const processor = processorClock(this.pollNow, this.pollReadStat);
+    const now = () => processor.now();
+    const pause = this.pollSleep ?? sleep;
+    const clock = firstLoadClock(now());
+    let lastError, snapshot = { pending: false };
     for (;;) {
       try {
+        snapshot = firstLoad === "counts" ? { pending: false } :
+          await this.evaluate(`(${firstLoadProbe.toString()})()`);
+        const failure = clock.observe(snapshot, now());
+        if (failure) throw new Error(`${failure}${processor.diagnostic()}: ${expression}`);
+        // Imports in predicates must not hide stalled module loading behind
+        // Runtime.awaitPromise. Once modules exist, keep checking the original
+        // predicate even while the list is pending; only its clock is paused.
+        if (snapshot.pending && snapshot.stage === "modules") {
+          await pause(intervalMs);
+          continue;
+        }
         const v = await this.evaluate(expression);
         if (v) return v;
       } catch (error) {
@@ -271,11 +413,13 @@ class CDP {
         // document can be observed again, but cannot reset the outer deadline.
         if (!transientEvaluationError(error)) throw error;
         lastError = error;
+        const failure = clock.observe(snapshot, now());
+        if (failure) throw new Error(`${failure}${processor.diagnostic()}: ${expression}`, { cause: lastError });
       }
-      if (Date.now() - t0 > timeoutMs) {
-        throw new Error(`poll timeout (${timeoutMs}ms): ${expression.slice(0, 90)}`, { cause: lastError });
+      if (clock.expired(now(), timeoutMs)) {
+        throw new Error(`poll timeout (${timeoutMs}ms)${processor.diagnostic()}: ${expression.slice(0, 90)}`, { cause: lastError });
       }
-      await sleep(intervalMs);
+      await pause(intervalMs);
     }
   }
 
@@ -418,4 +562,5 @@ async function collectPageErrors(page) {
   return pageErrors;
 }
 
-module.exports = { CDP, sleep, collectPageErrors, chromiumBin };
+module.exports = { CDP, sleep, collectPageErrors, chromiumBin, firstLoadProbe, firstLoadClock,
+  readProcessorCounters, processorShare, processorClock };
