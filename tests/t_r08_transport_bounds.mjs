@@ -47,8 +47,21 @@ Deno.test("R08: concurrent stale archive ingests and telemetry share one full hi
     invalidPath: historyEntry(16, old, [output(`set/${names[0]}`, "")]),
     invalidPrompt: historyEntry(17, { n: { inputs: {} } }, items),
   };
-  let engine, historyGets = 0, work = [];
+  let engine, historyGets = 0, sourceHeads = 0, work = [];
   lifetime.fetch = async function fakeHistory(url, options) {
+    if (options.method === "HEAD") {
+      const parsed = new URL(url);
+      assertEquals(parsed.origin, `http://${address}`);
+      assertEquals(parsed.pathname, "/api/view");
+      assertEquals(parsed.searchParams.get("type"), "output");
+      assertEquals(parsed.searchParams.get("subfolder"), "set");
+      const leaf = parsed.searchParams.get("filename");
+      assert(names.includes(leaf));
+      sourceHeads++;
+      return new Response(null, { headers: {
+        etag: `"${leaf}"`, "content-length": String(archiveBytes(`set/${leaf}`).length),
+      } });
+    }
     assertEquals(String(url), `http://${address}/api/history`);
     assertEquals(options.method ?? "GET", "GET");
     historyGets++;
@@ -77,7 +90,9 @@ Deno.test("R08: concurrent stale archive ingests and telemetry share one full hi
     await waitForEvent(entered.promise);
     const archives = names.map((leaf, index) => {
       const name = `set/${leaf}`;
-      return ingest.ingest(index % 2 ? "alias" : "fake", name, "output", { bytes: archiveBytes(name) });
+      return ingest.ingest(index % 2 ? "alias" : "fake", name, "output", {
+        bytes: archiveBytes(name), stamp: `"${leaf}"`,
+      });
     });
     work.push(...archives);
     await waitForEvent(atLookup.promise);
@@ -86,6 +101,7 @@ Deno.test("R08: concurrent stale archive ingests and telemetry share one full hi
     assertEquals((await telemetry).length, Object.keys(history).length);
     for (const hash of hashes) assertEquals(store.contentGraph(hash), newest);
     assertEquals(historyGets, 1);
+    assertEquals(sourceHeads, names.length);
   } finally {
     release.resolve();
     await Promise.allSettled(work);

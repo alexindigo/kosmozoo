@@ -12,6 +12,17 @@ import { archiveWorkflowMeta, metaFromBytes, imageDims, EXTRACTOR_VERSION } from
 import { isResourceRoot } from "./parameters.mjs";
 
 const DEFAULT_REVALIDATE_MS = 60_000;
+
+// History names a producer, not immutable bytes. Only a fresh backing stat
+// matching the hashed read can authorize attaching that producer's graph.
+export function archiveWorkflowSourceState({ stamp, readStamp, size }, source) {
+  const expectedStamp = stamp ?? readStamp;
+  if ((expectedStamp && source?.stamp && expectedStamp !== source.stamp) ||
+      (Number.isSafeInteger(source?.size) && source.size >= 0 && source.size !== size)) return "replaced";
+  if (!expectedStamp || !source?.stamp || !Number.isSafeInteger(source.size) || source.size < 0) return "unknown";
+  return "matching";
+}
+
 const REVALIDATION_CLOCK = {
   now: () => performance.now(),
   set(fn, delay) { const timer = setTimeout(fn, delay); Deno.unrefTimer(timer); return timer; },
@@ -218,7 +229,7 @@ export class Ingest {
     }
     if (!current()) throw cancelled();
     if (!await this.#store.ingestFile(collection, name, hash, bytes.length, { stamp, dims, expected })) throw cancelled();
-    if (extract) await this.#extractIfStale(collection, name, hash, bytes, token);
+    if (extract) await this.#extractIfStale(collection, name, hash, bytes, token, stamp);
     return hash;
   }
 
@@ -235,9 +246,12 @@ export class Ingest {
   // Extraction staleness is decided HERE and only here. Parsing is shared by
   // content, not mutable names; each waiter fences its own source and hash
   // before publishing. The first current waiter commits for all content aliases.
-  async #extractIfStale(collection, name, hash, bytes, token) {
+  async #extractIfStale(collection, name, hash, bytes, token, readStamp = null) {
     this.#assertCurrent(token);
     if (this.#metadataFresh(hash)) return;
+    const recorded = this.#store.fileInfo(collection, name);
+    if (recorded?.hash !== hash) return;
+    const sourceBytes = { stamp: recorded.stamp, readStamp, size: bytes.length };
     let extraction = this.#extractions.get(hash);
     if (!extraction) {
       extraction = metaFromBytes(bytes, name);
@@ -259,9 +273,22 @@ export class Ingest {
       this.#assertCurrent(token);
       if (this.#store.hashFor(collection, name) !== hash || this.#metadataFresh(hash) && !graph) return;
       if (graph) {
+        let source = null;
+        try { source = await this.#statGated(token.address, name, "output", "low", token); }
+        catch { /* Optional provenance: same archive-only fallback as failed history. */ }
+        this.#assertCurrent(token);
+        const current = this.#store.fileInfo(collection, name);
+        if (current?.hash !== hash || current.stamp !== recorded.stamp) return;
         if (this.#store.contentGet(hash)?.has_workflow) return;
-        meta = archiveWorkflowMeta(meta.archive, graph);
-        hasWorkflow = true;
+        const sourceState = archiveWorkflowSourceState(sourceBytes, source);
+        if (sourceState === "matching") {
+          meta = archiveWorkflowMeta(meta.archive, graph);
+          hasWorkflow = true;
+        } else {
+          // Replaced bytes will get their own extraction. Unknown evidence uses
+          // today's final archive-only extraction, just like missing history.
+          graph = null;
+        }
       }
     }
     await this.#store.metaPut(collection, name, meta, { hasWorkflow, ext: EXTRACTOR_VERSION, graph });
@@ -387,7 +414,7 @@ export class Ingest {
         const result = await this.#verifyOutput(token, name, stamp, expected, current, flight.priority,
           { flight, size: stat.size, budget: flight.budget });
         if (!current()) return obsolete();
-        if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
+        if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token, stamp);
         return result;
       }
       const item = observed;
@@ -626,7 +653,7 @@ export class Ingest {
       if (!info.hash || !current()) return;
       const result = await this.#verifyOutput(token, name, stamp, this.#store.outputVersion(collection, name),
         current, "low", { budget: signal, size: stat.size });
-      if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token);
+      if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token, stamp);
       return;
     }
 
