@@ -1,5 +1,6 @@
 // Enrichment owned by the committed source projection, not an HTTP reader.
 import { capabilities } from "./collections.mjs";
+import { bounded } from "./backings/inventory.mjs";
 
 const UNKNOWN = Object.freeze({ online: null, capabilities: null, stale: false });
 const FRESHNESS_MS = 15_000;
@@ -122,14 +123,15 @@ export class SourceRegistry {
     this.lifetime.run(`source probe ${address}`, async () => {
       let result, online, connectionLost = false;
       try {
-        signal.throwIfAborted();
-        online = await this.backingFor(address).probe(address, { signal });
-        signal.throwIfAborted();
-        const caps = online ? await capabilities({ address }, {
-          useAssetsPlus: policy, comfy: this.binding(address), signal,
-        }) : null;
-        signal.throwIfAborted();
-        result = { online, capabilities: caps, stale: false };
+        result = await bounded(async () => {
+          online = await this.backingFor(address).probe(address, { signal });
+          signal.throwIfAborted();
+          const caps = online ? await capabilities({ address }, {
+            useAssetsPlus: policy, comfy: this.binding(address), signal,
+          }) : null;
+          signal.throwIfAborted();
+          return { online, capabilities: caps, stale: false };
+        }, { signal });
       } catch {
         // An unanswered deadline is inconclusive. A prompt transport failure
         // loses online confirmation, but is not a confirmed offline response.

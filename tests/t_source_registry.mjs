@@ -1,5 +1,7 @@
 import { assert, assertEquals, assertNotEquals } from "jsr:@std/assert";
 import { buildContext } from "../src/context.mjs";
+import { SourceRegistry } from "../src/source-registry.mjs";
+import { EngineLifetime } from "../src/lifetime.mjs";
 
 const stats = "/api/system_stats", trash = "/api/assets_plus/output/delete", config = "/api/assets_plus/config";
 const loopback = { hostname: "127.0.0.1", port: 0, onListen() {} };
@@ -77,6 +79,78 @@ function fakeClock() {
       for (const [id, { run, at }] of timers) if (at <= now) { timers.delete(id); run(); }
     },
   };
+}
+
+function nonCooperativeRegistry(phase) {
+  const lifetime = new EngineLifetime(), clock = fakeClock(), publications = [];
+  let held = null, expire;
+  const wait = () => {
+    if (!held) return true;
+    held.entered.resolve();
+    return held.result.promise;
+  };
+  const registry = new SourceRegistry({
+    lifetime, clock, useAssetsPlus: () => true,
+    backingFor: () => ({ probe: () => phase === "probe" ? wait() : true }),
+    binding: () => ({ hasAssetsPlus: () => phase === "capability" ? wait() : true }),
+    scheduleDeadline: (_address, callback) => { expire = callback; return () => { expire = null; }; },
+    publish: () => publications.push(registry.state("source")),
+  });
+  registry.reconcile("source", { address: phase === "probe" ? "folder:/fixture" : "fixture:8188" });
+  return {
+    registry, lifetime, clock, publications, expire: () => expire(),
+    hold() { held = { entered: Promise.withResolvers(), result: Promise.withResolvers() }; return held; },
+    resume() { held = null; },
+  };
+}
+
+for (const phase of ["probe", "capability"]) {
+  Deno.test(`source registry: ignored ${phase} cancellation releases deadline, retry and late publication`, async () => {
+    const f = nonCooperativeRegistry(phase);
+    let held;
+    try {
+      f.registry.refresh();
+      await f.lifetime.drain();
+      const warm = f.registry.state("source");
+      assertEquals(warm.online, true);
+      held = f.hold();
+      f.registry.refresh();
+      await held.entered.promise;
+      f.expire();
+      await within(f.lifetime.drain(), "deadline releases noncooperative operation", 1_000);
+      assertEquals(f.registry.state("source"), { ...warm, stale: true });
+      assertEquals(f.clock.remaining(), [1_000]);
+      f.resume();
+      f.clock.advance(1_000);
+      await f.lifetime.drain();
+      assertEquals(f.registry.state("source"), warm);
+      const count = f.publications.length;
+      held.result.resolve(false);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assertEquals(f.publications.length, count, "late old result cannot publish over recovery");
+      assertEquals(f.registry.state("source"), warm);
+    } finally {
+      held?.result.resolve(false);
+      f.registry.stop(); f.lifetime.stop();
+      await f.lifetime.drain();
+    }
+  });
+
+  Deno.test(`source registry: shutdown drains an ignored ${phase} abort before the native operation settles`, async () => {
+    const f = nonCooperativeRegistry(phase), held = f.hold();
+    try {
+      f.registry.refresh();
+      await held.entered.promise;
+      f.registry.stop(); f.lifetime.stop();
+      await within(f.lifetime.drain(), "shutdown releases noncooperative operation", 1_000);
+      assertEquals(f.lifetime.pending(), []);
+      assertEquals(f.publications, []);
+      assertEquals(f.clock.remaining(), []);
+      held.result.resolve(true);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assertEquals(f.publications, [], "late completion after shutdown has no publication authority");
+    } finally { held.result.resolve(true); await f.lifetime.drain(); }
+  });
 }
 
 async function rig(run, setup = () => {}, start = false) {
