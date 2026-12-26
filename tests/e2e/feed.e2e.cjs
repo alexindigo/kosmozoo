@@ -8,6 +8,7 @@
 
 const { CDP, sleep, collectPageErrors } = require("./cdp.cjs");
 const { workPath, temporaryPath } = require("./paths.cjs");
+const { judgeRailMotion } = require("./rail-motion.cjs");
 
 const ENGINE = process.env.E2E_ENGINE ?? "http://127.0.0.1:18260";
 const KZ = `(await import("/store/instance.js")).appStore`;
@@ -71,44 +72,49 @@ async function railMotion(page) {
   })()`);
   check('rail neutral: subdued foreground-dim while card neutral stays focused-background',neutral.rail===neutral.railExpected&&neutral.card===neutral.cardExpected,JSON.stringify(neutral));
   await page.evaluate(`(async()=>{
-    const s=${KZ},col=s.state.feedScrollEl();const start=performance.now(),frames=[],events=[];
+    const s=${KZ},col=s.state.feedScrollEl();
+    const {createRoot,createEffect}=await import('/vendor/solid/solid.mjs');
+    const start=performance.now(),frames=[],events=[],transitions=[];
+    let disposeActivity;
+    createRoot(dispose=>{disposeActivity=dispose;createEffect(()=>{
+      const activity=s.state.feedActivity();transitions.push({at:performance.now()-start,activity});
+    });});
     const frame=()=>{const items=s.state.feedVirtualizer().getVirtualItems(),mid=col.scrollTop+col.clientHeight/2;
       let target=null;for(const item of items){if(item.start>mid)break;target=s.state.feedEntryAt(item.index)?.id??target;}
       frames.push({at:performance.now()-start,top:col.scrollTop,activity:s.state.feedActivity(),target,
         marker:document.querySelector('#feedRail .fr-tick.current')?.dataset.entryId??null,
         current:JSON.stringify(s.state.current()),trail:JSON.stringify(s.state.currentStack()),url:location.href,
         memory:localStorage.getItem('kosmozoo.sourceBrowse.v1'),name:document.querySelector('#workspace .info-body .ws-head .ws-name')?.textContent??null});
-      if(performance.now()-start<3000)window.__railFrame=requestAnimationFrame(frame);};
+      window.__railFrame=requestAnimationFrame(frame);};
     const onScroll=()=>events.push({at:performance.now()-start,top:col.scrollTop});col.addEventListener('scroll',onScroll);
-    window.__railRecord={frames,events,stop(){cancelAnimationFrame(window.__railFrame);col.removeEventListener('scroll',onScroll);}};frame();
+    window.__railRecord={frames,events,transitions,stop(){cancelAnimationFrame(window.__railFrame);col.removeEventListener('scroll',onScroll);disposeActivity();}};frame();
   })()`);
   try {
     const point=await page.evaluate(`(()=>{const r=document.getElementById('candidatesCol').getBoundingClientRect();const x=r.left+2,y=r.top+r.height/2;return{x,y,hit:document.elementFromPoint(x,y)?.className};})()`);
     console.log('RAIL WHEEL TARGET',JSON.stringify(point));
-    let motionShot;
     for(let i=0;i<10;i++){
       await page.mouse('mouseWheel',point.x,point.y,{deltaY:700,modifiers:0});
-      if(i===4)motionShot=capture(page,'rail-during-motion');
       await sleep(50);
     }
-    await motionShot;
     await page.poll(`(async()=>{const s=${KZ};return s.state.feedActivity()==='settled'&&s.state.current()?.image!==window.__railOriginal&&document.querySelector('#workspace .info-body .ws-head .ws-name')?.textContent===s.state.current()?.image&&document.querySelector('#feedRail .fr-tick.current')?.dataset.entryId===s.state.currentEntry()?.entry.id;})()`,20000);
     await page.poll(`window.__railRecord.frames.some(f=>f.activity==='settled'&&f.current!==window.__railRecord.frames[0].current)`);
-    const record=await page.evaluate(`window.__railRecord.stop();({frames:window.__railRecord.frames,events:window.__railRecord.events})`);
+    const record=await page.evaluate(`window.__railRecord.stop();({frames:window.__railRecord.frames,events:window.__railRecord.events,transitions:window.__railRecord.transitions})`);
     require('node:fs').writeFileSync(workPath('tests/e2e/.shots/rail-frames.json'),JSON.stringify(record,null,2));
-    const original=record.frames[0],moving=record.frames.filter(f=>f.activity==='scrolling'&&f.marker&&f.marker!==original.marker);
-    const unchanged=f=>['current','trail','url','memory','name'].every(k=>f[k]===original[k]);
-    const eventGaps=record.events.slice(1).map((e,i)=>e.at-record.events[i].at);
-    const continuous=record.events.length>=4&&record.events.at(-1).at-record.events[0].at>150&&eventGaps.every(g=>g<150);
-    check('rail timing: multiple live markers during continuous native scrolling while current/trail/URL/memory/rendered metadata remain deferred',
-      continuous&&moving.length>=3&&new Set(moving.map(f=>f.marker)).size>=2&&moving.every(f=>unchanged(f)&&f.marker===f.target),
-      JSON.stringify({events:record.events.length,maxGap:Math.max(...eventGaps),movingFrames:moving.length,markers:[...new Set(moving.map(f=>f.marker))]}));
+    const original=record.frames[0],motion=judgeRailMotion(record);
+    check('rail timing: live markers follow targets in every scrolling stretch while current/trail/URL/memory/rendered metadata remain deferred',
+      motion.ok,JSON.stringify(motion));
     const handed=record.frames.filter(f=>f.activity==='settled'&&f.current!==original.current);
     check('rail settle: fresh current/URL and visible metadata adopt target without outgoing-marker flash',handed.length>0&&handed.every(f=>f.marker===JSON.parse(f.current).remote+':'+JSON.parse(f.current).image&&f.name===JSON.parse(f.current).image),JSON.stringify(handed.at(-1)));
     const audit=await page.evaluate(AUDIT);check('rail timing: exact retained card heights',audit.maxDelta===0&&audit.nullSize===0,JSON.stringify(audit));
     await capture(page,'rail-idle-after');
+    // The recorder is stopped: capturing this separate movement cannot pause
+    // any wheel event or frame used by the timing judgment above.
+    await page.mouse('mouseWheel',point.x,point.y,{deltaY:-700,modifiers:0});
+    await page.poll(`(async()=>${KZ}.state.feedActivity()==='scrolling')()`);
+    await capture(page,'rail-during-motion');
+    await page.poll(`(async()=>${KZ}.state.feedActivity()==='settled')()`,20000);
   } finally {
-    const record=await page.evaluate(`window.__railRecord?.stop();({frames:window.__railRecord?.frames??[],events:window.__railRecord?.events??[]})`);
+    const record=await page.evaluate(`window.__railRecord?.stop();({frames:window.__railRecord?.frames??[],events:window.__railRecord?.events??[],transitions:window.__railRecord?.transitions??[]})`);
     require('node:fs').writeFileSync(workPath('tests/e2e/.shots/rail-frames-final.json'),JSON.stringify(record,null,2));
     console.log('RAIL RECORDER',JSON.stringify({events:record.events.length,frames:record.frames.length,last:record.frames.at(-1)}));
     await page.evaluate(`delete window.__railRecord;delete window.__railFrame`);
