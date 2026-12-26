@@ -713,9 +713,9 @@ async function railMotion(page) {
   // End-of-chain proof: real external completion -> listing -> real image
   // acquisition -> decoded card, while the incremental merge retains edits.
   const FAKE_ACTIVITY = process.env.E2E_FAKE ?? 'http://127.0.0.1:18261';
-  const control = async (body) => {
+  const control = async (body, signal) => {
     const r = await fetch(FAKE_ACTIVITY + '/__test/activity', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
     });
     if (!r.ok) throw new Error('activity fixture control failed');
   };
@@ -845,9 +845,9 @@ async function railMotion(page) {
     await page.clickAt('.pinned-source[data-source="fake"]');
     await page.poll(`document.querySelector('.card[data-name="e2e-source-inactive.png"] img')?.naturalWidth > 0`, 20000);
     check('normal pinned selection reads latest completed output', true);
-    // A slow initial history baseline may absorb an execution as old history.
-    // First-known activity must still catch up a feed loaded while unknown.
-    await control({ delays: { history: 4000 } });
+    // Unknown persists through both baseline and reconciliation reads. Hold the
+    // baseline explicitly so this output belongs to it, not to the second read.
+    await control({ historyBaseline: '127.0.0.2' });
     await page.evaluate(`(async () => {
       const s = ${KZ};
       await fetch('/api/prefetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused: false, enabled: true }) });
@@ -857,7 +857,9 @@ async function railMotion(page) {
       await s.actions.hosts.select('startup-window');
     })()`);
     await page.poll(`(async () => ${KZ}.state.sourceActivity['startup-window']?.state === 'unknown')()`, 5000);
+    await control({ waitHistoryBaseline: true }, AbortSignal.timeout(5000));
     await control({ finish: [{ id: 'during-startup-history', output: 'e2e-startup-window.png' }] });
+    await control({ releaseHistoryBaseline: true });
     await page.poll(`document.querySelector('.card[data-name="e2e-startup-window.png"] img')?.naturalWidth > 0`, 25000);
     const startup = await page.evaluate(`(async () => ({
       host: ${KZ}.state.host(), revision: ${KZ}.state.sourceActivity['startup-window'].terminalRevision,
@@ -865,7 +867,6 @@ async function railMotion(page) {
     }))()`);
     check('first known activity catches up decoded output without replaying startup history as new finishes',
       startup.host === 'startup-window' && startup.revision === 0 && startup.decoded > 0, JSON.stringify(startup));
-    await control({ delays: {} });
     await page.evaluate(`(async () => { const s = ${KZ}; await s.actions.hosts.select('fake'); await s.actions.hosts.remove('startup-window'); })()`);
   } catch (error) { check('source completion consumer/preservation case', false, error.message); }
   finally {

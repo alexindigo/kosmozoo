@@ -29,6 +29,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { join, basename } from "node:path";
 import { loadImage, loadImageOutput, batchImagesNode, saveVideoDeclaration } from "./helpers/comfy-object-info.mjs";
+import { makeHistoryBaselineGate } from "./helpers/history-baseline-gate.mjs";
 
 // the input dir: the node-referenced images the fixture graphs carry
 const FIXTURE_INPUT_IMAGES = ["canny.png", "ref.png"];
@@ -235,6 +236,7 @@ let listingRecords = { root: [], nested: [] };
 const telemetryRequests = { queue: 0, history: 0, logs: 0 };
 const activeLogs = new Set();
 let logSequence = 0;
+const historyBaselineGate = makeHistoryBaselineGate();
 const sockets = new Map();
 let promptData = {}, customObjectInfo = null, objectInfoByHost = {};
 
@@ -284,6 +286,7 @@ const handleRequest = async (req) => {
       enqueueGate = null;
     }
     if (body.reset) {
+      historyBaselineGate.release();
       published.clear(); terminalHistory = history();
       removed.clear(); publishedInputs.clear(); publishedTemps.clear(); publishRevision = 0;
       captureEnqueue = false; enqueues = []; enqueueHosts = []; assetsPlusDelete = false;
@@ -309,6 +312,9 @@ const handleRequest = async (req) => {
     if (body.appendLogs) logs.push(...body.appendLogs.map((entry) => ({ ...entry })));
     if (body.clearHistory) terminalHistory = {};
     if (body.failures) failures = { ...body.failures };
+    if (body.historyBaseline) historyBaselineGate.arm(body.historyBaseline);
+    if (body.waitHistoryBaseline) await historyBaselineGate.entered();
+    if (body.releaseHistoryBaseline) historyBaselineGate.release();
     if (body.delays) delays = { ...body.delays };
     if (body.captureEnqueue !== undefined) captureEnqueue = body.captureEnqueue;
     if (body.enqueueGate) {
@@ -643,6 +649,7 @@ const handleRequest = async (req) => {
   }
 
   if (p === "/api/history" && req.method === "GET") {
+    await historyBaselineGate.hold(url);
     const limit = url.searchParams.has("max_items") ? Number(url.searchParams.get("max_items")) : undefined;
     const entries = Object.entries(terminalHistory);
     return Response.json(Object.fromEntries(limit === undefined ? entries : entries.slice(-limit)));
