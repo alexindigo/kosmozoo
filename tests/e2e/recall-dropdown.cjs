@@ -13,7 +13,9 @@ const LONG = 'portrait-studio-session-2026-11-18-golden-hour-backlit-subject-fin
 const OTHER = 'landscape_mountain_lake_reflection_dawn_mist_panorama_stitched_12_frames_export.png';
 const CLEANUP = "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.";
 const clone = value => JSON.parse(JSON.stringify(value));
-(async () => {
+function oldestFixtureYear(items) { return String(new Date(Math.min(...items.map(item => item.createdAt))).getFullYear()); }
+module.exports = { oldestFixtureYear };
+if (require.main === module) (async () => {
   const page = await CDP.launch(19474, { windowSize: '1600,1000' });
   const errors = await collectPageErrors(page);
   const evaluate = expression => page.evaluate(`(async()=>(${expression}))()`);
@@ -254,7 +256,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
     const visible = await page.evaluate(`(()=>{const l=document.querySelector('[role=listbox]'),b=l.getBoundingClientRect();return [...l.querySelectorAll('[role=option]')].filter(o=>{const r=o.getBoundingClientRect();return r.top>=b.top&&r.bottom<=b.bottom}).length})()`);
     assert(visible >= 9, 'dense picker shows at least nine whole rows including day headers: ' + visible);
     await page.evaluate('document.querySelector(".vh-menu-list").scrollTop=99999'); await shot('many-runs-bottom-older-year');
-    assert((await page.evaluate('document.querySelector(".vh-menu-list").innerText')).includes('2025'));
+    assert((await page.evaluate('document.querySelector(".vh-menu-list").innerText')).includes(oldestFixtureYear(items)));
     console.log('many runs and older-year headers passed');
     await close(); fail = true; await open(); await page.poll('!!document.querySelector(".vh-menu-status .vh-error")');
     assert.equal(await page.evaluate('document.querySelector(".vh-menu-list").contains(document.querySelector(".vh-menu-status .vh-error"))'), false);
