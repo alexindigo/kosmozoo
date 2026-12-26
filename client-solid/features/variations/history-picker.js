@@ -18,6 +18,7 @@ export function makeHistoryPicker({ entries, selected, recall, close, reveal, ch
     state: () => ({ active: Math.min(active, Math.max(0, entries().length - 1)), recalling, error }),
     open() { active = Math.max(0, entries().findIndex(entry => entry.id === selected()?.id)); error = ""; notify(); },
     choose,
+    focusWithin(within) { if (alive && within === false) close(false); },
     key(key) {
       const action = historyKey(key, Math.min(active, Math.max(0, entries().length - 1)), entries().length);
       if (!action) return null;

@@ -65,7 +65,7 @@ Deno.test("history fit reserves whole labels and overflow count; navigation has 
   assertEquals(historyKey("End", 0, 3), { active: 2 });
   assertEquals(historyKey("Home", 2, 3), { active: 0 });
   assertEquals(historyKey("Enter", 2, 3), { recall: 2 });
-  assertEquals(historyKey("Tab", 2, 3), { close: true, tab: true });
+  assertEquals(historyKey("Tab", 2, 3), null);
 });
 Deno.test("picker navigation and pending/error presentation retire without writing editor state", async () => {
   let finish, closes = 0, reveals = [], notifications = 0;

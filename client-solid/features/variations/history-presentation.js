@@ -64,7 +64,7 @@ export function fitHistoryChanges(width, minimums, moreWidth, gap = 12) {
   return minimums.length;
 }
 export function historyKey(key, active, length) {
-  if (key === "Escape" || key === "Tab") return { close: true, ...(key === "Tab" ? { tab: true } : {}) };
+  if (key === "Escape") return { close: true };
   if (!length) return null;
   if (key === "Enter" || key === " ") return { recall: active };
   const next = { ArrowDown: Math.min(length - 1, active + 1), ArrowUp: Math.max(0, active - 1), Home: 0, End: length - 1 }[key];
