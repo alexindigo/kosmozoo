@@ -79,7 +79,19 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
 
     // Clockwise by default: icon, label and the rotated thumbnail.
     assert.deepEqual(await button('wide.png'), { label: 'Rotate clockwise', title: 'Rotate clockwise', cw: true, ccw: false });
-    await rotate('wide.png', 'wide_r90.png');
+    await page.evaluate(`(() => {
+      const decode = window.createImageBitmap;
+      window.createImageBitmap = async (...args) => {
+        window.createImageBitmap = decode;
+        await new Promise(resolve => { window.releaseRotation = resolve; });
+        return decode(...args);
+      };
+    })()`);
+    const rotating = rotate('wide.png', 'wide_r90.png');
+    await page.poll('typeof window.releaseRotation === "function"');
+    assert.equal(await page.evaluate('document.querySelector(".vz-run").disabled'), true);
+    await page.evaluate('window.releaseRotation(); delete window.releaseRotation');
+    await rotating;
     await waitForSelectedPreviews(page);
     assert.deepEqual(await thumbnail('wide_r90.png'), { width: 1, height: 2 });
     assert.equal(await evaluate(`document.activeElement?.closest('.vz-image-rotate')?.parentElement?.dataset.imageName`), 'wide_r90.png', 'focus follows the rotated tile');

@@ -541,7 +541,9 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
       ...(warnings?.stepWarning ? { stepWarning: warnings.stepWarning } : {}), exact: n !== null && !remoteReferences, busy: preview.status !== "invalid" && (presentation.pending || !!preview.busy),
       timeEstimate: estimateGenerationTime(n > 0 ? 1 : null, times) };
   };
-  const canRun = () => (!services.plan || catalogueReady && catalogueError === null && !destinationPending && !enginePlanPending && !enginePlanError && enginePlan?.some(target => !target.problem && target.count > 0)) &&
+  const hasPendingRotation = () => [...recipe.entries("images")].some(([id, entry]) =>
+    entry.values.enabled && entry.values.items.some(item => rotating.get(id)?.has(imageIdentity(item))));
+  const canRun = () => !hasPendingRotation() && (!services.plan || catalogueReady && catalogueError === null && !destinationPending && !enginePlanPending && !enginePlanError && enginePlan?.some(target => !target.problem && target.count > 0)) &&
     !["invalid", "failed", "conflict"].includes(editor.preview().status);
 
   seed("naming", "root", {}, { prefix: "", suffix: "" });
@@ -1088,6 +1090,10 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
     async run() {
       if (!alive) return { status: "stale" };
       if (running || deciding) { report("busy", "busy", { phase: "run", detail: running ? "submission" : "confirmation" }); return { status: "busy" }; }
+      if (hasPendingRotation()) {
+        publish({ text: "Rotating selected images; nothing was sent.", ok: false, state: "pending" });
+        return { status: "invalid" };
+      }
       problems.clear("busy");
       if (catalogueProblem() !== null) { publish({ text: `${catalogueProblem()} Nothing was sent.`, ok: false, state: "unavailable" }); return { status: "invalid" }; }
       if (!catalogueReady) { publish({ text: "Inspecting source context; your edits have been kept.", ok: false, state: "unavailable" }); return { status: "invalid" }; }

@@ -54,6 +54,33 @@ async function rig(current = "same.png [input]") {
 }
 const ID = "image.image";
 
+Deno.test("rotation: pending selected work blocks Run only while its row is enabled", async () => {
+  const { editor, control } = await rig();
+  const held = Promise.withResolvers();
+  let rotating;
+  try {
+    editor.setEnabled("n.denoise", true);
+    editor.edit("numeric", "n.denoise", "mode", "value");
+    editor.edit("numeric", "n.denoise", "value", "0.5");
+    editor.setEnabled(ID, true);
+    const original = new File(["pixels"], "photo.png");
+    editor.addImages(ID, [{ kind: "upload", name: original.name, file: original }]);
+    control.hold = held.promise;
+    rotating = editor.rotateImage(ID, editor.rows("images")[ID].images[1], "cw");
+    assertEquals(editor.canRun(), false, "Run must not capture an image being transformed");
+    assertEquals((await editor.run()).status, "invalid");
+    editor.setEnabled(ID, false);
+    assertEquals(editor.canRun(), true, "dormant rotation is not Run work");
+    editor.setEnabled(ID, true);
+    editor.removeImage(ID, editor.rows("images")[ID].items[1]);
+    assertEquals(editor.canRun(), true, "removed work is no longer a Run dependency");
+    held.resolve();
+    await rotating;
+    assertEquals(editor.rows("images")[ID].items.length, 1);
+    assertEquals(editor.canRun(), true);
+  } finally { held.resolve(); await rotating; editor.dispose(); }
+});
+
 Deno.test("rotation: an upload turns in place from its original bytes; four turns restore the exact item", async () => {
   const { editor, rotations } = await rig();
   try {
