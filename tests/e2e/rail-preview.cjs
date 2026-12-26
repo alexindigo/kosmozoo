@@ -3,6 +3,7 @@ const { workPath } = require('./paths.cjs');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const { hoverAt, settleFeed } = require('./pointer-trace.cjs');
+const { makePausedRequestGate } = require('./paused-request-gate.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18261';
 const KZ = `(await import('/store/instance.js')).appStore`;
@@ -26,7 +27,7 @@ const names = {
   ]})});
   assert(published.ok,'preview fixtures published');
   const page=await CDP.launch(9345,{windowSize:'1440,1000'}),errors=await collectPageErrors(page);
-  const timers=new Set(),active=new Set();let maximum=0;
+  const slowRequest=makePausedRequestGate(page.send.bind(page)),active=new Set();let maximum=0;
   const original=page.ws.onmessage;
   page.ws.onmessage=event=>{
     original(event);const msg=JSON.parse(event.data),p=msg.params;
@@ -34,7 +35,8 @@ const names = {
     if(msg.method==='Network.loadingFinished'||msg.method==='Network.loadingFailed')active.delete(p.requestId);
     if(msg.method==='Fetch.requestPaused'){
       if(p.request.url.includes(names.failed))page.send('Fetch.failRequest',{requestId:p.requestId,errorReason:'Failed'}).catch(()=>{});
-      else {const timer=setTimeout(()=>{timers.delete(timer);page.send('Fetch.continueRequest',{requestId:p.requestId}).catch(()=>{})},600);timers.add(timer)}
+      else if(p.request.url.includes(names.slowA))slowRequest.hold(p.requestId);
+      else page.send('Fetch.continueRequest',{requestId:p.requestId}).catch(()=>{});
     }
   };
   const selector=name=>`.fr-tick[data-entry-id=${JSON.stringify('fake:'+name)}]`;
@@ -188,7 +190,7 @@ const names = {
     await page.send('Fetch.enable',{patterns:[{urlPattern:'*rail-preview-slow-*/bytes*'},{urlPattern:'*rail-preview-failed.png/bytes*'}]});
     await move(names.slowA);await shown(names.slowA);
     console.log('slow preview pointer delivery', await page.evaluate('window.__railPointers.events.slice(-8)'));
-    for(let i=0;i<30&&!active.size;i++)await sleep(30);
+    await slowRequest.entered(900);
     assert.equal(active.size,1,'first hover image request is held in flight');
     await move(names.slowB);await shown(names.slowB);await page.poll(`document.querySelector('.fr-preview .media-box')?.classList.contains('ic-loaded')`);
     await videoStill(names.slowB);
@@ -245,5 +247,5 @@ const names = {
     console.error('preview diagnostics',await page.evaluate(`({hover:matchMedia('(hover: hover)').matches,anyHover:matchMedia('(any-hover: hover)').matches,pointer:matchMedia('(pointer: fine)').matches,pointerEvents:window.__railPointers?.events,previews:[...document.querySelectorAll('.fr-preview')].map(el=>({text:el.textContent,class:el.className,html:el.outerHTML})),top:document.querySelector('.fr-top')?.textContent,ticks:[...document.querySelectorAll('.fr-tick')].slice(0,5).map(el=>({id:el.dataset.entryId,hover:el.matches(':hover')}))})`),errors);
     }]);
     throw error;
-  }finally{for(const timer of timers)clearTimeout(timer);await page.close()}
+  }finally{await slowRequest.release();await page.close()}
 })().catch(error=>{console.error(error);process.exitCode=1});
