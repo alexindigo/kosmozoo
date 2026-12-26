@@ -444,7 +444,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
   // A request names both hosts: the image's own and the one it runs on.
   const count = (request, catalogue) => {
     const values = currentValues(catalogue);
-    return permutationPlan(batch ? resolveRelativeRanges(request.ranges, values) : request.ranges, values, request.imageParams,
+    return permutationPlan(batch ? resolveRelativeRanges(request.ranges, values, parameterIndex(allParameters(catalogue))) : request.ranges, values, request.imageParams,
       { sameHost: reproducesOriginal(request.host, request.context?.origin?.source) }).total;
   };
   const compatible = ticket => owns(ticket) && ticket.editRevision === recipe.revision() && !deciding && ticket.targets.every(originCurrent);
@@ -1021,7 +1021,7 @@ export function makeVariationEditor({ targets, cohortMode, destination: initialD
            const entry = snapshot.images[id] ?? snapshot.enums[id] ?? snapshot.texts[id] ?? snapshot.candidates[id];
           return unavailable("invalid", `${entry.metadata.label}: ${snapshot.images[id] ? "add at least one image" : snapshot.enums[id] ? "choose at least one value" : "enter values for every template label"}.`);
         }
-        const values = currentValues(first), ranges = batch ? resolveRelativeRanges(payload.ranges, values) : payload.ranges;
+        const values = currentValues(first), ranges = batch ? resolveRelativeRanges(payload.ranges, values, parameterIndex(allParameters(first))) : payload.ranges;
         // The opening image's host is compared with the Run destination.
         const randomSeeds = compiled.seedMode !== "keep" && first.seedParameters?.length && !hasSeedOverride(snapshot, first);
         const sameHost = !randomSeeds && reproducesOriginal(capturedTargets[0].host, destination?.source);

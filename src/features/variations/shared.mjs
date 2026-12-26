@@ -7,7 +7,7 @@ import { sameContext } from "../../source-origin.mjs";
 import { isCreatedEntryPath } from "../../entry-path.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
 export { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
-import { parseParamId, parameterIndex, cloneJsonValue, sameJsonValue, formatJsonValue } from "../../parameters.mjs";
+import { parseParamId, parameterIndex, parameterContract, cloneJsonValue, sameJsonValue, formatJsonValue } from "../../parameters.mjs";
 export { paramId, parseParamId, parameterIndex, parameterLabel, parameterAliases, parameterCurrent } from "../../parameters.mjs";
 
 // Legacy editor projection only. Typed Run uses `parameters` without flattening
@@ -520,7 +520,12 @@ export function acknowledgedFields(request, response) {
 // absolutes — the client can't know every image's current value, but the
 // run handler just inspected the graph and does. Resolve offsets to clamped
 // absolutes; params this graph doesn't have drop out entirely.
-export function resolveRelativeRanges(ranges, currentValues) {
+export function relativeRangeBounds(range, parameter) {
+  const contract = parameterContract(parameter);
+  return contract.knowledge === "known" ? [contract.constraints.min, contract.constraints.max] : range.clamp;
+}
+
+export function resolveRelativeRanges(ranges, currentValues, parameters = new Map()) {
   const round = (v) => Math.round(v * 1e10) / 1e10;
   const out = {};
   for (const [key, r] of Object.entries(ranges)) {
@@ -529,19 +534,22 @@ export function resolveRelativeRanges(ranges, currentValues) {
     // A fixed Value axis is absolute even when neighbouring batch axes are
     // offsets. Retain the numeric channel and its target applicability proof.
     if (r.absolute === true) { out[key] = { ...r }; continue; }
-    if ([cur, r.min, r.max, ...r.clamp].some(value => typeof value === "bigint")) {
+    // Clamp tuples in old recipes remain untouched. At resolution, a known
+    // destination declaration owns both sides, including an absent/open side.
+    const bounds = relativeRangeBounds(r, parameters.get(key));
+    if ([cur, r.min, r.max, ...bounds].some(value => typeof value === "bigint")) {
       const exact = value => {
         if (typeof value === "bigint") return value;
         if (!Number.isSafeInteger(value)) throw problemError(variationProblem("range-integer", { phase: "plan", parameter: { id: key }, value, relative: true }));
         return BigInt(value);
       };
-      const [clo, chi] = r.clamp.map(exact), base = exact(cur);
-      const clamp = value => value < clo ? clo : value > chi ? chi : value;
+      const [clo, chi] = bounds.map(value => value === undefined ? undefined : exact(value)), base = exact(cur);
+      const clamp = value => clo !== undefined && value < clo ? clo : chi !== undefined && value > chi ? chi : value;
       const lo = clamp(base + exact(r.min)), hi = clamp(base + exact(r.max));
       out[key] = { ...r, min: lo < hi ? lo : hi, max: lo > hi ? lo : hi };
       continue;
     }
-    const [clo, chi] = r.clamp;
+    const [clo = -Infinity, chi = Infinity] = bounds;
     const lo = Math.min(Math.max(cur + r.min, clo), chi);
     const hi = Math.min(Math.max(cur + r.max, clo), chi);
     out[key] = { ...r, min: round(Math.min(lo, hi)), max: round(Math.max(lo, hi)) };

@@ -245,7 +245,7 @@ export function register(app, historyOptions) {
       axes = permutationAxes(effectivePlan.payload.ranges, imageParams ?? {});
       const selectedRanges = Object.fromEntries(axes.enabled);
       selectedValues = compileDiscreteAxes(Object.fromEntries(axes.imgEnabled), fullInspection, null, { deferValidation: true });
-      resolvedRanges = relative ? resolveRelativeRanges(selectedRanges, currentValues) : selectedRanges;
+      resolvedRanges = relative ? resolveRelativeRanges(selectedRanges, currentValues, parametersById) : selectedRanges;
       if (Object.keys(selectedRanges).some(id => !Object.hasOwn(resolvedRanges, id))) throw new Error("Every applicable relative range needs clamp bounds");
       const count = permutationPlan(resolvedRanges, currentValues, selectedValues, { sameHost }).total;
       if (count > MAX_JOBS_PER_IMAGE) return Response.json({ error: `too many permutations (${count} > ${MAX_JOBS_PER_IMAGE})`, problem: variationProblem("too-many", { phase: "plan", numbers: { count } }) }, { status: 413 });

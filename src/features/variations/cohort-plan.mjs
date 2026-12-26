@@ -12,7 +12,7 @@ import { findProducingOutputNode, outputNodeIndex } from "./inspection.mjs";
 import { intersectSeedBounds, seedResolver } from "./seed-mode.mjs";
 import { jobProjection, partitionCompatible, recordedNotice } from "./job-projection.mjs";
 import { targetRunPlan, parameterIndex, catalogueParams, parameterLabel, permutationPlan,
-  generatePermutations, resolveRelativeRanges, reproducesOriginal, variationOutputName, validateNamingBase, parameterAliases } from "./shared.mjs";
+  generatePermutations, resolveRelativeRanges, relativeRangeBounds, reproducesOriginal, variationOutputName, validateNamingBase, parameterAliases } from "./shared.mjs";
 
 export function bindCohortRecipe(recipe, catalogue) {
   const bound = snapshotDraft(recipe), parameters = parameterIndex(catalogue.parameters ?? catalogueParams(catalogue));
@@ -143,7 +143,7 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   const values = Object.fromEntries([...parameterIndex(catalogue.parameters ?? catalogueParams(catalogue)).values()].map(p => [p.id, parameterCurrent(p)]));
   // Current graph resources have identities too, but only in the counting model.
   Object.assign(values, target.currentIdentities ?? {});
-  const ranges = plan.payload.relative ? resolveRelativeRanges(plan.payload.ranges, values) : plan.payload.ranges;
+  const ranges = plan.payload.relative ? resolveRelativeRanges(plan.payload.ranges, values, parameterIndex(catalogue.parameters ?? catalogueParams(catalogue))) : plan.payload.ranges;
   for (const id of Object.keys(plan.payload.ranges)) if (plan.payload.ranges[id].enabled && !Object.hasOwn(ranges, id)) throw problemError(variationProblem("range-clamp", { phase: "plan", parameter: { id, label: recipe.numeric[id]?.metadata.label ?? id } }));
   const randomSeeds = seedResolver({ mode: compiled.seedMode, recipe: bound, graph: target.graph, schema: target.schema,
     filename: target.filename, catalogue, ranges, imageParams: plan.payload.imageParams, transfers: compiled.transfers });
@@ -205,7 +205,8 @@ export function planTarget({ target, cohortMode, recipe, destination, resourceVa
   if (plan.payload.relative) for (const [id, range] of Object.entries(ranges)) {
     const requested = plan.payload.ranges[id];
     if (!requested.enabled || requested.absolute || !requested.clamp) continue;
-    if (range.min === range.max && range.min == values[id]) notices.push(variationProblem("relative-clamped", { severity: "warning", phase: "plan", parameter: { id, label: recipe.numeric[id]?.metadata.label ?? id }, numbers: { from: String(requested.min), to: String(requested.max), current: String(values[id]), lo: String(range.min), hi: String(range.max), min: String(requested.clamp[0]), max: String(requested.clamp[1]), jobs: count } }));
+    const bounds = relativeRangeBounds(requested, bound.numeric[id]?.metadata);
+    if (range.min === range.max && range.min == values[id]) notices.push(variationProblem("relative-clamped", { severity: "warning", phase: "plan", parameter: { id, label: recipe.numeric[id]?.metadata.label ?? id }, numbers: { from: String(requested.min), to: String(requested.max), current: String(values[id]), lo: String(range.min), hi: String(range.max), min: String(bounds[0] ?? "-infinity"), max: String(bounds[1] ?? "infinity"), jobs: count } }));
   }
   // Sealed admission counts tuples; only execution decides whether a tuple's
   // final output name is valid. Preview may still collect shortening notices.
