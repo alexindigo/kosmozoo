@@ -209,7 +209,7 @@ export class Ingest {
   // the hash. `kind` is the resource root: 'output' entries are inventory/
   // extraction owners; 'input'/'temp' are root-keyed cache rows, never extracted.
   async ingest(collection, name, kind, { bytes, stamp = null, token = this.#capture(collection),
-    expected, current = () => true, extract = true }) {
+    expected, current = () => true, extract = true, flight = null }) {
     if (!isResourceRoot(kind)) throw new TypeError(`unknown resource root: ${kind}`);
     this.#assertCurrent(token);
     if (!validEntryName(token.address, name)) throw new TypeError("bad entry path");
@@ -229,7 +229,7 @@ export class Ingest {
     }
     if (!current()) throw cancelled();
     if (!await this.#store.ingestFile(collection, name, hash, bytes.length, { stamp, dims, expected })) throw cancelled();
-    if (extract) await this.#extractIfStale(collection, name, hash, bytes, token, stamp);
+    if (extract) await this.#extractIfStale(collection, name, hash, bytes, token, stamp, flight);
     return hash;
   }
 
@@ -246,7 +246,7 @@ export class Ingest {
   // Extraction staleness is decided HERE and only here. Parsing is shared by
   // content, not mutable names; each waiter fences its own source and hash
   // before publishing. The first current waiter commits for all content aliases.
-  async #extractIfStale(collection, name, hash, bytes, token, readStamp = null) {
+  async #extractIfStale(collection, name, hash, bytes, token, readStamp = null, flight = null) {
     this.#assertCurrent(token);
     if (this.#metadataFresh(hash)) return;
     const recorded = this.#store.fileInfo(collection, name);
@@ -274,7 +274,7 @@ export class Ingest {
       if (this.#store.hashFor(collection, name) !== hash || this.#metadataFresh(hash) && !graph) return;
       if (graph) {
         let source = null;
-        try { source = await this.#statGated(token.address, name, "output", "low", token); }
+        try { source = await this.#statGated(token.address, name, "output", flight?.priority ?? "low", token, { flight }); }
         catch { /* Optional provenance: same archive-only fallback as failed history. */ }
         this.#assertCurrent(token);
         const current = this.#store.fileInfo(collection, name);
@@ -391,7 +391,7 @@ export class Ingest {
       const bytes = await this.#cache.get(info.hash);
       if (!this.#isCurrent(token)) return this.#cancelled();
       if (bytes) {
-        if (kind === "output") await this.#extractIfStale(collection, name, info.hash, bytes, token);
+        if (kind === "output") await this.#extractIfStale(collection, name, info.hash, bytes, token, null, flight);
         if (!this.#isCurrent(token)) return this.#cancelled();
         return { hash: info.hash, bytes, status: 200 };
       }
@@ -414,7 +414,7 @@ export class Ingest {
         const result = await this.#verifyOutput(token, name, stamp, expected, current, flight.priority,
           { flight, size: stat.size, budget: flight.budget });
         if (!current()) return obsolete();
-        if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token, stamp);
+        if (result.status === 200) await this.#extractIfStale(collection, name, result.hash, result.bytes, token, stamp, flight);
         return result;
       }
       const item = observed;
@@ -429,7 +429,7 @@ export class Ingest {
       if (verifyStamp && !verifiedBytes(r, verifyStamp, item.size)) return { status: 409 };
       const stamp = r.stamp ?? null;
       if (!this.#isCurrent(token)) return this.#cancelled();
-      const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current });
+      const hash = await this.ingest(collection, name, kind, { bytes, stamp, token, expected, current, flight });
       if (!this.#isCurrent(token)) return this.#cancelled();
       return { hash, bytes, status: 200 };
     } catch (error) {
