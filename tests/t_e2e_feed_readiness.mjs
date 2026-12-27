@@ -1,6 +1,12 @@
 import { assertEquals } from "jsr:@std/assert";
 import { createRequire } from "node:module";
-const { settledFeed } = createRequire(import.meta.url)("./e2e/feed-readiness.cjs");
+const { settledFeed, feedGeometryReady } = createRequire(import.meta.url)("./e2e/feed-readiness.cjs");
+
+Deno.test("feed geometry requires rendered cards measured at the current column width", () => {
+  assertEquals(feedGeometryReady({ cards: 0, maxDelta: 0 }), false);
+  assertEquals(feedGeometryReady({ cards: 3, maxDelta: 885 }), false);
+  assertEquals(feedGeometryReady({ cards: 3, maxDelta: 0 }), true);
+});
 
 Deno.test("feed reference requires activity, virtualizer and published DOM offsets to settle", () => {
   let activity = "scrolling", scrollState = {}, top = 10;

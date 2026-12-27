@@ -10,4 +10,8 @@ async function waitForSettledFeed(page) {
     document.querySelector('#candidatesCol')))()`, 20000);
 }
 
-module.exports = { settledFeed, waitForSettledFeed };
+function feedGeometryReady(audit) {
+  return audit.cards > 0 && audit.maxDelta === 0;
+}
+
+module.exports = { settledFeed, waitForSettledFeed, feedGeometryReady };

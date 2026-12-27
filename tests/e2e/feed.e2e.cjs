@@ -9,6 +9,7 @@
 const { CDP, sleep, collectPageErrors } = require("./cdp.cjs");
 const { workPath, temporaryPath } = require("./paths.cjs");
 const { judgeRailMotion } = require("./rail-motion.cjs");
+const { feedGeometryReady } = require("./feed-readiness.cjs");
 
 const ENGINE = process.env.E2E_ENGINE ?? "http://127.0.0.1:18260";
 const KZ = `(await import("/store/instance.js")).appStore`;
@@ -41,11 +42,15 @@ const AUDIT = `(async () => {
   }
   const cur = document.querySelector(".card.current");
   return {
-    cards: cards.length, nullSize, maxDelta,
+    cards: cards.length, nullSize, maxDelta, width: colW,
     currentTop: cur ? cur.getBoundingClientRect().top : null,
     scrollTop: col.scrollTop,
   };
 })()`;
+
+async function waitForFeedGeometry(page) {
+  await page.poll(`(async()=>(${feedGeometryReady.toString()})(await ${AUDIT}))()`, 10000);
+}
 
 async function railMotion(page) {
   await page.evaluate(`(async () => {
@@ -324,10 +329,7 @@ async function railMotion(page) {
       && fixedGlow.border === 'rgb(255, 136, 0)', JSON.stringify(fixedGlow));
   await page.evaluate(`(async () => ${KZ}.actions.current.set('fixture-dir', 'flux-basic.png'))()`);
   await page.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 900, deviceScaleFactor: 1, mobile: false });
-  await page.poll(`(async () => {
-    const audit = await ${AUDIT};
-    return audit.cards > 0 && audit.maxDelta === 0;
-  })()`, 10000);
+  await waitForFeedGeometry(page);
   const narrow = await page.evaluate(AUDIT);
   check("narrow viewport: icon controls preserve exact card geometry", narrow.cards > 0 && narrow.nullSize === 0 && narrow.maxDelta === 0, JSON.stringify(narrow));
   const containment = await page.evaluate(`(() => {
@@ -346,10 +348,7 @@ async function railMotion(page) {
     kz.actions.anchors.setPaneWidth(560);
     return previous;
   })()`);
-  await page.poll(`(async () => {
-    const audit = await ${AUDIT};
-    return audit.cards > 0 && audit.maxDelta === 0;
-  })()`, 10000);
+  await waitForFeedGeometry(page);
   await page.poll(`(() => {
     const el = document.querySelector('${card}');
     const bounds = el.getBoundingClientRect();
@@ -361,6 +360,7 @@ async function railMotion(page) {
   check("resized workspace: narrow feed actions fit with exact geometry on desktop", compressed.cards > 0 && compressed.nullSize === 0 && compressed.maxDelta === 0, JSON.stringify(compressed));
   await page.evaluate(`(async () => ${KZ}.actions.anchors.setPaneWidth(${compressedWidth}))()`);
   await page.send('Emulation.clearDeviceMetricsOverride');
+  await waitForFeedGeometry(page);
   const reordered = await page.evaluate(`(async () => {
     const kz = ${KZ};
     const { api } = await import('/js/api.mjs');
@@ -708,6 +708,7 @@ async function railMotion(page) {
     }
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
     await page.evaluate(`(async () => ${KZ}.actions.anchors.setPaneWidth(300))()`);
+    await waitForFeedGeometry(page);
   } catch (error) { check('topbar content-sized geometry', false, error.message); }
 
   // End-of-chain proof: real external completion -> listing -> real image
