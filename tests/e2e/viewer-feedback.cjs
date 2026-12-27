@@ -62,6 +62,23 @@ async function json(base, route, method = 'GET', data) {
     await page.clickAt(card(name) + ' .media-box img');
     await page.poll(accepted(name));
   };
+  const openVisible = async name => {
+    // clickAt deliberately recenters its target. That is a second scroll,
+    // not the wheel whose direction these cases are meant to exercise.
+    const point = await page.evaluate(`(()=>{
+      const image=document.querySelector(${q(card(name) + ' .media-box img')});
+      const r=image.getBoundingClientRect(),v=document.querySelector('#candidatesCol').getBoundingClientRect();
+      const left=Math.max(r.left,v.left,0),right=Math.min(r.right,v.right,innerWidth);
+      const top=Math.max(r.top,v.top,0),bottom=Math.min(r.bottom,v.bottom,innerHeight);
+      if(right<=left||bottom<=top)throw Error('wheel target is not visible');
+      return {x:(left+right)/2,y:(top+bottom)/2,top:document.querySelector('#candidatesCol').scrollTop};
+    })()`);
+    await page.mouse('mousePressed', point.x, point.y, { clickCount: 1, buttons: 1 });
+    await page.mouse('mouseReleased', point.x, point.y, { clickCount: 1, buttons: 0 });
+    await page.poll(accepted(name));
+    assert.equal(await page.evaluate('document.querySelector("#candidatesCol").scrollTop'), point.top,
+      'opening an already visible image cannot introduce another scroll');
+  };
   const close = async () => {
     await page.clickAt('#diffClose');
     // The viewer stays mounted when closed; assert that it no longer renders.
@@ -218,6 +235,61 @@ async function json(base, route, method = 'GET', data) {
   };
   const checkBar = async (name, state) => assert.deepEqual(barIssues(await barGeometry(), state), [], name);
 
+  const checkCoalescedWheel = async () => {
+    const results = [];
+    await setDownvoteHides(true);
+    await setDirection('newer');
+    await setDirection('auto');
+    try {
+      for (const preserve of ['default', false]) for (const expired of [false, true]) for (const initial of [-1, 1]) {
+        await page.evaluate(state(`s.actions.judgments.dispatch(${q(id(file(2)))},{type:'set',patch:{vote:null}})`));
+        await judgment(file(2), 'vote', false);
+        await page.evaluate('window.scrollOrderReload=true');
+        await page.send('Page.reload', { ignoreCache: true });
+        await page.poll('!window.scrollOrderReload&&document.readyState==="complete"');
+        await page.poll(state('s.state.images.length>=11&&!!s.state.currentEntry()'));
+        await showInFeed(file(7)); await open(file(7));
+        await page.evaluate(state(`s.actions.diff.step(${initial})`));
+        await page.poll(accepted(file(7 + initial))); await close();
+        await showInFeed(file(8));
+        await page.poll(state('s.state.feedActivity()==="settled"'));
+        // One JS turn: no native scroll event can publish the restore before
+        // the accepted wheel moves. No product-only diagnostic seam is needed.
+        const order = await page.evaluate(state(`(()=>{
+          const col=document.querySelector('#candidatesCol'),before=s.state.feedScrollTop();
+          s.actions.current.set(${q(source)},${q(file(2))});
+          s.actions.feed.restoreToIndex(s.state.currentEntry().index,${preserve === 'default' ? 'undefined' : '{preserveCurrent:false}'});
+          const restored=col.scrollTop,activity=s.state.feedActivity();
+          window.scrollOrderNow=Date.now;
+          if(${expired})Date.now=()=>window.scrollOrderNow()+1000;
+          const admission=s.actions.feed.wheel({media:false,ctrl:false,dx:0,dy:42,cancelable:true});
+          col.scrollTop+=42;
+          return {before,restored,activity,admission,applied:col.scrollTop,published:s.state.feedScrollTop()};
+        })()`));
+        assert(order.before > order.applied, 'restore moved upward despite the older wheel');
+        assert.equal(order.published, order.before, 'native restore event is still undelivered');
+        assert.equal(order.activity, 'settled', 'activity alone cannot acknowledge a restore');
+        assert.equal(order.applied, order.restored + 42);
+        assert.equal(order.admission.prevent, false);
+        await page.poll(state(`s.state.feedScrollTop()===${order.applied}&&s.state.feedActivity()==="settled"`));
+        await page.evaluate('Date.now=window.scrollOrderNow;delete window.scrollOrderNow');
+        await page.poll(`document.querySelector(${q(card(file(2)) + ' .media-box img')})?.naturalWidth>0`);
+        await openVisible(file(2)); await page.clickAt(row + ' .down'); await judgment(file(2), 'vote', 'down');
+        await page.poll(accepted(file(3)));
+        results.push({ preserve, expired, initial, order, replacement: file(3) });
+        fs.writeFileSync(path.join(evidence, 'coalesced-wheel.json'), q(results));
+        await close();
+      }
+    } finally {
+      await page.evaluate('if(window.scrollOrderNow){Date.now=window.scrollOrderNow;delete window.scrollOrderNow}');
+    }
+    await page.evaluate(state(`s.actions.judgments.dispatch(${q(id(file(2)))},{type:'set',patch:{vote:null}})`));
+    await judgment(file(2), 'vote', false);
+    await setDownvoteHides(false);
+    await showInFeed(file(4));
+    ok('all eight same-turn restore/wheel orders select the older accepted image');
+  };
+
   try {
     const target = file(4), neighbor = file(5);
     await size(1440, 900);
@@ -226,6 +298,7 @@ async function json(base, route, method = 'GET', data) {
     assert.deepEqual(await page.evaluate(state('s.state.images.slice(0,11).map(e=>e.filename)')), names);
     await setDownvoteHides(false);
     await showInFeed(target);
+    await checkCoalescedWheel();
     const describe = selector => page.evaluate(`[...document.querySelectorAll(${q(selector + ' button')})].map(b=>({variant:b.classList[1],title:b.title,svg:b.querySelector('svg')?.innerHTML,pressed:b.getAttribute('aria-pressed')}))`);
     const cardButtons = await describe(card(target) + ' .btnwrap');
     assert.deepEqual(cardButtons.map(b => b.variant), catalog);
@@ -392,7 +465,8 @@ async function json(base, route, method = 'GET', data) {
         await page.poll(state(`s.state.feedActivity() === 'settled'`));
         await travel(wheel);
       }
-      await open(start);
+      if (wheel) await openVisible(start);
+      else await open(start);
       await page.clickAt(row + ' .' + action);
       if (action === 'delete') {
         await page.poll('!!document.querySelector("#confirmPanel .confirm-ok")');

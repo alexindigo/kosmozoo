@@ -613,6 +613,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // the feed's scroll position — Grid's scroll handler is the ONLY writer;
   // the rail's wave bounds are the other consumer (one signal, both consumers)
   const [feedScrollTop, setFeedScrollTop] = createSignal(0);
+  // Applied coordinates can lead native event publication (or be coalesced).
+  // Direction is measured from the last applied write/event, not presentation.
+  let feedMotionOrigin = 0;
   // Presentation consumers follow actual motion, not coordinate rebasing.
   // Classification stays with this scroll owner, shared with current/settle.
   const [feedMotionRevision, setFeedMotionRevision] = createSignal(0);
@@ -647,7 +650,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // A wheel supersedes an index landing before native travel is applied.
       // Leave offset-based smooth glides alone: their wheel policy is separate.
       const vz = feedVirtualizer();
-      if (vz?.scrollState?.index != null) vz.scrollToOffset(col.scrollTop, { behavior: "instant" });
+      if (vz?.scrollState?.index != null) {
+        vz.scrollToOffset(col.scrollTop, { behavior: "instant" });
+        feedMotionOrigin = col.scrollTop;
+      }
     }
   }
 
@@ -658,7 +664,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     setBrowseRestore(null);
     setProgrammaticScrollUntil(0);
     expectWheelTravel(delta.dy);
-    col.scrollTo({ top: col.scrollTop + delta.dy, left: col.scrollLeft + delta.dx, behavior: "instant" });
+    const applied = writeFeedOffset("user", el =>
+      el.scrollTo({ top: el.scrollTop + delta.dy, left: el.scrollLeft + delta.dx, behavior: "instant" }));
+    // Unlike native wheels, released travel is already applied by this owner.
+    // Record it now; its later event has zero displacement from the new origin.
+    if (applied) recordFeedDirection(Math.sign(applied), feedScrollContext());
   }
 
   function feedWheel({ media, ctrl, dx, dy, cancelable = true }) {
@@ -718,21 +728,32 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   }
 
   function publishFeedScroll(top, kind) {
+    feedMotionOrigin = top;
     if (top !== feedScrollTop() && kind !== "compensation" && kind !== "landing") setFeedMotionRevision(v => v + 1);
     setFeedScrollTop(top);
+  }
+
+  function feedScrollContext() {
+    return { session: sourceSession, revision: browseRevision,
+      virtualizer: feedVirtualizer(), col: feedScrollEl(), commitEligible: !sourceSession?.loading };
+  }
+
+  function recordFeedDirection(direction, scheduled) {
+    if (validScrollContext(scheduled) && !st.diff.open && !suppressSettleCurrent() &&
+        (!scrollQuiet() || direction === pendingWheelDirection)) lastFeedDirection = direction;
+    pendingWheelDirection = 0;
   }
 
   function feedScrolled(top) {
     if (disposed) return;
     wheelArbiter.scrolled(performance.now());
     top = top ?? feedScrollEl()?.scrollTop ?? 0;
-    const scheduled = { session: sourceSession, revision: browseRevision,
-      virtualizer: feedVirtualizer(), col: feedScrollEl(), commitEligible: !sourceSession?.loading };
+    const scheduled = feedScrollContext();
     if (!validAcquisitionContext(scheduled)) {
       batch(() => { const kind = programmaticMotion.classify(top); retireFeedScroll(); publishFeedScroll(top, kind); });
       return;
     }
-    const direction = Math.sign(top - feedScrollTop());
+    const direction = Math.sign(top - feedMotionOrigin);
     const request = browseRestore();
     const col = scheduled.col;
     if (request?.transitionMode === "feed" && col) {
@@ -751,9 +772,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
       // Native and deferred wheels both count after observed travel, even
       // while the snap quiet period still protects an earlier restore.
-      if (validScrollContext(scheduled) && !st.diff.open && !suppressSettleCurrent() &&
-          (!scrollQuiet() || direction === pendingWheelDirection)) lastFeedDirection = direction;
-      pendingWheelDirection = 0;
+      recordFeedDirection(direction, scheduled);
     }
     clearTimeout(feedSettleTimer);
     pendingFeedSettle = scheduled;
@@ -793,7 +812,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       feedSettleTimer = 0;
       pendingFeedSettle = null;
       programmaticMotion.retire();
-      pendingWheelDirection = 0;
+      // A prior write's settle may run after wheel admission but before its
+      // travel. Only observed travel or context retirement consumes that wheel.
       setSuppressSettleCurrent(false);
       setFeedActivity("settled");
     });
@@ -820,6 +840,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const before = col.scrollTop;
     write(col);
     const applied = col.scrollTop - before;
+    if (target === undefined) feedMotionOrigin = col.scrollTop;
     // Instant writes read the applied offset, including any native clamp.
     // Smooth writes register their endpoint; progress uses the existing quiet policy.
     if (target !== undefined ? target !== before : applied) programmaticMotion.expect(target ?? col.scrollTop, kind);
@@ -2846,6 +2867,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         batch(() => {
           if (seams.virtualizer !== (seamsIn?.virtualizer ?? null) || feedScrollEl() !== (seamsIn?.scrollEl ?? null)) retireFeedScroll();
           seams.virtualizer = seamsIn?.virtualizer ?? null;
+          feedMotionOrigin = seamsIn?.scrollEl?.scrollTop ?? 0;
           setFeedScrollEl(seamsIn?.scrollEl ?? null);
           setFeedVirtualizer(seamsIn?.virtualizer ?? null);
           setFeedRegistration(registration);

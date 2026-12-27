@@ -659,6 +659,110 @@ Deno.test("rail ownership: obsolete callback cannot commit or cancel a newer scr
   });
 });
 
+async function withScrollClock(run) {
+  await withBrowse(async ({ store, ...rest }) => {
+    const originalTimeout = globalThis.setTimeout, originalNow = Date.now, settles = [];
+    let now = originalNow();
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      if (delay === 150) { settles.push(callback); return 0; }
+      return originalTimeout(callback, delay, ...args);
+    };
+    Date.now = () => now;
+    const col = { scrollTop: 4000, clientHeight: 200, scrollHeight: 6000,
+      scrollTo({ top, behavior }) { if (behavior !== "smooth") this.scrollTop = Math.max(0, Math.min(5800, top)); } };
+    const virtualizer = new Virtualizer({
+      count: store.state.entriesWithKnownSize().length, estimateSize: () => 1000,
+      getItemKey: index => store.state.feedEntryAt(index).id,
+      getScrollElement: () => col,
+      scrollToFn: (top, options) => col.scrollTo({ top, behavior: options.behavior }),
+    });
+    virtualizer.scrollElement = col;
+    virtualizer.targetWindow = { requestAnimationFrame: () => 1 };
+    virtualizer.getScrollOffset = () => col.scrollTop;
+    virtualizer.getSize = () => col.clientHeight;
+    virtualizer.getMaxScrollOffset = () => col.scrollHeight - col.clientHeight;
+    try {
+      store.actions.feed.register({ scrollEl: col, virtualizer });
+      store.actions.feed.scrolled(col.scrollTop);
+      settles.at(-1)();
+      await run({ store, ...rest, col, virtualizer, settle: () => settles.at(-1)(), expire: () => { now += 1000; } });
+    } finally { globalThis.setTimeout = originalTimeout; Date.now = originalNow; }
+  });
+}
+
+function seedScrollDirection(store, direction) {
+  const names = store.state.images.map(e => e.filename);
+  store.actions.current.set("h", names[3 - direction]);
+  store.actions.diff.step(direction);
+  store.actions.current.set("h", names[2]);
+}
+
+async function assertOlderAfterVote(store) {
+  const names = store.state.images.map(e => e.filename);
+  store.actions.current.set("h", names[2]);
+  await store.handles.invoke("judgment.apply", { id: `h:${names[2]}`, intent: { type: "set", patch: { vote: "down" } } });
+  assertEquals(store.state.current()?.image, names[3], "Auto follows the accepted older travel");
+}
+
+for (const preserve of [undefined, false]) for (const expired of [false, true]) for (const initial of [-1, 1]) {
+  Deno.test(`motion origin: restore and wheel coalesce (${preserve}, expired=${expired}, initial=${initial})`, async () => {
+    await withScrollClock(async ({ store, col, settle, expire }) => {
+      seedScrollDirection(store, initial);
+      store.actions.feed.restoreToIndex(2, preserve === undefined ? undefined : { preserveCurrent: preserve });
+      const restored = col.scrollTop;
+      if (expired) expire();
+      store.actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: 42 });
+      col.scrollTop += 42;
+      store.actions.feed.scrolled(col.scrollTop);
+      assertEquals(col.scrollTop, restored + 42);
+      settle();
+      await assertOlderAfterVote(store);
+    });
+  });
+}
+
+Deno.test("motion origin: a delivered restore and its settle cannot consume an undelivered wheel", async () => {
+  await withScrollClock(async ({ store, col, settle }) => {
+    seedScrollDirection(store, -1);
+    store.actions.feed.restoreToIndex(2, { preserveCurrent: false });
+    store.actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: 42 });
+    store.actions.feed.scrolled(col.scrollTop); // restore event arrives first
+    settle(); // its deadline runs before the browser delivers wheel travel
+    col.scrollTop += 42;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    await assertOlderAfterVote(store);
+  });
+});
+
+Deno.test("motion origin: released media wheel records its applied travel before rebasing", async () => {
+  await withScrollClock(async ({ store, col, settle }) => {
+    seedScrollDirection(store, -1);
+    store.actions.feed.restoreToIndex(2);
+    const originalNow = performance.now;
+    const rested = performance.now() + 300;
+    try {
+      performance.now = () => rested;
+      assertEquals(store.actions.feed.wheel({ media: true, ctrl: false, dx: 0, dy: 60, cancelable: true }).prevent, true);
+    } finally { performance.now = originalNow; }
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    await assertOlderAfterVote(store);
+  });
+});
+
+for (const input of ["key", "touch"]) Deno.test(`motion origin: ${input} travel after a restore is measured from its applied offset`, async () => {
+  await withScrollClock(async ({ store, col, settle, expire }) => {
+    seedScrollDirection(store, -1);
+    store.actions.feed.restoreToIndex(2);
+    expire();
+    col.scrollTop += 42; // keys/touch report through the native scroll port, not the wheel port
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    await assertOlderAfterVote(store);
+  });
+});
+
 Deno.test("feed back to top replaces a pending index landing before reconciliation", async () => {
   await withBrowse(async ({ store }) => {
     let smoothTarget = null, landing = 800;
