@@ -11,6 +11,7 @@ export function makeProgrammaticMotion() {
   const expected = [];
   let landing = false;
   return {
+    hasLanding() { return landing; },
     expect(top, kind) {
       if (!Number.isFinite(top)) return;
       expected.push({ top, kind });

@@ -816,7 +816,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       if (scheduled.kind !== "clamp") programmaticMotion.retire();
       // A prior write's settle may run after wheel admission but before its
       // travel. Only observed travel or context retirement consumes that wheel.
-      if (scheduled.kind !== "clamp") setSuppressSettleCurrent(false);
+      // A clamp can replace a compensation's settle, but only a pending
+      // landing still owns protection after that clamp has settled.
+      if (!programmaticMotion.hasLanding()) setSuppressSettleCurrent(false);
       setFeedActivity("settled");
     });
     // 2. snap tidy — small, directional, capped; never while a programmatic

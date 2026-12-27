@@ -374,15 +374,18 @@ function transitionFeed(store, land) {
 Deno.test("programmatic motion: match and consume individual offsets in either event order", () => {
   for (const reverse of [false, true]) {
     const motion = makeProgrammaticMotion();
+    assertEquals(motion.hasLanding(), false);
     const writes = [[25, "landing"], [75, "compensation"]];
     for (const [top, kind] of writes) motion.expect(top, kind);
     for (const [top, kind] of reverse ? writes.toReversed() : writes) {
       assertEquals(motion.classify(top + 1), kind, "native rounding does not change ownership");
       assertEquals(motion.classify(top), "user", "a matched offset cannot consume a later event");
     }
+    assertEquals(motion.hasLanding(), true, "consuming offsets does not retire landing protection");
     motion.expect(100, "restore");
     assertEquals(motion.classify(101.5), "user");
     assertEquals(motion.retire(), true, "a landing owns protection through its settle");
+    assertEquals(motion.hasLanding(), false);
     assertEquals(motion.classify(100), "user", "retirement discards all unobserved writes");
     assertEquals(motion.retire(), false);
   }
@@ -735,6 +738,30 @@ for (const travel of [false, true]) Deno.test(`layout clamp: preserves current u
     settle();
     if (travel) assert(store.state.current()?.image !== before.image, "real travel restores selection in the same gesture");
     else assertEquals(store.state.current(), before, "clamp settlement cannot choose a new current");
+  });
+});
+
+for (const landing of [false, true]) Deno.test(`layout clamp: retires compensation suppression but retains a pending landing (landing=${landing})`, async () => {
+  await withScrollClock(({ store, col, settle }) => {
+    store.actions.current.set("h", "b/target.png");
+    store.actions.feed.compensate(100);
+    store.actions.feed.scrolled(col.scrollTop);
+    assertEquals(store.state.feedDiagnostics().suppressSettleCurrent, true);
+    if (landing) store.actions.feed.restoreToIndex(4);
+
+    // The clamp replaces the compensation's undelivered settle callback.
+    col.scrollHeight = 1200;
+    col.scrollTop = 1000;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    assertEquals(store.state.current()?.image, "b/target.png", "the clamp cannot select");
+    const suppressed = store.state.feedDiagnostics().suppressSettleCurrent;
+
+    col.scrollTop = 900;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    assertEquals(store.state.current()?.image, "a/visible.png", "the next real user stop must select");
+    assertEquals(suppressed, landing, "only a pending landing retains suppression through the clamp");
   });
 });
 
