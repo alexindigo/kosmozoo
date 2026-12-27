@@ -9,6 +9,7 @@ import { clientInventory } from "./helpers/client-inventory.mjs";
 import { sourceCollections } from "./helpers/source-stream.mjs";
 import { isEntryName } from "../src/entry-path.mjs";
 import { Virtualizer } from "../client/vendor/tanstack/virtual-core.mjs";
+import { makeFeedCompensation } from "../client-solid/store/feed-compensation.js";
 
 function storage(initial = {}) {
   const values = new Map(Object.entries(initial));
@@ -760,6 +761,80 @@ for (const input of ["key", "touch"]) Deno.test(`motion origin: ${input} travel 
     store.actions.feed.scrolled(col.scrollTop);
     settle();
     await assertOlderAfterVote(store);
+  });
+});
+
+for (const absolute of ["restore", "landing", "top"]) Deno.test(`compensation order: ${absolute} supersedes an older queued delta and virtual offset`, async () => {
+  await withScrollClock(({ store, col, virtualizer }) => {
+    virtualizer.getScrollOffset = () => virtualizer.scrollOffset ?? col.scrollTop;
+    const count = store.state.feedAbsoluteWrites?.() ?? 0;
+    virtualizer.scrollOffset = col.scrollTop + 2000; // Grid rebase before render
+    if (absolute === "top") store.actions.feed.scrollTop();
+    else {
+      if (absolute === "landing") store.actions.current.set("h", "root.png");
+      store.actions.feed.restoreToIndex(0, { preserveCurrent: absolute === "landing" });
+    }
+    const applied = col.scrollTop; // smooth top has not applied its destination
+    assertEquals(virtualizer.scrollOffset, applied, "new window starts at the DOM, not the superseded pre-render rebase");
+    store.actions.feed.compensate(2000, count);
+    assertEquals(col.scrollTop, applied, "old compensation cannot move the newer absolute target");
+    assertEquals(virtualizer.scrollOffset, applied);
+    assertEquals(virtualizer.getVirtualItems()[0]?.index, Math.max(0, Math.floor(applied / 1000) - 1));
+  });
+});
+
+Deno.test("compensation order: ordinary scrolling retains a queued compensation", async () => {
+  await withScrollClock(({ store, col, virtualizer }) => {
+    const count = store.state.feedAbsoluteWrites?.() ?? 0;
+    col.scrollTop += 42;
+    store.actions.feed.scrolled(col.scrollTop);
+    virtualizer.scrollOffset = col.scrollTop + 100;
+    const before = col.scrollTop;
+    store.actions.feed.compensate(100, count);
+    assertEquals(col.scrollTop, before + 100);
+    assertEquals(store.state.feedAbsoluteWrites?.() ?? 0, count, "relative motion does not supersede compensation");
+  });
+});
+
+Deno.test("compensation order: a later merge drops the old pending part before deriving its window", async () => {
+  await withScrollClock(({ store, col, virtualizer }) => {
+    virtualizer.getScrollOffset = () => virtualizer.scrollOffset ?? col.scrollTop;
+    const pending = makeFeedCompensation({
+      writes: store.state.feedAbsoluteWrites, scrollTop: () => col.scrollTop,
+      rebase: top => { virtualizer.scrollOffset = top; },
+    });
+    pending.add(2000);
+    assertEquals(virtualizer.scrollOffset, 6000);
+    store.actions.feed.restoreToIndex(0);
+    const restored = col.scrollTop;
+    assertEquals(pending.top(), restored, "the next layout anchors at the new absolute position");
+    pending.add(100);
+    assertEquals(virtualizer.scrollOffset, restored + 100, "only the new merge rebases the next window");
+    const next = pending.take();
+    assertEquals(next.delta, 100);
+    store.actions.feed.compensate(next.delta, next.count);
+    assertEquals(col.scrollTop, restored + 100);
+    assertEquals(pending.take().delta, 0, "the render effect consumes a delta only once");
+    assertEquals(virtualizer.getVirtualItems()[0].key, "h:root.png");
+
+    pending.add(100);
+    col.scrollTop += 42; store.actions.feed.scrolled(col.scrollTop);
+    pending.add(50);
+    assertEquals(pending.snapshot().delta, 150, "native scrolling does not invalidate the queued frame");
+    const scrolling = pending.take(), before = col.scrollTop;
+    store.actions.feed.compensate(scrolling.delta, scrolling.count);
+    assertEquals(col.scrollTop, before + 150);
+  });
+});
+
+Deno.test("feed diagnostics: expose copied pending coordinates, not mutable navigation ownership", async () => {
+  await withScrollClock(({ store }) => {
+    const state = store.state.feedDiagnostics();
+    assertEquals(state.absoluteWrites, store.state.feedAbsoluteWrites());
+    assertEquals(state.browseRestore, null);
+    assertEquals(state.pendingCompensation, null);
+    state.activity = "changed";
+    assertEquals(store.state.feedDiagnostics().activity, "settled");
   });
 });
 

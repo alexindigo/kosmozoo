@@ -17,6 +17,7 @@ import { For, Show } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { useAppStore } from "../store/app-store.js";
 import { WINDOW_PAD } from "../store/image-window.js";
+import { makeFeedCompensation } from "../store/feed-compensation.js";
 import { cardHeight, feedOffsets, feedEntryAtOffset, gridGapPx, measureGeometry, invalidateGeometry, geometryMeasured } from "../store/sizes.js";
 import { Card } from "./Card.js";
 import { EntryActions } from "./EntryActions.js";
@@ -71,7 +72,11 @@ export function Grid() {
   let prevList = null;
   let prevMerge = -1;
   let previous = null;
-  let pendingCompensation = 0;
+  const pendingCompensation = makeFeedCompensation({
+    writes: store.state.feedAbsoluteWrites,
+    scrollTop: () => col?.scrollTop ?? 0,
+    rebase: top => { if (virtualizer && virtualizer.scrollOffset != null) virtualizer.scrollOffset = top; },
+  });
   const layout = createMemo(() => {
     const { width, height } = viewportSize();
     if (!width || !height || !geometryMeasured()) return null;
@@ -87,6 +92,7 @@ export function Grid() {
     };
   });
   const feed = createMemo(() => {
+    const top = pendingCompensation.top();
     const v = store.state.view();
     const list = store.state.entriesWithKnownSize();
     const merge = store.state.feedMergeNonce();
@@ -98,13 +104,11 @@ export function Grid() {
     const landing = (prevView === v && prevList && prevList !== list) || merge !== prevMerge;
     if (landing && previous && next && col) {
       // the actual position includes a compensation not yet written to the DOM
-      const top = col.scrollTop + pendingCompensation;
       const anchorId = feedEntryAtOffset(previous.order, previous.offsets, top);
       if (anchorId != null && next.offsets.has(anchorId)) {
         const delta = next.offsets.get(anchorId) - previous.offsets.get(anchorId);
         if (delta !== 0) {
-          pendingCompensation += delta;
-          if (virtualizer && virtualizer.scrollOffset != null) virtualizer.scrollOffset = Math.max(0, top + delta);
+          pendingCompensation.add(delta);
         }
       }
     }
@@ -137,7 +141,7 @@ export function Grid() {
   onMount(() => {
     // Register the not-ready view first. Publishing the measured layout
     // below re-renders the virtual spacers before the Store's landing effect.
-    const unregister = store.actions.feed.register({ virtualizer, scrollEl: col,
+    const unregister = store.actions.feed.register({ virtualizer, scrollEl: col, pendingCompensation: pendingCompensation.snapshot,
       viewport: () => ({ ...viewportSize(), ready: layout() !== null, items: virtualizer.getVirtualItems() }) });
     onCleanup(unregister);
     // scrolling is render + rail tracking only; the model (current selection,
@@ -171,10 +175,8 @@ export function Grid() {
   // container follows once the render has laid out the new spacers.
   createEffect(() => {
     feed();
-    if (!pendingCompensation) return;
-    const delta = pendingCompensation;
-    pendingCompensation = 0;
-    store.actions.feed.compensate(delta);
+    const { delta, count } = pendingCompensation.take();
+    if (delta) store.actions.feed.compensate(delta, count);
   });
 
   const items = () => virtualizer.getVirtualItems();

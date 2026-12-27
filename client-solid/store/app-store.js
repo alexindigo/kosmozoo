@@ -616,6 +616,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // Applied coordinates can lead native event publication (or be coalesced).
   // Direction is measured from the last applied write/event, not presentation.
   let feedMotionOrigin = 0;
+  let absoluteFeedWrites = 0;
   // Presentation consumers follow actual motion, not coordinate rebasing.
   // Classification stays with this scroll owner, shared with current/settle.
   const [feedMotionRevision, setFeedMotionRevision] = createSignal(0);
@@ -834,12 +835,24 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // displacement, so the settle's net travel stays the user's own however late
   // its timer runs — a landing can never invite the snap tidy. No wall-clock
   // window takes part; the settle it triggers keeps current.
+  function rebaseFeedVirtualizer() {
+    const col = feedScrollEl(), vz = feedVirtualizer();
+    if (col && vz) vz.scrollOffset = col.scrollTop;
+  }
+
   function writeFeedOffset(kind, write, target) {
     const col = feedScrollEl();
     if (!col) return 0;
     const before = col.scrollTop;
     write(col);
     const applied = col.scrollTop - before;
+    if (kind === "restore" || kind === "landing") {
+      absoluteFeedWrites++;
+      // Grid may already have rebased a not-yet-applied compensation. The
+      // next virtual window belongs to this newer absolute write, even at a
+      // clamp or while a smooth destination has not yet been applied.
+      rebaseFeedVirtualizer();
+    }
     if (target === undefined) feedMotionOrigin = col.scrollTop;
     // Instant writes read the applied offset, including any native clamp.
     // Smooth writes register their endpoint; progress uses the existing quiet policy.
@@ -856,7 +869,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     writeFeedOffset("restore", () => feedVirtualizer()?.scrollToOffset(top, { behavior: "smooth" }), Math.min(top, max));
   }
 
-  function compensateFeed(delta) {
+  function compensateFeed(delta, count = absoluteFeedWrites) {
+    if (count !== absoluteFeedWrites) { rebaseFeedVirtualizer(); return; }
     const col = feedScrollEl();
     if (!col || !delta || browseRestore()?.transitionMode || landingPriority) return;
     const applied = writeFeedOffset("compensation", el => { el.scrollTop += delta; });
@@ -864,6 +878,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     if (!applied) return;
     setSuppressSettleCurrent(true);
     if (gestureStart != null) gestureStart += applied;
+  }
+
+  function feedDiagnostics() {
+    const request = browseRestore();
+    return {
+      motionOrigin: feedMotionOrigin, absoluteWrites: absoluteFeedWrites,
+      pendingWheelDirection, activity: feedActivity(), suppressSettleCurrent: suppressSettleCurrent(),
+      browseRestore: request ? { id: request.id, revision: request.revision,
+        transitionMode: request.transitionMode, top: request.top } : null,
+      pendingCompensation: feedRegistration()?.pendingCompensation?.() ?? null,
+    };
   }
 
   function restoreToIndex(idx, { preserveCurrent = idx >= 0 && st.images[idx]?.id === currentEntry()?.entry.id } = {}) {
@@ -3372,6 +3397,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     },
     feedScrollEl,
     feedScrollTop,
+    feedAbsoluteWrites: () => absoluteFeedWrites,
+    feedDiagnostics,
     feedMotionRevision,
     feedMergeNonce,
     feedVirtualizer,
