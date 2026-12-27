@@ -4,4 +4,15 @@ function decodedRootImage(image, search) {
   return new URL(image.src).search === search && image.naturalWidth > 0;
 }
 
-module.exports = { decodedRootImage };
+function acceptedFaceRecordForHash(record, hash) {
+  return !!hash && record?.image?.hash === hash ? record : false;
+}
+
+async function waitForAcceptedFaceRecord(page, side, hash) {
+  return page.poll(`(async()=>{
+    const store=(await import('/store/instance.js')).appStore;
+    return (${acceptedFaceRecordForHash.toString()})(store.actions['face-alignment'].acceptedRecord(${JSON.stringify(side)}),${JSON.stringify(hash)});
+  })()`, 20000);
+}
+
+module.exports = { decodedRootImage, acceptedFaceRecordForHash, waitForAcceptedFaceRecord };
