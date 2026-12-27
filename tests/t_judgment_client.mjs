@@ -582,6 +582,54 @@ Deno.test("down-vote Undo: one bulk toast restores each successful entry's own v
   });
 });
 
+function undoClock() {
+  const set = globalThis.setTimeout, clear = globalThis.clearTimeout, timers = new Map();
+  let now = 0, serial = 0;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    const id = --serial;
+    timers.set(id, { at: now + delay, run: () => callback(...args) });
+    return id;
+  };
+  globalThis.clearTimeout = id => { if (!timers.delete(id)) clear(id); };
+  return {
+    advance(ms) {
+      const end = now + ms;
+      while (true) {
+        const next = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        const [id, timer] = next;
+        timers.delete(id); now = timer.at; timer.run();
+      }
+      now = end;
+    },
+    restore() { globalThis.setTimeout = set; globalThis.clearTimeout = clear; },
+  };
+}
+
+for (const bulk of [false, true]) Deno.test(`down-vote Undo: ${bulk ? "bulk" : "single"} expires at exactly 5000 virtual milliseconds`, async () => {
+  await withStore(async ({ store }) => {
+    const clock = undoClock();
+    try {
+      if (bulk) {
+        for (const image of store.state.images) store.actions.selected.set(image.id, true);
+        await store.actions.bulk.vote("down");
+      } else await store.actions.judgments.setVote("h:a.png", "down");
+      const chips = store.state.chips.filter(chip => chip.action);
+      assertEquals(chips.length, 1);
+      const slot = chips[0].slot;
+      clock.advance(4999);
+      assertEquals(store.state.chips.filter(chip => chip.slot === slot).length, 1, "Undo remains before its deadline");
+      clock.advance(1);
+      assertEquals(store.state.chips.filter(chip => chip.slot === slot).length, 0, "Undo expires at its deadline");
+      assertEquals(store.actions.status.run(slot), undefined, "expired Undo cannot write");
+      assertEquals(store.state.images.map(image => image.judgment.vote), bulk ? ["down", "down"] : ["down", "up"]);
+    } finally {
+      for (const chip of [...store.state.chips]) store.actions.status.dismiss(chip.slot);
+      clock.restore();
+    }
+  });
+});
+
 Deno.test("down-vote Undo: separate events are independent; repeated down sets and toggle-off are quiet", async () => {
   await withStore(async ({ store }) => {
     await store.actions.judgments.setVote("h:a.png", "down");
