@@ -76,7 +76,7 @@ function browser(url) {
   const entries = [new URL(url, "http://test")];
   let position = 0;
   const location = {};
-  const sync = () => Object.assign(location, { pathname: entries[position].pathname, search: entries[position].search, hash: entries[position].hash });
+  const sync = () => Object.assign(location, { href: entries[position].href, pathname: entries[position].pathname, search: entries[position].search, hash: entries[position].hash });
   sync();
   const history = { state: null,
     replaceState(state, _, value) { this.state = state; entries[position] = new URL(value, entries[position]); sync(); },
@@ -771,12 +771,13 @@ Deno.test("layout clamp: route-adopted null and address survive settlement", asy
     await store.actions.route.changed();
     assertEquals(store.state.current(), null);
     const address = navigation.location.href;
+    assertEquals(address, "http://test/#h", "the mock exposes the route's actual address");
     col.scrollHeight = 1200;
     col.scrollTop = 1000;
     store.actions.feed.scrolled(col.scrollTop);
     settle();
+    assertEquals(navigation.location.href, address, "clamp settlement preserves the route address");
     assertEquals(store.state.current(), null);
-    assertEquals(navigation.location.href, address);
   });
 });
 
