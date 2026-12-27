@@ -121,8 +121,11 @@ const names = {
     await sleep(150);assert.equal(await page.evaluate(`!!document.querySelector('.fr-preview')`),false,'touch entry does not show a hover preview');
     await page.evaluate(`(async()=>${KZ}.actions.judgments.dispatch(${JSON.stringify('fake:'+names.top)},{type:'set',patch:{favorite:true,bookmark:null,vote:null}}))()`);
     const beforeHover=await tickStyle(names.top);
-    await move(names.top);await sleep(60);
+    await page.evaluate(`window.hoverClock=(${require('./timer-gate.cjs').createTimerGate.toString()})(window,120);true`);
+    await move(names.top);
     assert.equal(await page.evaluate(`!!document.querySelector('.fr-preview')`),false,'short hover does not acquire/show preview');
+    assert(await page.evaluate('hoverClock.pending>0'),'native hover scheduled its delayed preview');
+    await page.evaluate('hoverClock.restore();delete window.hoverClock');
     await shown(names.top);await page.poll(`document.querySelector('.fr-preview .media-box')?.classList.contains('ic-loaded')`);
     const highlighted=await tickStyle(names.top);
     assert.equal(highlighted.color,currentColor,'previewed tick uses foreground-bright, overriding treatment');

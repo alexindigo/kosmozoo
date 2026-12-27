@@ -8,8 +8,13 @@ const KZ = '(await import("/store/instance.js")).appStore';
 const target = '.card[data-name="flux-basic.png"]';
 const id = 'fixture-dir:flux-basic.png';
 
+async function installFeedbackClock(page) {
+  await page.evaluate(`window.feedbackClock=(${require('./timer-gate.cjs').createTimerGate.toString()})(window,1200);true`);
+}
+
 async function reloadFeedbackField(page) {
   await page.reload();
+  await installFeedbackClock(page);
   await page.poll(`(async () => { const s=${KZ}; return s.state.host()==='fixture-dir' && !s.state.inventory.loading && s.state.entriesWithKnownSize().length>1; })()`, 20000);
   await page.evaluate(`(async () => { const s=${KZ}; s.actions.current.set('fixture-dir','flux-basic.png'); s.actions.feed.restoreToIndex(s.state.images.findIndex(x=>x.id===${JSON.stringify(id)})); })()`);
   await page.poll(`!!document.querySelector('${target} textarea.neg')`);
@@ -65,6 +70,7 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
   })()`);
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
   await page.goto(ENGINE + '/#fixture-dir');
+  await installFeedbackClock(page);
   await page.poll(`(async () => { const s=${KZ}; return s.state.host()==='fixture-dir' && !s.state.inventory.loading && s.state.entriesWithKnownSize().length>1; })()`, 20000);
   await page.evaluate(`(async () => { const s=${KZ}; s.actions.diff.hide(); s.actions.current.set('fixture-dir','flux-basic.png'); s.actions.feed.restoreToIndex(s.state.images.findIndex(x=>x.id===${JSON.stringify(id)})); })()`);
   await page.poll(`!!document.querySelector('${target} textarea.pos')`);
@@ -103,10 +109,11 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
       assert.equal(await page.evaluate(`document.querySelectorAll('.card .note-actions.is-saved').length`), 1);
       await shot(`saved-${sign}`);
       records.push({sign,geometry:g});
+      await page.evaluate('feedbackClock.flush()');
       await page.poll(`!(${shown(sign)})`);
       assert.equal((await geometry()).fields[sign === 'neg' ? 0 : 1].buttonVisibility, 'visible');
     }
-    await page.evaluate('new Promise(r=>setTimeout(r,1300))');
+    await page.evaluate('feedbackClock.flush()');
   }
   fs.writeFileSync(`${evidence}/geometry.json`, JSON.stringify({initial,records}, null, 2));
   if (baseline) {
@@ -118,11 +125,7 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     // Inject only transport timing/failure, never confirmation state. Successful
     // requests still reach the isolated engine and its real SQLite judgment API.
     await page.evaluate(`(() => { const send=window.fetch.bind(window);
-      window.feedbackTransport={mode:'pass',held:0,failed:0,flashes:0,holdFlashes:false,flashCallbacks:[]};
-      const schedule=window.setTimeout.bind(window);
-      window.setTimeout=(fn,ms,...args)=>{const t=window.feedbackTransport;if(ms===1200){t.flashes++;
-        if(t.holdFlashes){const id=schedule(()=>{},60000);t.flashCallbacks.push({id,fn,args});return id;}}
-        return schedule(fn,ms,...args);};
+      window.feedbackTransport={mode:'pass',held:0,failed:0};
       window.fetch=async (...args) => { const t=window.feedbackTransport;
         if (String(args[0]).includes('/judgment') && args[1]?.method==='PATCH') {
           if(t.mode==='fail'){t.mode='pass';t.failed++;return new Response('fixture failure',{status:503});}
@@ -142,6 +145,7 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     await page.clickAt(target+' .copyable');
     await page.poll(`!!document.querySelector('${target} .copyable.copied')`);
     assert.equal(await page.evaluate(shown('pos')), true, 'filename flash is independent');
+    await page.evaluate('feedbackClock.flush()');
     await page.poll(`!(${shown('pos')})`);
 
     await page.evaluate(`feedbackTransport.mode='fail'`);
@@ -153,10 +157,10 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     await page.keyTrusted('Tab',{code:'Tab',vk:9});
     await saved('neg','failed draft');
     await page.poll(shown('neg'));
+    await page.evaluate('feedbackClock.flush()');
     await page.poll(`!(${shown('neg')})`);
     await page.evaluate(`(async()=>{const s=${KZ}; for(const chip of s.state.chips.filter(c=>c.kind==='error'))s.actions.status.dismiss(chip.slot);})()`);
 
-    await page.evaluate('feedbackTransport.holdFlashes=true');
     await input('pos','alternating positive',true);
     await page.poll(shown('pos'));
     await input('neg','alternating negative',true);
@@ -168,7 +172,8 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     assert.equal(await page.evaluate(shown('neg')),true);
     await page.keyTrusted('Tab',{code:'Tab',vk:9});
     await saved('pos','new edit clears positive');
-    await page.evaluate('feedbackTransport.holdFlashes=false; for(const {id,fn,args} of feedbackTransport.flashCallbacks.splice(0)){clearTimeout(id);fn(...args)}');
+    await page.poll(shown('pos'));
+    await page.evaluate('feedbackClock.flush()');
     await page.poll(`!(${shown('pos')}) && !(${shown('neg')})`);
 
     await page.evaluate(`(async()=>{const s=${KZ}, order=s.state.folderView(), i=order.indexOf(s.state.imageIdxById().get('${id}'));
@@ -177,17 +182,18 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     await page.clickAt(target+' .note-actions.positive .btnrow button');
     await saved('pos','copied neighbor draft');
     await page.poll(shown('pos'));
+    await page.evaluate('feedbackClock.flush()');
     await page.poll(`!(${shown('pos')})`);
 
     await page.evaluate(`feedbackTransport.mode='hold'`);
     await input('pos','retired request',true);
     await page.poll('feedbackTransport.held===2');
-    await page.evaluate(`window.feedbackRetired=document.querySelector('${target} textarea.pos'); feedbackTransport.beforeRetire=feedbackTransport.flashes`);
+    await page.evaluate(`window.feedbackRetired=document.querySelector('${target} textarea.pos'); feedbackTransport.beforeRetire=feedbackClock.scheduled`);
     await page.evaluate(`(async()=>${KZ}.actions.hosts.select('another'))()`);
     await page.poll('!feedbackRetired.isConnected');
     await page.evaluate('feedbackTransport.release()');
     await saved('pos','retired request');
-    assert.equal(await page.evaluate('feedbackTransport.flashes'),await page.evaluate('feedbackTransport.beforeRetire'),
+    assert.equal(await page.evaluate('feedbackClock.scheduled'),await page.evaluate('feedbackTransport.beforeRetire'),
       'unmounted success cannot schedule an orphan flash');
     await page.evaluate(`(async()=>${KZ}.actions.hosts.select('fixture-dir'))()`);
     await page.poll(`!!document.querySelector('${target} textarea.pos')`);
@@ -210,6 +216,7 @@ async function run({ page, evidence = process.env.E2E_EVIDENCE ?? workPath('arti
     assert(f.status.y>=f.row.y && f.status.bottom<=f.row.bottom);
     await shot('narrow-negative');
     records.push({name:'narrow',geometry:g});
+    await page.evaluate('feedbackClock.flush()');
     await page.poll(`!(${shown('neg')})`);
     await proveFailedFeedbackReload({ page, input, shown, saved });
     fs.writeFileSync(`${evidence}/geometry.json`,JSON.stringify({initial,records,
