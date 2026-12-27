@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
+const { waitForSettledFeed } = require('./feed-readiness.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:18261';
 const KZ = '(await import("/store/instance.js")).appStore';
@@ -103,12 +104,22 @@ async function filterMenu() {
     await page.evaluate(`document.querySelector('#filterMenu .favorite').focus()`);
     await shot('or-three'); await shot('or-sections-2x', '#filterMenu');
     await page.key('Escape'); await shot('header-on'); await shot('button-on-2x', '#filterBtn');
+    await waitForSettledFeed(page);
     const saved = await page.evaluate('location.href');
     const savedModel = await page.evaluate(`(async()=>${KZ}.state.feedFilter())()`);
+    const savedCurrent = await page.evaluate(`(async()=>${KZ}.state.current())()`);
     await invoke('entry.navigate', { source: 'fake', file: 'flux-lora.png' });
     await page.poll(`(async()=>${KZ}.state.filterSummary().length===0&&!location.search.includes('filter'))()`);
-    await page.evaluate('history.back()');
-    await page.poll(`location.href===${JSON.stringify(saved)}`);
+    await page.evaluate(`new Promise(resolve=>{addEventListener('popstate',()=>resolve(true),{once:true});history.back()})`);
+    try {
+      await waitForSettledFeed(page);
+      await page.poll(`location.href===${JSON.stringify(saved)}`);
+    }
+    catch (error) {
+      console.error('Back URL mismatch', { expected: saved, observed: await page.evaluate('location.href') });
+      throw error;
+    }
+    assert.deepEqual(await page.evaluate(`(async()=>${KZ}.state.current())()`), savedCurrent);
     assert.deepEqual(await page.evaluate(`(async()=>${KZ}.state.feedFilter())()`), savedModel);
     console.log('ok AND/OR, URL and Back restore conditions');
     await invoke('feed.filter.clear');

@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {CDP,collectPageErrors}=require('./cdp.cjs');
+const {waitForSettledFeed}=require('./feed-readiness.cjs');
 const ENGINE=process.env.E2E_ENGINE??'http://127.0.0.1:20480',FAKE=process.env.E2E_FAKE??'http://127.0.0.1:20482',KZ='(await import("/store/instance.js")).appStore';
 async function run(page){
   const run=require('node:crypto').randomUUID(),out=process.env.E2E_EVIDENCE,records=[];
@@ -17,7 +18,7 @@ async function run(page){
     await page.poll(`document.querySelector('.card[data-name="${name}"] .media-box')?.classList.contains('ic-loaded')`,30000);
     // Decoded media and two frames can precede landing reconciliation and its
     // settle tidy. The no-scroll assertion needs an actually stopped reference.
-    await page.poll(`(async()=>{const s=${KZ},v=s.state.feedVirtualizer(),col=document.querySelector('#candidatesCol');return s.state.feedActivity()==='settled'&&!v.scrollState&&s.state.feedScrollTop()===col.scrollTop})()`,20000);
+    await waitForSettledFeed(page);
     await frame();
   };
   const anchor=async()=>{await page.evaluate(`(async()=>{const s=${KZ};s.actions.ui.setFilter('');s.actions.folders.select('');const i=s.state.images.findIndex(e=>e.filename==='bulk-00035.png');s.actions.current.set('another','bulk-00035.png');s.actions.feed.restoreToIndex(i);})()`);await frame();};

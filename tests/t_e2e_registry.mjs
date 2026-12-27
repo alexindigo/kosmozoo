@@ -11,7 +11,7 @@ Deno.test("browser inventory accounts for 172 originals and every new source wit
   assertEquals(validateRegistry(source), []);
   const additions = ["settings-mutation-failures.cjs", "history-detail-freshness.cjs", "run-transport.cjs", "registry.cjs", "qualification-cases.cjs", "qualification-stack.cjs", "qualification-profile.cjs", "qualification-process.cjs", "qualification-materialize.cjs", "qualification-prerequisites.cjs", "qualification-build.cjs", "qualification-capabilities.cjs", "qualification-source.cjs", "qualify.cjs", "qualification-compat.cjs"];
   const qualificationHelpers = ["capability-frame-gate.cjs", "clear-errors-expectations.cjs", "name-paint.cjs", "ordered-fixture.cjs", "resource-readiness.cjs", "disabled-controls.cjs", "entry-read-helpers.cjs", "run-result.cjs", "failure-report.cjs", "scale-navigation.cjs", "presented-frame.cjs", "pointer-trace.cjs", "paused-request-gate.cjs", "rail-motion.cjs"];
-  additions.push(...qualificationHelpers);
+  additions.push(...qualificationHelpers, "feed-readiness.cjs");
   for (const file of qualificationHelpers) assertEquals(roles.find(item => item.file === file).roles, ["helper"]);
   const releaseStack = ["archive-zip-feed.cjs", "archive-zip-fake.mjs", "../helpers/zip.mjs"];
   additions.push("video-fixture.cjs", "background-entry.cjs");

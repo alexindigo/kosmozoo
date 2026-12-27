@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import { makeSourceBrowse, SOURCE_BROWSE_KEY } from "../client-solid/store/source-browse.js";
 import { makeAppStore } from "../client-solid/store/app-store.js";
 import { makeProgrammaticMotion } from "../client-solid/store/programmatic-motion.js";
+import * as motionPolicy from "../client-solid/store/programmatic-motion.js";
 import { api } from "../client/js/api.mjs";
 import { parseUrl, feedUrl, diffUrl } from "../client/js/route-parse.mjs";
 import { clientInventory } from "./helpers/client-inventory.mjs";
@@ -697,6 +698,71 @@ function seedScrollDirection(store, direction) {
   store.actions.diff.step(direction);
   store.actions.current.set("h", names[2]);
 }
+
+Deno.test("layout clamp: only an out-of-range origin arriving at the new end is a clamp", () => {
+  const clamp = motionPolicy.isLayoutClamp;
+  assertEquals(clamp(4000, 389, 389), true);
+  assertEquals(clamp(4000, 390, 389), true, "native rounding tolerance");
+  assertEquals(clamp(4000, 390.5, 389), false);
+  assertEquals(clamp(389, 389, 389), false, "already at the end");
+  assertEquals(clamp(300, 389, 389), false, "ordinary user travel to the end");
+  assertEquals(clamp(4000, 200, 389), false, "travel away from the clamped end");
+  assertEquals(clamp(10, 0, 0), true, "empty viewport");
+  assertEquals(clamp(NaN, 0, 0), false);
+});
+
+Deno.test("layout clamp: scroll notification before feed registration has no geometry", async () => {
+  await withBrowse(async ({ store }) => {
+    const before = store.state.current();
+    store.actions.feed.scrolled(0);
+    assertEquals(store.state.current(), before);
+  });
+});
+
+for (const travel of [false, true]) Deno.test(`layout clamp: preserves current until real travel (travel=${travel})`, async () => {
+  await withScrollClock(async ({ store, col, settle }) => {
+    store.actions.current.set("h", "root.png");
+    const before = store.state.current(), revision = store.state.feedMotionRevision();
+    col.scrollHeight = 1200;
+    col.scrollTop = 1000;
+    store.actions.feed.scrolled(col.scrollTop);
+    assertEquals(store.state.feedDiagnostics().motionOrigin, 1000);
+    assertEquals(store.state.feedMotionRevision(), revision, "clamp is not user motion");
+    if (travel) {
+      col.scrollTop = 900;
+      store.actions.feed.scrolled(col.scrollTop);
+    }
+    settle();
+    if (travel) assert(store.state.current()?.image !== before.image, "real travel restores selection in the same gesture");
+    else assertEquals(store.state.current(), before, "clamp settlement cannot choose a new current");
+  });
+});
+
+Deno.test("layout clamp: route-adopted null and address survive settlement", async () => {
+  await withScrollClock(async ({ store, col, settle, navigation }) => {
+    navigation.history.pushState(null, "", "/#h");
+    await store.actions.route.changed();
+    assertEquals(store.state.current(), null);
+    const address = navigation.location.href;
+    col.scrollHeight = 1200;
+    col.scrollTop = 1000;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    assertEquals(store.state.current(), null);
+    assertEquals(navigation.location.href, address);
+  });
+});
+
+Deno.test("layout clamp: backward clamp cannot replace the chosen older direction", async () => {
+  await withScrollClock(async ({ store, col, settle }) => {
+    seedScrollDirection(store, 1);
+    col.scrollHeight = 1200;
+    col.scrollTop = 1000;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    await assertOlderAfterVote(store);
+  });
+});
 
 async function assertOlderAfterVote(store) {
   const names = store.state.images.map(e => e.filename);

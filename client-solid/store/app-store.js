@@ -28,7 +28,7 @@ import { formatVersion } from "/shared/version.mjs";
 import { makeSourceBrowse } from "./source-browse.js";
 import { nextVisibleNeighbour } from "./next-visible-neighbour.js";
 import { selectFeedTarget } from "./feed-target.js";
-import { makeProgrammaticMotion, matchesScrollOffset } from "./programmatic-motion.js";
+import { makeProgrammaticMotion, isLayoutClamp } from "./programmatic-motion.js";
 import { candidatesViewPreference, normalizeTileSize } from "./candidates-view.js";
 import { makeSourceSelection } from "./source-selection.js";
 import { makeSourceFreshness } from "./source-freshness.js";
@@ -716,7 +716,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     !st.inventory.loading && scheduled.revision === browseRevision &&
     scheduled.virtualizer === feedVirtualizer() && scheduled.col === feedScrollEl();
   const validScrollContext = (scheduled) => validAcquisitionContext(scheduled) &&
-    scheduled.commitEligible !== false && !scheduled.session.loading;
+    scheduled.commitEligible !== false && scheduled.kind !== "clamp" && !scheduled.session.loading;
 
   function feedMarkerEntryId() {
     const committed = currentEntry()?.entry.id ?? null;
@@ -730,7 +730,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
 
   function publishFeedScroll(top, kind) {
     feedMotionOrigin = top;
-    if (top !== feedScrollTop() && kind !== "compensation" && kind !== "landing") setFeedMotionRevision(v => v + 1);
+    if (top !== feedScrollTop() && kind !== "compensation" && kind !== "landing" && kind !== "clamp") setFeedMotionRevision(v => v + 1);
     setFeedScrollTop(top);
   }
 
@@ -757,17 +757,18 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const direction = Math.sign(top - feedMotionOrigin);
     const request = browseRestore();
     const col = scheduled.col;
+    const max = col ? Math.max(0, col.scrollHeight - col.clientHeight) : NaN;
     if (request?.transitionMode === "feed" && col) {
-      const max = Math.max(0, col.scrollHeight - col.clientHeight);
       // The shrinking layout can clamp the viewport before the target has a
       // size. Classify the clamp as part of the pending landing, not travel.
-      if (request.top > max && matchesScrollOffset(top, max)) {
+      if (isLayoutClamp(request.top, top, max)) {
         request.top = max;
         programmaticMotion.expect(max, "landing");
         setSuppressSettleCurrent(true);
       }
     }
-    const kind = programmaticMotion.classify(top);
+    const kind = isLayoutClamp(feedMotionOrigin, top, max) ? "clamp" : programmaticMotion.classify(top);
+    scheduled.kind = kind;
     if (kind === "user" && direction) {
       cancelTransitionLanding();
       if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
@@ -812,17 +813,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       feedSettleTimer = 0;
       pendingFeedSettle = null;
-      programmaticMotion.retire();
+      if (scheduled.kind !== "clamp") programmaticMotion.retire();
       // A prior write's settle may run after wheel admission but before its
       // travel. Only observed travel or context retirement consumes that wheel.
-      setSuppressSettleCurrent(false);
+      if (scheduled.kind !== "clamp") setSuppressSettleCurrent(false);
       setFeedActivity("settled");
     });
     // 2. snap tidy — small, directional, capped; never while a programmatic
     // scroll is in flight or the workbench is open
     const net = gestureStart == null ? 0 : col.scrollTop - gestureStart;
     gestureStart = null;
-    if (scheduled.commitEligible && !scrollQuiet() && !st.diff.open) {
+    if (scheduled.commitEligible && scheduled.kind !== "clamp" && !scrollQuiet() && !st.diff.open) {
       if (snapTidy(col, vz.getVirtualItems(), { direction: Math.sign(net), net }, smoothFeedOffset)) quietScrolls();
     }
     // The owned readiness reconciliation observes the final stopped geometry.
