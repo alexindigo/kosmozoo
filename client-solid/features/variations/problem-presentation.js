@@ -72,8 +72,8 @@ export function historyPresentation(entry, context) {
   const recorded = summary.problems ?? (summary.leftovers ?? []).map(leftover => leftover.problem);
   // Older saved records may already contain the aggregate that the engine no
   // longer writes. Prefer its structured causes without rewriting the archive.
-  const failure = remainingRunError(summary.error, recorded.filter(problem => problem.detail !== summary.error));
-  const issues = recorded.filter(problem => problem.detail !== summary.error || failure === summary.error);
+  const failure = remainingRunError(summary.error, recorded.filter(problem => !summary.error || problem.detail !== summary.error));
+  const issues = recorded.filter(problem => !summary.error || problem.detail !== summary.error || failure === summary.error);
   if (failure && !issues.some(problem => problem.message === failure || problem.detail === failure)) issues.push(problemFrom(new Error(failure), { phase: "saved Run" }));
   return { option: historyOption(entry, context), full: historyFull(entry), counts: effects ? Object.entries({ queued: effects.confirmed, partial: effects.partial, unconfirmed: effects.unknown, unsent: effects.unsent, sent: effects.sent })
       .filter(([, count]) => count > 0).map(([label, count]) => `${count} ${label}`).join(", ") || "No jobs queued." : "Confirmed effect counts unavailable for this saved Run.",

@@ -29,3 +29,18 @@ Deno.test("saved presentation preserves independent aggregate failures beside st
     }
   }
 });
+
+for (const fields of [{}, { error: null }, { error: "" }]) {
+  Deno.test(`saved presentation retains all structured problems with error ${JSON.stringify(fields)}`, () => {
+    for (const detail of [{}, { detail: null }, { detail: "" }]) {
+      const problems = [
+        variationProblem("operation", { phase: "saved Run", detail: "independent failure" }),
+        { ...variationProblem("no-work", { phase: "preparation" }), ...detail },
+      ];
+      const rendered = historyPresentation({ id: "saved", createdAt: Date.now(), summary: { ...fields, problems } });
+      assertEquals(rendered.problems, problems);
+      for (const problem of problems) assertEquals(rendered.text.includes(problem.message), true);
+      assertEquals(history.remainingRunError(fields.error, problems), null);
+    }
+  });
+}
