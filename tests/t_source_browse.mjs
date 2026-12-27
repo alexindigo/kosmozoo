@@ -722,6 +722,120 @@ Deno.test("feed wheel retires an index landing without cancelling an existing sm
   });
 });
 
+Deno.test("current restore: resize before settlement keeps the selected entry without user travel", async () => {
+  await withBrowse(async ({ store }) => {
+    let stride = 1152;
+    const col = { scrollTop: 2500, clientHeight: 724, scrollHeight: 7000 };
+    const virtualizer = {
+      scrollToIndex(index) { col.scrollTop = Math.max(0, index * stride + (stride - col.clientHeight) / 2); },
+      getVirtualItems: () => store.state.entriesWithKnownSize().map((idx, index) =>
+        ({ key: store.state.images[idx].id, index, start: index * stride, end: (index + 1) * stride })),
+    };
+    store.actions.feed.register({ scrollEl: col, virtualizer });
+    store.actions.current.set("h", "root.png");
+    store.actions.feed.restoreToIndex(0);
+    store.actions.feed.scrolled(col.scrollTop);
+    stride = 571; col.clientHeight = 813;
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assertEquals(store.state.current().image, "root.png");
+    assertEquals(store.state.feedActivity(), "settled");
+    store.actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: 400 });
+    col.scrollTop += 400; store.actions.feed.scrolled(col.scrollTop);
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assertEquals(store.state.current().image, "a/visible.png", "real travel retires current landing");
+  });
+});
+
+Deno.test("current restore: physical clamps, consecutive landings and a different-entry reveal", async () => {
+  await withBrowse(async ({ store }) => {
+    const col = { scrollTop: 100, clientHeight: 300, scrollHeight: 600 };
+    const virtualizer = {
+      scrollToIndex(index) { col.scrollTop = Math.max(0, Math.min(300, index * 100 - 100)); },
+      getVirtualItems: () => store.state.entriesWithKnownSize().map((idx, index) =>
+        ({ key: store.state.images[idx].id, index, start: index * 100, end: (index + 1) * 100 })),
+    };
+    store.actions.feed.register({ scrollEl: col, virtualizer });
+    for (const index of [0, 5]) {
+      store.actions.current.set("h", store.state.images[index].filename);
+      store.actions.feed.restoreToIndex(index); store.actions.feed.scrolled(col.scrollTop);
+      col.clientHeight = 250;
+      await new Promise(resolve => setTimeout(resolve, 180));
+      assertEquals(store.state.current().image, store.state.images[index].filename);
+      col.clientHeight = 300;
+    }
+    for (const index of [1, 3]) {
+      store.actions.current.set("h", store.state.images[index].filename);
+      store.actions.feed.restoreToIndex(index); store.actions.feed.scrolled(col.scrollTop);
+    }
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assertEquals(store.state.current().image, store.state.images[3].filename);
+    store.actions.feed.reveal(4); store.actions.feed.scrolled(col.scrollTop);
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assertEquals(store.state.current().image, store.state.images[5].filename, "different-entry reveal keeps edge selection");
+  });
+});
+
+Deno.test("current restore: deferred size landing keeps current through a later resize", async () => {
+  const pending = "a/visible.png", OriginalImage = globalThis.Image, probes = [];
+  globalThis.Image = class {
+    constructor() { probes.push(this); }
+    naturalWidth = 200;
+    naturalHeight = 400;
+    removeAttribute(name) { delete this[name]; }
+  };
+  try {
+    await withBrowse(async ({ store }) => {
+      const lands = [], { col, setReady } = transitionFeed(store, (pos, _options, el) => {
+        lands.push(pos); el.scrollTop = pos * 100;
+      });
+      setReady(true);
+      await store.actions.current.navigate("h", pending);
+      await tick();
+      assertEquals(lands, [], "unknown size defers the navigation restore");
+      const probe = probes.find(image => image.src?.includes(encodeURIComponent(pending)));
+      assert(probe?.onload);
+      probe.onload();
+      assertEquals(lands.length, 1);
+      store.actions.feed.scrolled(col.scrollTop);
+      col.clientHeight = 400;
+      await new Promise(resolve => setTimeout(resolve, 180));
+      assertEquals(store.state.current().image, pending);
+      assertEquals(parseUrl().file, pending);
+    }, { pending });
+  } finally { if (OriginalImage === undefined) delete globalThis.Image; else globalThis.Image = OriginalImage; }
+});
+
+for (const input of ["wheel", "unregistered-native"]) Deno.test(`current restore: ${input} before resize retires protection before the queued settle`, async () => {
+  await withBrowse(({ store }) => {
+    let stride = 1152;
+    const col = { scrollTop: 2500, clientHeight: 724, scrollHeight: 7000 };
+    const virtualizer = {
+      scrollToIndex(index) { col.scrollTop = index * stride + (stride - col.clientHeight) / 2; },
+      getVirtualItems: () => store.state.entriesWithKnownSize().map((idx, index) =>
+        ({ key: store.state.images[idx].id, index, start: index * stride, end: (index + 1) * stride })),
+    };
+    store.actions.feed.register({ scrollEl: col, virtualizer });
+    const originalTimeout = globalThis.setTimeout, callbacks = [];
+    try {
+      globalThis.setTimeout = (callback, delay, ...args) => {
+        if (delay === 150) { callbacks.push(callback); return 0; }
+        return originalTimeout(callback, delay, ...args);
+      };
+      store.actions.current.set("h", "root.png");
+      store.actions.feed.restoreToIndex(0); store.actions.feed.scrolled(col.scrollTop);
+      if (input === "wheel") store.actions.feed.wheel({ media: false, ctrl: false, dx: 0, dy: 400 });
+      col.scrollTop += 400; store.actions.feed.scrolled(col.scrollTop);
+      stride = 571; col.clientHeight = 813;
+      assertEquals(store.state.current().image, "root.png", "selection waits for the owned settle");
+      callbacks[0]();
+      assertEquals(store.state.current().image, "root.png", "retired callback cannot commit");
+      callbacks.at(-1)();
+      assertEquals(store.state.current().image, "a/visible.png");
+      assertEquals(store.state.feedActivity(), "settled");
+    } finally { globalThis.setTimeout = originalTimeout; }
+  });
+});
+
 Deno.test("rail special motion: sparse known positions, compensation, quiet restore and workbench retain their current policy", async () => {
   await withBrowse(async ({ store, lists }) => {
     lists.h[1] = { ...lists.h[1], width: null, height: null };

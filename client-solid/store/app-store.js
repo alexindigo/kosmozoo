@@ -626,7 +626,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // a COMPENSATION scroll (landing/merge) is not motion at all: the settle
   // it triggers must not reassign current — the scroll exists to preserve
   // position, and with sub-card estimate error the viewport-middle pick
-  // would hop. Restores keep their snap-quiet but DO track current.
+  // would hop. Restoring the already-current entry also keeps current;
+  // different-entry reveals and offset restores still track the stopped range.
   const [suppressSettleCurrent, setSuppressSettleCurrent] = createSignal(false);
   const programmaticMotion = makeProgrammaticMotion();
   let landingPriority = null; // the transition's DOM write, through the current render turn
@@ -844,7 +845,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     if (gestureStart != null) gestureStart += applied;
   }
 
-  function restoreToIndex(idx, { preserveCurrent = false } = {}) {
+  function restoreToIndex(idx, { preserveCurrent = idx >= 0 && st.images[idx]?.id === currentEntry()?.entry.id } = {}) {
     if (idx < 0) return;
     // the virtualizer's index space is the size-known list (a subset of
     // view) — map into IT, not the view (they only coincide when every
