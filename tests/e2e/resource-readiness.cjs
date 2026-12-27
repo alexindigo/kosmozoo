@@ -15,4 +15,12 @@ async function waitForAcceptedFaceRecord(page, side, hash) {
   })()`, 20000);
 }
 
-module.exports = { decodedRootImage, acceptedFaceRecordForHash, waitForAcceptedFaceRecord };
+async function withHeldDetectorReplies(page, run) {
+  await page.send('Fetch.enable', { patterns: [{
+    urlPattern: '*/api/plugins/detector/detect', requestStage: 'Response',
+  }] });
+  try { return await run(); }
+  finally { await page.send('Fetch.disable'); }
+}
+
+module.exports = { decodedRootImage, acceptedFaceRecordForHash, waitForAcceptedFaceRecord, withHeldDetectorReplies };
