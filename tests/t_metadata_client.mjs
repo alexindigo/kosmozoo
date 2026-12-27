@@ -2,7 +2,31 @@ import { assert, assertEquals } from "jsr:@std/assert";
 import { createRoot, createMemo, createEffect, batch } from "solid-js";
 import { createStore } from "solid-js/store";
 import { makeAcquisition } from "../client-solid/store/acquisition.js";
-import { makeMetadata } from "../client-solid/store/metadata.js";
+import { makeMetadata, sameMetadata, shouldAdoptMetadata } from "../client-solid/store/metadata.js";
+
+Deno.test("metadata admission: stale or unknown freshness fills only empty entries; fresh graphs replace", () => {
+  const current = { seed: 2 }, incoming = { seed: 1 };
+  for (const extracted of [false, undefined, null]) {
+    assertEquals(shouldAdoptMetadata(null, incoming, extracted), true);
+    assertEquals(shouldAdoptMetadata(current, incoming, extracted), false);
+  }
+  assertEquals(shouldAdoptMetadata(current, incoming, true), true);
+  for (const extracted of [false, true, undefined]) {
+    for (const empty of [null, undefined]) {
+      assertEquals(shouldAdoptMetadata(current, empty, extracted), false);
+      assertEquals(shouldAdoptMetadata(null, empty, extracted), false);
+    }
+  }
+});
+
+Deno.test("metadata equality: JSON content, not key order or reactive bookkeeping", () => {
+  const [store] = createStore({ graph: { a: [1, null, { value: true }], b: "text" } });
+  assertEquals(sameMetadata(store.graph, { b: "text", a: [1, null, { value: true }] }), true);
+  for (const graph of [null, {}, { a: [2, null, { value: true }], b: "text" },
+    { a: [1, null], b: "text" }, { a: { 0: 1, 1: null, 2: { value: true } }, b: "text" }]) {
+    assertEquals(sameMetadata(store.graph, graph), false);
+  }
+});
 
 const flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); };
 const deferred = () => { let resolve; const promise = new Promise(yes => resolve = yes); return { promise, resolve }; };
@@ -23,6 +47,27 @@ function fixture(overrides = {}, policyOptions = {}) {
   return { owner, channel, acquisition, requests, reads, registries,
     dispose() { channel.dispose(); acquisition.dispose(); } };
 }
+
+for (const lane of ["delta", "want"]) Deno.test(`metadata ${lane}: graph freshness reaches the shared writer`, async () => {
+  const applied = [];
+  const reply = { v: 2, changed: true, pending: 0,
+    items: { "old.png": { seed: 1 }, "new.png": { seed: 2 } },
+    extracted: { "old.png": false, "new.png": true } };
+  const f = fixture({
+    want: async () => reply,
+    apply: (name, _meta, _dims, _owner, _snapshot, _revision, extracted) => {
+      applied.push([name, extracted]); return false;
+    },
+  });
+  try {
+    if (lane === "delta") await f.channel.accept(reply, f.owner);
+    else {
+      f.channel.request(["old.png", "new.png"].map(name => ({ id: `source:${name}`, filename: name })));
+      await flush();
+    }
+    assertEquals(applied, [["old.png", false], ["new.png", true]]);
+  } finally { f.dispose(); }
+});
 
 Deno.test("metadata wants: a stable foreground is acknowledged once across repeated landings; background is dimensions-only", async () => {
   const f = fixture();

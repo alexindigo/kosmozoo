@@ -16,7 +16,7 @@ export function HistoryDropdown(props) {
   const presentations = createMemo(() => props.state().items.map(entry => historyPresentation(entry, { entries: props.state().items })));
   const caption = () => props.selected ? historyPresentation(props.selected, { entries: props.state().items }).option.caption : "Recall a run...";
   let root, trigger, panel, list;
-  const close = () => { setOpen(false); trigger.focus(); };
+  const close = (restore = true) => { setOpen(false); if (restore) trigger.focus(); };
   const reveal = index => document.getElementById(`${listId}-option-${index}`)?.scrollIntoView({ block: "nearest" });
   const picker = makeHistoryPicker({ entries: () => props.state().items, selected: () => props.selected, recall: id => props.onRecall(id), close, reveal,
     changed: () => setVersion(v => v + 1) });
@@ -27,7 +27,7 @@ export function HistoryDropdown(props) {
     if (event.target !== list) return;
     const action = picker.key(event.key);
     if (!action) return;
-    if (!action.tab || event.shiftKey) event.preventDefault();
+    event.preventDefault();
     event.stopPropagation();
   };
   useClickOutside(() => root, () => { if (!suspended()) setOpen(false); });
@@ -51,9 +51,11 @@ export function HistoryDropdown(props) {
   });
   return <div class="vh-tools" ref={root}>
     <button ref={trigger} type="button" class="select-trigger control-size-md vh-trigger" aria-expanded={open()} aria-haspopup="listbox" aria-controls={listId} {...focusMemory(props.rememberFocus)}
+      onPointerDown={event => event.preventDefault()}
       onKeyDown={event => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); show(); } }}
       onClick={() => open() ? close() : show()}><Show when={props.selected}><span class="vh-sr-only">Saved run: </span></Show><SingleLineText value={caption()} /><Chevron /></button>
     <Show when={open()}><div ref={panel} popover="manual" class="vh-menu" inert={suspended() || !placed()}
+      onFocusOut={event => { if (!suspended()) picker.focusWithin(event.relatedTarget ? event.currentTarget.contains(event.relatedTarget) : null); }}
       style={{ left: `${placed()?.left ?? 0}px`, top: `${placed()?.top ?? 0}px`, width: `${placed()?.width ?? 320}px`, "max-height": `${placed()?.maxHeight ?? 320}px` }}>
       <div class="vh-menu-label"><div class="vh-menu-heading"><strong id={titleId}>Saved runs</strong><span>{props.state().items.length}{props.state().more ? "+" : ""} {props.state().items.length === 1 && !props.state().more ? "run" : "runs"}</span></div>
         <SingleLineText class="vh-scope" value={`Recall applies to ${props.bulk ? `these ${props.targetCount} images` : "this image"}`} /></div>

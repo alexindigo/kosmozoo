@@ -1,10 +1,11 @@
-import { assert, assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { createRoot } from "solid-js";
 import { makeAppStore } from "../client-solid/store/app-store.js";
 import { api } from "../client/js/api.mjs";
 import { sourceFrame, injectedSourceStream } from "./helpers/source-stream.mjs";
 import { clientInventory } from "./helpers/client-inventory.mjs";
 import { makeSourceDiscovery, knownCapabilities, enrichCapabilities, DISCOVERY_DEADLINE_MS } from "../client-solid/store/source-discovery.js";
+import { validateSourceSnapshot } from "../client/js/source-events.mjs";
 
 const flush = async () => { for (let i = 0; i < 80; i++) await Promise.resolve(); };
 const capabilities = (mode = "trash", supported = true) => ({ list: true, read: true, add: true,
@@ -39,6 +40,76 @@ Deno.test("source capabilities: new engine identity autonomously recovers withou
 });
 
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+
+const registryFrame = (revision, observation) => {
+  const frame = sourceFrame({ h: {}, peer: {} }, revision);
+  Object.assign(frame.sources.h, observation);
+  Object.assign(frame.sources.peer, { online: true, capabilities: capabilities(), stale: false });
+  return frame;
+};
+
+Deno.test("source registry events: accept a complete observation, reject partial and malformed observations", () => {
+  const frame = registryFrame(0, { online: null, capabilities: null, stale: false });
+  assertEquals(validateSourceSnapshot(frame), frame);
+  const partial = structuredClone(frame);
+  delete partial.sources.h.stale;
+  assertThrows(() => validateSourceSnapshot(partial), Error, "Invalid source snapshot");
+  for (const patch of [{ online: "unknown" }, { stale: 1 }, { capabilities: {} },
+    { capabilities: { ...capabilities(), subfolders: { supported: true, reason: 7 } } }]) {
+    const invalid = structuredClone(frame);
+    Object.assign(invalid.sources.h, patch);
+    assertThrows(() => validateSourceSnapshot(invalid), Error, "Invalid source snapshot");
+  }
+});
+
+Deno.test("source registry events: live recovery supersedes bootstrap and UI refresh only enqueues", async () => {
+  const saved = { ...api }, location = globalThis.location, history = globalThis.history;
+  const held = deferred(), legacy = sourceFrame({ h: {}, peer: {} });
+  const stream = injectedSourceStream(legacy);
+  let reads = 0, refreshes = 0, inventoryReads = 0, cleanup;
+  globalThis.location = { pathname: "/", search: "", hash: "#peer" };
+  globalThis.history = { state: null, replaceState() {}, pushState() {} };
+  api.collections = async () => { reads++; return await held.promise; };
+  api.refreshCollections = async () => { refreshes++; };
+  api.inventory = async () => {
+    inventoryReads++;
+    return clientInventory([{ name: "a.png", width: 100, height: 50, hash: "content" }], { coverage: "recursive" });
+  };
+  api.runtime = async () => ({ app: { version: "0.4.0" } });
+  api.meta = async () => ({ changed: false, pending: 0 }); api.want = async () => ({ pending: 0 });
+  api.nodes = async () => ({}); api.settings = async () => ({}); api.setSettings = async () => ({}); api.prefetch = async () => ({});
+  const store = createRoot(dispose => { cleanup = dispose; return makeAppStore({ subscribeSources: stream.subscribe, storage: null }); });
+  try {
+    await store.actions.boot(); await flush();
+    assertEquals(reads, 1);
+    const before = store.state.images[0], inventoryBefore = inventoryReads;
+    stream.snapshot(registryFrame(1, { online: null, capabilities: null, stale: false }));
+    assertEquals(store.state.hosts.h.online, null);
+    assertEquals(store.state.hosts.h.stale, false);
+    stream.snapshot(registryFrame(2, { online: true, capabilities: capabilities("hide"), stale: false }));
+    stream.snapshot(registryFrame(3, { online: false, capabilities: capabilities("hide"), stale: true }));
+    assertEquals(store.state.hosts.h.online, false);
+    assertEquals(store.state.hosts.h.stale, true);
+    assertEquals(store.state.hosts.h.capabilities.delete, "hide");
+    held.resolve(discovered(legacy)); await flush();
+    assertEquals(store.state.hosts.h.online, false);
+    assertEquals(store.state.hosts.h.capabilities.delete, "hide");
+    stream.snapshot(registryFrame(4, { online: true, capabilities: capabilities("hide"), stale: false }));
+    assertEquals(store.state.hosts.h.online, true);
+    assertEquals(store.state.hosts.h.stale, false);
+    assertEquals(store.state.images[0], before);
+    assertEquals(inventoryReads, inventoryBefore);
+    await store.actions.ui.refresh();
+    assertEquals(refreshes, 1);
+    assertEquals(reads, 1);
+    assertEquals(inventoryReads, inventoryBefore + 1);
+  } finally {
+    store.dispose(); cleanup(); store.actions.status.clear("transient"); Object.assign(api, saved);
+    if (location === undefined) delete globalThis.location; else globalThis.location = location;
+    if (history === undefined) delete globalThis.history; else globalThis.history = history;
+  }
+});
+
 function clock() {
   let now = 0, next = 0;
   const timers = new Map(), delays = [];

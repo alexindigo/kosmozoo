@@ -1,6 +1,6 @@
 import { assertEquals } from "jsr:@std/assert";
 import { mediaGeometry, mediaViewRect } from "../client-solid/store/media-geometry.js";
-import { cardHeight, measureGeometry, invalidateGeometry } from "../client-solid/store/sizes.js";
+import { cardHeight, measureGeometry, invalidateGeometry, makeSizes } from "../client-solid/store/sizes.js";
 
 Deno.test("media geometry: natural-size cap, hugging and 16:9 minimum are one rule", () => {
   assertEquals(mediaGeometry({ width: 720, size: { w: 640, h: 640 } }),
@@ -30,4 +30,23 @@ Deno.test("feed height reserves the stable controls row even for a failed playab
   assertEquals(cardHeight({ w: 640, h: 640 }, 760), 640 + 139);
   assertEquals(cardHeight({ w: 1024, h: 1024, failed: true, kind: "video" }, 760), 720 + 42 + 139);
   invalidateGeometry();
+});
+
+Deno.test("archive geometry: immediately size-ready and compact with no playback row", () => {
+  const entry = { id: "source:icons.ZIP", filename: "icons.ZIP" };
+  const sizes = makeSizes({ srcFor: () => null, imageAt: () => entry, entryFor: () => entry });
+  try {
+    const size = sizes.sizeFor(entry);
+    assertEquals(size, { w: 1024, h: 160, kind: "archive" });
+    assertEquals(sizes.sizeFor({ ...entry, width: 256, height: 256 }), size, "listing dimensions cannot resize an archive");
+    assertEquals(mediaGeometry({ width: 720, size }).height, 112.5);
+    assertEquals(mediaGeometry({ width: 1400, size }).height, 218.75);
+    invalidateGeometry();
+    const rect = (width, height) => ({ getBoundingClientRect: () => ({ width, height }) });
+    measureGeometry({ ...rect(744, 140), querySelector: selector => selector === ".imgwrap" ? rect(720, 1) : rect(720, 42) }, 760);
+    assertEquals(cardHeight(size, 760), Math.ceil(112.5 + 139));
+  } finally {
+    sizes.dispose();
+    invalidateGeometry();
+  }
 });

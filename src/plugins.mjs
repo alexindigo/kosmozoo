@@ -27,8 +27,60 @@ export function pluginDirs(env = Deno.env.toObject()) {
   return dirs;
 }
 
+// Resolve the entire discovery pass before any plugin code can run.
+export async function selectPluginCandidates(dirs) {
+  const candidates = new Map();
+  for (const dir of dirs) {
+    let entries;
+    try { entries = await readdir(dir); }
+    catch (error) { if (isAbsent(error)) continue; throw error; }
+    for (const name of entries.sort()) {
+      if (candidates.has(name)) continue;
+      const pdir = join(dir, name);
+      try { if (!(await stat(pdir)).isDirectory()) continue; }
+      catch (error) { if (isAbsent(error)) continue; throw error; }
+      candidates.set(name, pdir);
+    }
+  }
+  return candidates;
+}
+
+function isAbsent(error) {
+  return error?.code === "ENOENT" || error?.code === "ENOTDIR";
+}
+
+// Only host-owned contributions are staged. Settings/file/network effects
+// remain trusted plugin effects, with no rollback or sandbox implied.
+export function makePluginRegistration(name) {
+  const capabilities = [], routes = [];
+  let open = true;
+  function assertOpen() {
+    if (!open) throw new Error(`Plugin ${name} registration is closed`);
+  }
+  function mode(id, def) {
+    assertOpen();
+    capabilities.push({ kind: "mode", id, ...def });
+  }
+  function alignment(id, def) {
+    assertOpen();
+    capabilities.push({ kind: "alignment", id, ...def });
+  }
+  function route(method, path, handler) {
+    assertOpen();
+    const fullPath = `/api/plugins/${name}${path}`;
+    routes.push({ method, path: fullPath, handler });
+    capabilities.push({ kind: "route", method, path: fullPath });
+  }
+  function close() {
+    open = false;
+    return { capabilities, routes };
+  }
+  return { mode, alignment, route, close };
+}
+
 export class PluginHost {
   #plugins = new Map(); // name -> { name, dir, capabilities, hasClient }
+  #attempts = new Map(); // name -> the single lifetime registration promise
   #store;
   #settings;
   #hosts;
@@ -48,60 +100,58 @@ export class PluginHost {
     this.#route = route;
   }
 
-  async discover() {
-    for (const dir of pluginDirs()) {
-      let entries;
-      try {
-        entries = await readdir(dir);
-      } catch { continue; } // absent tier is fine
-      for (const name of entries) {
-        const pdir = join(dir, name);
-        if (!(await stat(pdir)).isDirectory()) continue;
-        await this.load(name, pdir);
-      }
-    }
+  async discover(env = Deno.env.toObject()) {
+    const candidates = await selectPluginCandidates(pluginDirs(env));
+    for (const [name, dir] of candidates) await this.load(name, dir);
     return this.list();
   }
 
-  async load(name, dir) {
-    const caps = [];
-    const kz = this.#kz(name, caps);
+  load(name, dir) {
+    if (!this.#attempts.has(name)) {
+      // Claim synchronously, before file/import awaits or registration code.
+      this.#attempts.set(name, Promise.resolve().then(() => this.#register(name, dir)));
+    }
+    return this.#attempts.get(name);
+  }
+
+  async #register(name, dir) {
+    const registration = makePluginRegistration(name);
+    const kz = this.#kz(name, registration);
     let hasClient = false;
     try {
-      await stat(join(dir, "client.js"));
-      hasClient = true;
-    } catch { /* no client half */ }
-
-    for (const entry of ["plugin.ts", "plugin.mjs", "plugin.js"]) {
-      const candidate = join(dir, entry);
       try {
-        if (!(await stat(candidate)).isFile()) continue;
-      } catch { continue; }
-      try {
+        hasClient = (await stat(join(dir, "client.js"))).isFile();
+      } catch (error) { if (!isAbsent(error)) throw error; }
+      for (const entry of ["plugin.ts", "plugin.mjs", "plugin.js"]) {
+        const candidate = join(dir, entry);
+        try {
+          if (!(await stat(candidate)).isFile()) continue;
+        } catch (error) { if (isAbsent(error)) continue; throw error; }
         const mod = await import(pathToFileURL(candidate).href);
         if (typeof mod.register === "function") await mod.register(kz);
-      } catch (e) {
-        console.error(`plugin ${name}: register failed —`, e.message);
-        this.#plugins.set(name, { name, dir, capabilities: caps, hasClient, error: String(e?.message ?? e) });
-        return;
+        break;
       }
-      break;
+    } catch (error) {
+      registration.close(); // discard the staged host-owned contributions
+      console.error(`plugin ${name}: register failed -`, error?.message ?? error);
+      this.#plugins.set(name, { name, dir, capabilities: [], hasClient: false, error: String(error?.message ?? error) });
+      return;
     }
-    this.#plugins.set(name, { name, dir, capabilities: caps, hasClient });
+    const { capabilities, routes } = registration.close();
+    // The context supplies a synchronous construction-time collector.
+    for (const { method, path, handler } of routes) this.#route(method, path, handler);
+    this.#plugins.set(name, { name, dir, capabilities, hasClient });
   }
 
   // The kz surface handed to a plugin at register time.
-  #kz(name, caps) {
+  #kz(name, registration) {
     return {
       // composition modes (client) / alignment contributions are announced
       // as capabilities and picked up by the client half
-      mode: (id, def) => caps.push({ kind: "mode", id, ...def }),
-      alignment: (id, def) => caps.push({ kind: "alignment", id, ...def }),
+      mode: registration.mode,
+      alignment: registration.alignment,
       // server route under /api/plugins/<name>/...
-      route: (method, path, handler) => {
-        this.#route(method, `/api/plugins/${name}${path}`, handler);
-        caps.push({ kind: "route", method, path: `/api/plugins/${name}${path}` });
-      },
+      route: registration.route,
       // plugin-scoped persistence, namespaced so core need not know it exists
       settings: {
         get: (k, fb) => this.#settings.get(`plugins.${name}`, k, fb),

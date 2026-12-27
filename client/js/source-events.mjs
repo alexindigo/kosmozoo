@@ -31,12 +31,28 @@ export function compareSourceVersions(a, b) {
   return Math.sign(a.attributesRevision - b.attributesRevision);
 }
 
+const validCapabilities = value => value === null ||
+  shape(value, ["list", "read", "add", "rename", "delete", "subfolders"]) &&
+  [value.list, value.read, value.add, value.rename].every(flag => typeof flag === "boolean") &&
+  [false, "trash", "unlink", "hide"].includes(value.delete) &&
+  shape(value.subfolders, ["supported", "reason"]) && [null, true, false].includes(value.subfolders.supported) &&
+  (value.subfolders.reason === null || typeof value.subfolders.reason === "string");
+const registryFields = ["online", "capabilities", "stale"];
+const hasRegistryObservation = source => registryFields.some(key => Object.hasOwn(source, key));
+export const validRegistryObservation = source => registryFields.every(key => Object.hasOwn(source, key)) &&
+  [null, true, false].includes(source.online) && validCapabilities(source.capabilities) && typeof source.stale === "boolean";
+
 export function validateSourceSnapshot(frame, { items = false } = {}) {
   const invalid = () => { throw new Error("Invalid source snapshot; full resynchronization required"); };
   if (!shape(frame, ["version", "epoch", "revision", "sources"]) || frame.version !== 1 || !text(frame.epoch) ||
       !integer(frame.revision) || !record(frame.sources)) invalid();
   for (const [id, source] of Object.entries(frame.sources)) {
+    if (!record(source)) invalid();
     const fields = ["address", "kind", "incarnation", "pinned", "autoRefresh", "sourceVersion", "activity"];
+    if (hasRegistryObservation(source)) {
+      if (!validRegistryObservation(source)) invalid();
+      fields.push(...registryFields);
+    }
     const arrivalsValid = shape(source, [...fields, 'arrivals']) && (items === true ? validItemArrivals(source.arrivals)
       : validArrivals(source.arrivals) || items === 'optional' && validItemArrivals(source.arrivals));
     if (!text(id) || !((items !== true && shape(source, fields)) || arrivalsValid) ||

@@ -1,8 +1,22 @@
 // Actual consumer outcomes. No substituted visibility or product CSS/state policy.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {CDP,collectPageErrors}=require('./cdp.cjs');
+const {analyzeNamePaint}=require('./name-paint.cjs');
 const ENGINE=process.env.E2E_ENGINE??'http://127.0.0.1:20480',FAKE=process.env.E2E_FAKE??'http://127.0.0.1:20482';
 const KZ='(await import("/store/instance.js")).appStore';
+function traceFeedWrites(){
+  const {Element}=globalThis;
+  const writes=globalThis.feedWriteTrace=[];
+  function record(element,operation,value){
+    if(element.id!=='candidatesCol')return;
+    writes.push({at:performance.now(),operation,value,before:element.scrollTop,stack:new Error().stack});
+    if(writes.length>32)writes.shift();
+  }
+  const descriptor=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+  Object.defineProperty(Element.prototype,'scrollTop',{...descriptor,set(value){record(this,'scrollTop',value);descriptor.set.call(this,value);}});
+  const scrollTo=Element.prototype.scrollTo;
+  Element.prototype.scrollTo=function(...args){record(this,'scrollTo',args);return scrollTo.apply(this,args);};
+}
 async function run(page){
   const run=require('node:crypto').randomUUID(),root=process.env.E2E_EVIDENCE,shots=process.env.E2E_SHOTS??path.join(root,'shots');
   fs.mkdirSync(shots,{recursive:true});const records=[];
@@ -31,7 +45,20 @@ async function run(page){
     return name;
   };
   const remove=async names=>{await control({remove:names});await refresh();};
+  const diagnoseReveal=async(name,error)=>{
+    const detail=await page.evaluate(`(async()=>{
+      const s=${KZ},col=document.querySelector('#candidatesCol'),index=s.state.images.findIndex(e=>e.filename===${JSON.stringify(name)});
+      return {name:${JSON.stringify(name)},scrollTop:col?.scrollTop,scrollHeight:col?.scrollHeight,clientHeight:col?.clientHeight,
+        index,knownPosition:s.state.entriesWithKnownSize().indexOf(index),knownCount:s.state.entriesWithKnownSize().length,
+        virtualItems:s.state.feedVirtualizer()?.getVirtualItems(),current:s.state.current(),
+        ...s.state.feedDiagnostics(),lastWrites:globalThis.feedWriteTrace??[]};
+    })()`);
+    detail.error=String(error);
+    fs.writeFileSync(path.join(root,'reveal-timeout.json'),JSON.stringify(detail,null,2));
+    console.error('REVEAL_TIMEOUT',JSON.stringify(detail));
+  };
   const reveal=async(name,{loaded=true}={})=>{
+    try{
     const navigation=await page.evaluate(`(async()=>{const s=${KZ},i=s.state.images.findIndex(e=>e.filename===${JSON.stringify(name)});if(i<0)throw Error('missing matrix entry');
       if(s.state.entriesWithKnownSize().includes(i)){s.actions.feed.restoreToIndex(i);return {pending:false};}
       return {pending:true,result:await s.handles.invoke('entry.navigate',{source:'another',file:${JSON.stringify(name)}})};})()`);
@@ -40,6 +67,32 @@ async function run(page){
     await page.poll(`!!document.querySelector('.card[data-name="${name}"]')`,20000);
     if(loaded)await page.poll(`(()=>{const b=document.querySelector('.card[data-name="${name}"] .media-box');return b?.classList.contains('ic-loaded');})()`,20000);
     await frame();
+    }catch(error){await diagnoseReveal(name,error).catch(diagnostic=>console.error('reveal diagnostic failed',diagnostic));throw error;}
+  };
+  const checkSupersededCompensation=async()=>{
+    const results=[];
+    for(const order of ['restore-first','compensate-first']){
+      await anchor();
+      const result=await page.evaluate(`(async()=>{
+        const s=${KZ},col=document.querySelector('#candidatesCol'),v=s.state.feedVirtualizer();
+        const index=s.state.entriesWithKnownSize()[0],entry=s.state.images[index],count=s.state.feedAbsoluteWrites(),delta=2000;
+        // The same pre-render offset rebase and delayed Store call as Grid.
+        v.scrollOffset=col.scrollTop+delta;
+        if(${JSON.stringify(order)}==='compensate-first')s.actions.feed.compensate(delta,count);
+        s.actions.feed.restoreToIndex(index);
+        const restored=col.scrollTop;
+        if(${JSON.stringify(order)}==='restore-first')s.actions.feed.compensate(delta,count);
+        return {order:${JSON.stringify(order)},name:entry.filename,id:entry.id,restored,actual:col.scrollTop,
+          virtualOffset:v.scrollOffset,items:v.getVirtualItems().map(item=>item.key)};
+      })()`);
+      assert.equal(result.actual,result.restored,'a deferred compensation cannot defeat the later restore');
+      assert.equal(result.virtualOffset,result.actual,'the next virtual window uses the applied DOM coordinates');
+      await page.poll(`(async()=>{const s=${KZ};return s.state.feedVirtualizer().getVirtualItems().some(item=>item.key===${JSON.stringify(result.id)})})()`,20000);
+      await page.poll(`!!document.querySelector('.card[data-name="${result.name}"]')`,20000);
+      results.push(result);
+    }
+    fs.writeFileSync(path.join(root,'compensation-orders.json'),JSON.stringify(results,null,2));
+    await anchor();
   };
   const shot=async name=>{const image=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(shots,name+'.png'),Buffer.from(image.data,'base64'));};
   const record=async(name,detail={})=>{
@@ -55,11 +108,13 @@ async function run(page){
     assert(actual.fact);assert(actual.rowNew);assert.equal(actual.rowCurrent,selected);assert.equal(actual.rowOffline,!online);assert.equal(actual.rowTitle,actual.rowAria);assert(actual.rowTitle.includes('New images.'));
     assert.equal(actual.chip,pinned);if(pinned){assert(actual.chipNew);assert.equal(actual.chipOn,selected);}return actual;
   };
+  await page.send('Page.addScriptToEvaluateOnNewDocument',{source:`(${traceFeedWrites.toString()})()`});
   await page.send('Emulation.setDeviceMetricsOverride',{width:1400,height:900,deviceScaleFactor:1,mobile:false});
   await page.goto(ENGINE+'/#another');await page.poll(`(async()=>${KZ}.state.sourceDelivery()==='ready'&&!${KZ}.state.inventory.loading)()`,20000);
   await page.evaluate(`(async()=>${KZ}.actions.hosts.patch('another',{pinned:true,autoRefresh:true}))()`);await select();await anchor();
   const original=await page.evaluate(`(()=>{const l=document.querySelector('link[rel="icon"]');return {href:l.getAttribute('href'),type:l.getAttribute('type'),sizes:l.getAttribute('sizes')};})()`);
   return owned.run(async()=>{try{
+    await checkSupersededCompensation();
     if(!process.env.E2E_MATRIX_FROM||process.env.E2E_MATRIX_FROM==='source-edge'){
     // Observe the real source bindings before arrival, off-current, and after
     // actual feed exposure. Never toggle has-new/current or substitute CSS.
@@ -84,14 +139,14 @@ async function run(page){
       await invoke('source.menu.open');await page.poll(`document.querySelector('#hostBtn').getAttribute('aria-expanded')==='true'`);
       await page.evaluate(`document.querySelector('.hostpick[data-source="another"]').scrollIntoView({block:'nearest'})`);await frame();
     };
-    const sourceCapture=async(name)=>{
+    const sourceCapture=async(name,quiet=null)=>{
       await openSource();const styles=await sourceStyles();
       const image=await page.send('Page.captureScreenshot',{format:'png'});
       fs.writeFileSync(path.join(shots,name+'-open.png'),Buffer.from(image.data,'base64'));
       // Decode the full captured frame in the browser. Verify actual painted
       // name and edge colors, not just matching classes or computed tokens.
       const pixels=await page.evaluate(`(async()=>{
-        const styles=${JSON.stringify(styles)},image=new Image();image.src='data:image/png;base64,${image.data}';await image.decode();
+        const styles=${JSON.stringify(styles)},quiet=${JSON.stringify(quiet?.styles??null)},image=new Image();image.src='data:image/png;base64,${image.data}';await image.decode();
         const c=document.createElement('canvas');c.width=image.width;c.height=image.height;const ctx=c.getContext('2d');ctx.drawImage(image,0,0);
         const data=ctx.getImageData(0,0,c.width,c.height).data;
         const count=(box,color,edge=false)=>{
@@ -107,8 +162,18 @@ async function run(page){
           const {data}=ctx.getImageData(Math.floor(box.left),Math.floor(box.top),Math.ceil(box.right)-Math.floor(box.left),Math.ceil(box.bottom)-Math.floor(box.top));
           return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data))).map(v=>v.toString(16).padStart(2,'0')).join('');
         };
+        const paint=box=>{
+          const samples=[];
+          for(let y=Math.max(0,Math.floor(box.top));y<Math.min(c.height,Math.ceil(box.bottom));y++)
+            for(let x=Math.max(0,Math.floor(box.left));x<Math.min(c.width,Math.ceil(box.right));x++){
+              const i=(y*c.width+x)*4;samples.push([data[i],data[i+1],data[i+2]]);
+            }
+          return samples;
+        };
+        const analyze=${analyzeNamePaint.toString()};
         return Object.fromEntries(await Promise.all(['chip','row'].map(async surface=>{const s=styles[surface];return [surface,{
           nameAttention:count(s.nameBox,styles.colors.attention),nameRaster:await nameRaster(s.nameBox),
+          namePaint:analyze(paint(s.nameBox),styles.colors.attention,quiet?.[surface].name??s.name),
           edgeAttention:count(s.box,styles.colors.attention,true),edgeSelection:count(s.box,styles.colors.selection,true)}];})));
       })()`);
       await record(name,{styles,pixels});await invoke('source.menu.close');await frame();await shot(name+'-closed');return {styles,pixels};
@@ -116,13 +181,16 @@ async function run(page){
     // Park the pointer outside chrome so hover never changes either baseline.
     await page.mouse('mouseMoved',1390,890,{buttons:0});await quiet();
     const baseline=await sourceCapture('source-edge-quiet-selected');
-    const name=await publish('source-edge.png');await page.poll(has(name));await page.poll(attention);
-    const selected=await sourceCapture('source-edge-unseen-selected');
     await page.evaluate(`(async()=>${KZ}.actions.hosts.select('fixture-dir'))()`);
-    const unselected=await sourceCapture('source-edge-unseen-unselected');
+    const baselineOff=await sourceCapture('source-edge-quiet-unselected');
+    await select();await page.poll(`(async()=>!${KZ}.state.inventory.loading)()`,20000);
+    const name=await publish('source-edge.png');await page.poll(has(name));await page.poll(attention);
+    const selected=await sourceCapture('source-edge-unseen-selected',baseline);
+    await page.evaluate(`(async()=>${KZ}.actions.hosts.select('fixture-dir'))()`);
+    const unselected=await sourceCapture('source-edge-unseen-unselected',baselineOff);
     await select();await page.poll(`(async()=>!${KZ}.state.inventory.loading)()`,20000);
     assert(await page.evaluate(has(name)),'opening the source is not exposure');
-    const returned=await sourceCapture('source-edge-unseen-selected-again');
+    const returned=await sourceCapture('source-edge-unseen-selected-again',baseline);
     await reveal(name);await page.poll(seen(name));await quiet();
     const exposed=await sourceCapture('source-edge-exposed-selected');
     await remove([name]);await anchor();
@@ -137,13 +205,15 @@ async function run(page){
         assert.deepEqual(actual.others,normal.others,surface+' '+label+' colors only the name');
         assert.equal(actual.name,baseline.styles.colors.attention,surface+' '+label+' name is orange');
         assert.deepEqual(actual.geometry,normal.geometry,surface+' '+label+' geometry unchanged');
-        assert(snapshot.pixels[surface].nameAttention>0,surface+' '+label+' paints orange name pixels');
+        assert.notEqual(snapshot.pixels[surface].nameRaster,baseline.pixels[surface].nameRaster,surface+' '+label+' changes quiet name paint');
+        assert(snapshot.pixels[surface].namePaint.painted,surface+' '+label+' strongest text pixels follow attention, not quiet colour');
         assert(snapshot.pixels[surface].edgeSelection>0,surface+' '+label+' paints selected edge pixels');
         assert.equal(snapshot.pixels[surface].edgeAttention,0,surface+' '+label+' has no orange edge pixels');
       }
       const off=unselected.styles[surface],after=exposed.styles[surface];
       assert.equal(off.name,baseline.styles.colors.attention,surface+' off-current name remains orange');
-      assert(unselected.pixels[surface].nameAttention>0,surface+' off-current paints orange name');
+      assert.notEqual(unselected.pixels[surface].nameRaster,baselineOff.pixels[surface].nameRaster,surface+' off-current changes its own quiet raster');
+      assert(unselected.pixels[surface].namePaint.painted,surface+' off-current strongest text pixels follow attention, not quiet colour');
       assert(unselected.pixels[surface].edgeAttention>0,surface+' off-current paints orange edge');
       assert.deepEqual(after.edge,normal.edge,surface+' exposure restores quiet edge');
       assert.equal(after.name,normal.name,surface+' exposure restores quiet name');

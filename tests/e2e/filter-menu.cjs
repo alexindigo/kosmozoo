@@ -2,10 +2,38 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
+const { waitForSettledFeed } = require('./feed-readiness.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:18261';
 const KZ = '(await import("/store/instance.js")).appStore';
-(async () => {
+
+function settledParameterEntries(state, parameter) {
+  const filter = state.feedFilter();
+  if (filter.parameter !== parameter.name || filter.parameterMode !== 'equals' ||
+      filter.parameterValue !== parameter.value || state.filterLoading() !== 0) return false;
+  return state.entriesWithKnownSize().map(index => {
+    const { host, filename } = state.images[index];
+    return { host, filename };
+  });
+}
+
+async function readMatchedMetadata(entries, read = fetch) {
+  return Promise.all(entries.map(async entry => {
+    const response = await read('/api/collections/' + encodeURIComponent(entry.host) +
+      '/entries/' + encodeURIComponent(entry.filename) + '/meta');
+    if (!response.ok) throw new Error('Matched entry metadata read failed: ' + entry.filename);
+    return response.json();
+  }));
+}
+
+function parameterRecordsMatch(records, parameter) {
+  const split = parameter.name.lastIndexOf('.');
+  return records.length > 0 && records.every(record => record.meta?.nodes.some(node =>
+    node.type === parameter.name.slice(0, split) &&
+    String(node.inputs?.[parameter.name.slice(split + 1)]) === parameter.value));
+}
+
+async function filterMenu() {
   const page = await CDP.launch(9406, { windowSize: '1400,1000' });
   const errors = await collectPageErrors(page);
   const invoke = (id, args = {}) => page.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
@@ -76,12 +104,22 @@ const KZ = '(await import("/store/instance.js")).appStore';
     await page.evaluate(`document.querySelector('#filterMenu .favorite').focus()`);
     await shot('or-three'); await shot('or-sections-2x', '#filterMenu');
     await page.key('Escape'); await shot('header-on'); await shot('button-on-2x', '#filterBtn');
+    await waitForSettledFeed(page);
     const saved = await page.evaluate('location.href');
     const savedModel = await page.evaluate(`(async()=>${KZ}.state.feedFilter())()`);
+    const savedCurrent = await page.evaluate(`(async()=>${KZ}.state.current())()`);
     await invoke('entry.navigate', { source: 'fake', file: 'flux-lora.png' });
     await page.poll(`(async()=>${KZ}.state.filterSummary().length===0&&!location.search.includes('filter'))()`);
-    await page.evaluate('history.back()');
-    await page.poll(`location.href===${JSON.stringify(saved)}`);
+    await page.evaluate(`new Promise(resolve=>{addEventListener('popstate',()=>resolve(true),{once:true});history.back()})`);
+    try {
+      await waitForSettledFeed(page);
+      await page.poll(`location.href===${JSON.stringify(saved)}`);
+    }
+    catch (error) {
+      console.error('Back URL mismatch', { expected: saved, observed: await page.evaluate('location.href') });
+      throw error;
+    }
+    assert.deepEqual(await page.evaluate(`(async()=>${KZ}.state.current())()`), savedCurrent);
     assert.deepEqual(await page.evaluate(`(async()=>${KZ}.state.feedFilter())()`), savedModel);
     console.log('ok AND/OR, URL and Back restore conditions');
     await invoke('feed.filter.clear');
@@ -103,7 +141,12 @@ const KZ = '(await import("/store/instance.js")).appStore';
     assert.equal(await page.evaluate(`!!document.querySelector('#filterMenu [aria-label="Parameter comparison"], #filter-parameterValue')`), false, 'clearing parameter hides both controls despite retained Contains mode');
     assert(Math.abs(await page.evaluate(`document.querySelector('.filter-footer').getBoundingClientRect().top`) - footerTop) <= 1, 'clearing preserves footer allocation');
     await edit('parameter', parameter.name); await edit('parameterMode', 'equals');
-    await page.poll(`(async()=>{const s=${KZ},name=${JSON.stringify(parameter.name)},value=${JSON.stringify(parameter.value)},p=name.lastIndexOf('.');return s.state.entriesWithKnownSize().length>0&&s.state.entriesWithKnownSize().every(i=>s.state.images[i].meta?.nodes.some(n=>n.type===name.slice(0,p)&&String(n.inputs?.[name.slice(p+1)])===value))})()`);
+    // The feed intentionally retains its previous projection while the menu
+    // says "still loading". Poll only state, then read that settled snapshot once.
+    const matches = await page.poll(`(async()=>(${settledParameterEntries})(${KZ}.state,${JSON.stringify(parameter)}))()`, 600000);
+    assert(matches.length > 0, 'settled parameter filter has matching entries');
+    const records = await page.evaluate(`(${readMatchedMetadata})(${JSON.stringify(matches)})`);
+    assert(parameterRecordsMatch(records, parameter), 'every settled match really has the parameter and value');
     console.log('ok parameter present/equals admits only loaded matching metadata');
     const counts = await page.evaluate(`(async()=>{const s=${KZ};return{n:s.state.entriesWithKnownSize().length,menu:document.querySelector('#filterMatchCount').textContent,footer:document.querySelector('.endoflist').textContent,rail:document.querySelector('.fr-total').textContent}})()`);
     assert(counts.menu.startsWith(counts.n + ' of '));
@@ -128,4 +171,7 @@ const KZ = '(await import("/store/instance.js")).appStore';
     await invoke('judgment.apply', { id: 'fake:flux-basic.png', intent: { type: 'set', patch: { vote: null, favorite: null, notes: {} } } });
     console.log('ok shared counts, bounded menu, uniform chevrons and zero page errors');
   } finally { await page.close(); }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+}
+
+if (require.main === module) filterMenu().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { settledParameterEntries, readMatchedMetadata, parameterRecordsMatch };

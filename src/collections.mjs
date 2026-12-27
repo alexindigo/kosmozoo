@@ -15,7 +15,7 @@ import { isFolderHost } from "./backings/index.mjs";
 import { stat } from "node:fs/promises";
 import { folderPath } from "./backings/folder.mjs";
 
-export async function capabilities(collection, { online = true, useAssetsPlus = true, comfy = null } = {}) {
+export async function capabilities(collection, { online = true, useAssetsPlus = true, comfy = null, signal } = {}) {
   const kind = collection.kind ?? (isFolderHost(collection.address) ? "folder" : "comfy");
   if (kind === "folder") {
     return { list: true, read: true, add: false, delete: "unlink", rename: false,
@@ -25,9 +25,10 @@ export async function capabilities(collection, { online = true, useAssetsPlus = 
     // the schema slot only (future) — a virtual collection has no backing
     return { list: false, read: false, add: false, delete: false, rename: false };
   }
-  const trash = online && useAssetsPlus && comfy != null && await comfy.hasAssetsPlus();
+  const options = signal ? { signal } : undefined;
+  const trash = online && useAssetsPlus && comfy != null && await comfy.hasAssetsPlus(options);
   const subfolders = comfy?.subfolders
-    ? await comfy.subfolders()
+    ? await comfy.subfolders(options)
     : { supported: null, reason: "Recursive inventory support has not been discovered" };
   return {
     list: true,

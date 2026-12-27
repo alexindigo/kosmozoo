@@ -14,12 +14,11 @@
 
 import { createSignal, createMemo, createEffect, on, onCleanup, getOwner, createContext, useContext, untrack, batch } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { api, resourceSource, parseResourceSource, compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot } from "/js/api.mjs";
+import { api, outputDisplayUrl, resourceSource, parseResourceSource, compareSourceVersions, validSourceVersion, validSourceCursor, validateSourceSnapshot, validRegistryObservation } from "/js/api.mjs";
 import { metaFromPngBytes } from "/shared/extractor.mjs";
 import { makeKeymap, comboFromEvent } from "/js/keys.mjs";
 import {
   parseUrl,
-  planDeleteCurrent,
   diffUrl,
   feedUrl,
 } from "/js/route-parse.mjs";
@@ -27,9 +26,15 @@ import { isEntryName, isFolderPath } from "/shared/entry-path.mjs";
 import { compileVisibility, inFolder } from "/js/image-visibility-model.mjs";
 import { formatVersion } from "/shared/version.mjs";
 import { makeSourceBrowse } from "./source-browse.js";
+import { nextVisibleNeighbour } from "./next-visible-neighbour.js";
+import { selectFeedTarget } from "./feed-target.js";
+import { makeProgrammaticMotion, isLayoutClamp } from "./programmatic-motion.js";
+import { candidatesViewPreference, normalizeTileSize } from "./candidates-view.js";
 import { makeSourceSelection } from "./source-selection.js";
 import { makeSourceFreshness } from "./source-freshness.js";
 import { makeRuntimeIdentity } from "./runtime-identity.js";
+import { makeNoteDraftStorage, noteDraftKey } from "./note-draft-storage.js";
+import { makeSettingsPersistence, makeDebouncedSettings, makeEditGeneration, mutationFailure } from "./settings-persistence.js";
 import { makeDownVotedDeletion } from "./down-voted-delete.js";
 import { makeSourceRegistry, sameSourceIdentity } from "./source-registry.js";
 import { makeRailArrivals } from "./rail-arrivals.js";
@@ -38,10 +43,11 @@ import { pairSides } from "../features/diff/pair.mjs";
 import { workbenchViews, defaultWorkbenchView, workbenchPresentation, columnForSide, sideForColumn } from "../features/diff/views.mjs";
 import { makeImageWindow } from "./image-window.js";
 import { makeSizes } from "./sizes.js";
+import { entryKind } from "./media-geometry.js";
 import { makeMediaPlayers } from "./media-players.js";
 import { mediaKind } from "/shared/backings/mime.mjs";
 import { makeAcquisition } from "./acquisition.js";
-import { makeMetadata } from "./metadata.js";
+import { makeMetadata, sameMetadata, shouldAdoptMetadata } from "./metadata.js";
 import { snapTidy, SNAP_QUIET_MS } from "./scroll-snap.js";
 import { makeJudgments } from "./judgments.js";
 import { cardState } from "./card-state.js";
@@ -55,7 +61,7 @@ import { entryNames } from "./entry-names.js";
 import { makeWheelArbiter } from "../lib/wheel-arbiter.js";
 import { makeSourceDiscovery, knownCapabilities, enrichCapabilities } from "./source-discovery.js";
 import { observeNativeMagnification } from "../lib/native-magnification.js";
-import { emptyFilter, normalizeFilter, filterConditions, parameterNames } from "/js/feed-filter-model.mjs";
+import { emptyFilter, normalizeFilter, filterConditions, hasParameterCondition, parameterNames, registryParameterNames } from "/js/feed-filter-model.mjs";
 import { isContentHash } from "/shared/content-hash.mjs";
 import { sameOrigin, sourceOrigin } from "/shared/source-origin.mjs";
 import { validItemArrivals } from '/js/api.mjs';
@@ -80,7 +86,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     nodesRegistry: {},    // discovered node types (/api/nodes)
     scraper: null,        // { enabled, paused, pending: {host: n} }
     deletePrefs: { useAssetsPlus: true },
-    ui: {},               // core.ui settings (stored host, ...)
+    ui: { nextImage: "auto" }, // core.ui settings (stored host, ...)
     judgmentPrefs: { downvoteHides: true, revealThumbedDown: false, hideUp: false },
     filePrefs: { sourcePrefix: true },
     images: [],           // [{ id, host, filename, size, meta, judgment }]
@@ -113,7 +119,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     infoOverlay: { open: false, name: "", meta: null }, // anchor ⓘ params
     chips: [],            // status stack: { slot, kind, msg }
     metaPending: 0,
-    drafts: {},           // unsaved note text: { "<id>:<cls>": text } — session-only, NOT persisted
+    drafts: {},           // active unsaved note text, backed by identity-scoped local storage
   });
 
   const sourceRecords = makeSourceRegistry({
@@ -124,6 +130,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       writeTask: Promise.resolve(), freshness: makeSourceFreshness() }),
     onRetire: record => {
       record.freshness.retire();
+      retireSourceDrafts(record);
       if (record.offlineSlot) actions.status.clear(record.offlineSlot);
     },
   });
@@ -155,7 +162,27 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const [nativeViewport, setNativeViewport] = createSignal({ magnified: false, rect: null });
   const nativeMagnification = () => nativeViewport().magnified;
   const [acquisitionRevision, setAcquisitionRevision] = createSignal(0);
+  const [listedMetadata, setListedMetadata] = createSignal(null);
   let sourceSession = null, selectionGeneration = 0, disposed = false;
+  const settingsPersistence = makeSettingsPersistence({
+    save: (ns, patch) => api.setSettings(ns, patch),
+    report: message => actions.status.error(message),
+    clear: slot => actions.status.clear(slot), isLive: () => !disposed,
+  });
+  const keyEdits = makeEditGeneration(() => !disposed);
+  let keyResetReadSlot = null;
+  function saveSetting(ns, patch, label, retained = true) {
+    return settingsPersistence.patch(ns, patch, { label, retained });
+  }
+  function sourceFailure(error, name, operation, live = !disposed) {
+    return mutationFailure(error, { label: `Source ${name} ${operation}`, retained: false },
+      message => actions.status.error(message), live);
+  }
+  async function saveKeys(patch, ticket, message) {
+    const result = await saveSetting("core.keys", patch, "Key bindings");
+    if (result.ok && !result.stale && keyEdits.current(ticket)) actions.status.info(message);
+    return result;
+  }
   const railArrivals = makeRailArrivals();
   const exposure = makeFeedExposure();
   let faviconOwner = null, faviconGeneration = 0;
@@ -169,6 +196,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     setSt("metaPending", 0);
     sourceSession = { id, address: hostsView()[id]?.address, source: sourceRecords.get(id), generation: ++selectionGeneration,
       loading: true, requested: 1, completed: 0, refreshTask: null, retryTimer: null, errors: 0 };
+    setListedMetadata(null);
     acquisition.setContext(sourceSession);
     metadata.setContext(sourceSession);
     inlineTargets.clear();
@@ -180,12 +208,44 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const [currentStack, setCurrentStack] = createSignal([]); // trail, oldest first
   const [filter, setFilter] = createSignal(emptyFilter());
   const filterSummary = createMemo(() => filterConditions(filter()).map(c => c.label));
-  const visibilityPredicate = createMemo(() => compileVisibility({ prefs: st.judgmentPrefs, filter: filter() }));
+  const parameterCondition = createMemo(() => {
+    const { parameter, parameterMode, parameterValue } = filter();
+    const condition = { parameter, parameterMode, parameterValue };
+    return hasParameterCondition(condition) ? condition : null;
+  }, null, { equals: (a, b) => a?.parameter === b?.parameter && a?.parameterMode === b?.parameterMode && a?.parameterValue === b?.parameterValue });
+  const parameterQuery = createMemo(() => {
+    const listed = listedMetadata(), condition = parameterCondition();
+    return condition && listed && api.parameterMatches && ownsSession(listed.owner) ? { ...listed, condition } : null;
+  }, null, { equals: (a, b) => a?.owner === b?.owner && a?.condition === b?.condition && a?.version === b?.version });
+  const [parameterReply, setParameterReply] = createSignal(null);
+  const acceptedParameterMatch = createMemo(() => {
+    const query = parameterQuery(), reply = parameterReply();
+    return query && reply?.query.owner === query.owner && reply.query.condition === query.condition ? reply : null;
+  });
+  const emptyMatches = new Set();
+  const visibility = createMemo(previous => {
+    const owner = listedMetadata()?.owner, query = parameterQuery(), reply = acceptedParameterMatch();
+    // A first match reply replaces one same-source projection with another.
+    // Emptying the feed in between would clamp its scroll offset and let
+    // scroll settle select a different entry even when current still matches.
+    if (query && !reply && previous?.owner === owner) return previous;
+    return { owner, predicate: compileVisibility({
+      prefs: st.judgmentPrefs, filter: filter(),
+      parameterMatches: query ? reply?.names ?? emptyMatches : undefined,
+    }) };
+  });
   // Catalogue reads belong to the open menu's reactive lifetime. A closed
   // filter must not walk the inventory on every background metadata landing.
-  const filterParameters = () => parameterNames(st.images);
+  const filterParameters = () => [...new Set([...parameterNames(st.images), ...registryParameterNames(st.nodesRegistry)])].sort();
+  function filterLoading() {
+    if (!parameterCondition()) return 0;
+    const query = parameterQuery(), reply = acceptedParameterMatch();
+    if (query) return reply?.query === query ? reply.pending : Math.max(1, reply?.pending ?? 0);
+    return folderView().filter(i => !st.images[i].meta && !st.images[i].extracted).length;
+  }
   const [selectedFolder, setSelectedFolder] = createSignal("");
   let sourceBrowse, browseRevision = 0, browseTarget = { folder: "", current: undefined, filter: "" };
+  let parameterBrowse = null;
   let sourceSelection;
   const [selectionRevision, setSelectionRevision] = createSignal(0);
   const selectionChanged = () => setSelectionRevision(value => value + 1);
@@ -213,6 +273,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // the feed's virtualizer — the scroll-state data source (visible range,
   // total size); components derive from it instead of walking the DOM
   const [feedVirtualizer, setFeedVirtualizer] = createSignal(null);
+  const preference = candidatesViewPreference(storage);
+  const [candidatesPrefs, setCandidatesPrefs] = createSignal(preference.read());
+  const candidatesView = () => candidatesPrefs().mode;
+  const gridTileSize = () => candidatesPrefs().tileSize;
+  const [gridRegistration, setGridRegistration] = createSignal(null);
+  const [candidateLanding, setCandidateLanding] = createSignal(null);
   // a divider drag is in flight — App renders the body-level cursor class
   // from this ONE signal : no component touches document.body directly)
   const [resizing, setResizing] = createSignal(false);
@@ -241,7 +307,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return out;
   });
   const view = createMemo(() => {
-    const matches = visibilityPredicate();
+    const matches = visibility().predicate;
     const out = [];
     for (const i of folderView()) {
       const img = st.images[i];
@@ -287,10 +353,26 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   const diffSubject = createMemo(() => diffPair()[st.diff.subject]);
   const diffKind = createMemo(() => mediaKind(diffPair().a?.file) ?? "image");
   const diffViews = createMemo(() => workbenchViews(diffKind()));
+  const [displayReader, setDisplayReader] = createSignal(null);
+  // Only A is feed-owned: B can name the same output through Details, but
+  // that doesn't turn a right-pane image into the feed subject.
+  const intendedFeedEntry = () => columnForSide(st.diff.subject) === "feed" &&
+    current()?.remote === host() ? currentEntry()?.entry : null;
+  const viewerFeedbackEntry = createMemo(() => {
+    // The display guard can retain the previous frame while the feed pointer
+    // advances. Resolve the painted identity, not the pending navigation.
+    if (!st.diff.open || columnForSide(st.diff.subject) !== "feed") return null;
+    const resource = displayReader()?.()?.[st.diff.subject]?.resource;
+    if (!resource || resource.session !== st.diff.session || resource.kind !== "output" || resource.source !== host()) return null;
+    const entry = entryFor({ remote: resource.source, image: resource.name })?.entry;
+    const live = entry && resolveSide({ source: entry.host, file: entry.filename });
+    return live && live.src === resource.src && live.stamp === resource.stamp ? entry : null;
+  });
   const diffPresentation = createMemo(() => workbenchPresentation({
     kind: diffKind(), mode: st.diff.mode, paired: !!diffPair().b,
     activeOpacity: st.diff.activeOpacity, diffOpacity: st.diff.diffOpacity,
-    differenceReason: differenceReason(),
+    differenceReason: differenceReason(), open: st.diff.open,
+    shownFeedEntry: !!viewerFeedbackEntry(), intendedFeedEntry: !!intendedFeedEntry(),
   }));
   createEffect(() => {
     if (!diffViews().some(view => view.mode === st.diff.mode) || (differenceReason() && st.diff.mode === "difference")) {
@@ -328,22 +410,37 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // The current pointer never names an entry the feed has hidden. This is
   // the ONE guard — enforced against the view, never per action: a vote, a
   // pref toggle, a filter, or any future visibility rule all land here by
-  // construction. A hidden current advances to the next visible entry in
-  // view order (else the previous, else nothing).
-  createEffect(() => {
+  // construction. Deletion calls the same guard with pre-delete indices
+  // so the removed entry still has a position in the newest-first feed.
+  let lastFeedDirection = 1; // Older until the first actual movement.
+  function guardCurrentVisibility(v = view()) {
+    if (st.inventory.loading || sourceSession?.pendingBrowse) return;
+    if (parameterQuery() && !acceptedParameterMatch()) return;
+    if (parameterBrowse) {
+      const { owner, revision, target } = parameterBrowse;
+      parameterBrowse = null;
+      if (ownsSession(owner) && revision === browseRevision) {
+        untrack(() => {
+          restoreBrowse(batch(() => applyBrowseTarget(target)));
+          mirrorCurrentHash();
+        });
+        return;
+      }
+    }
     const c = current();
     if (!c?.image || c.remote !== host()) return;
-    if (st.inventory.loading || sourceSession?.pendingBrowse) return;
-    if (!st.images.length) return; // a reload in flight, not a visibility change
-    const v = view();
+    if (!st.images.length) return;
     const idx = findByFile(c.image);
-    if (idx >= 0 && v.includes(idx)) return;
-    const next = idx >= 0
-      ? (v.find((i) => i > idx) ?? v[v.length - 1] ?? null)
-      : (v[0] ?? null);
-    assignCurrent(next != null ? { remote: host(), image: st.images[next].filename } : null, { push: false });
-    mirrorCurrentHash();
-  });
+    // Track view/current, not preference or the scrolling direction.
+    const direction = untrack(() => st.ui.nextImage === "older" ? 1 : st.ui.nextImage === "newer" ? -1 : lastFeedDirection);
+    const next = nextVisibleNeighbour(v, idx, direction);
+    if (next === idx) return;
+    untrack(() => batch(() => {
+      if (next == null && diffPresentation().feedContinuation) setSt("diff", "open", false);
+      transitionCurrent(next == null ? null : st.images[next].id, { land: true, push: false });
+    }));
+  }
+  createEffect(() => { guardCurrentVisibility(); });
 
   // Trail bound: a scroll-through-the-feed session turns over the pointer
   // constantly — the stack is a bounded window, not a full history.
@@ -382,6 +479,16 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
     });
     if (persist) persistBrowse();
+  }
+
+  function transitionCurrent(id, { land, push = true }) {
+    const entry = st.images[imageIdxById().get(id)];
+    batch(() => {
+      retireFeedScroll();
+      assignCurrent(entry ? { remote: entry.host, image: entry.filename } : null, { push });
+      mirrorCurrentHash();
+      if (land && entry && !st.diff.open) restoreBrowse(currentEntry()?.index ?? -1, { transition: true });
+    });
   }
 
   // Walk the trail back: the popped entry leaves the stack (a back-navigation,
@@ -474,11 +581,24 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         ...identity,
         name: file,
         host: source,
-        src: api.entryBytesUrl(source, file),
+        src: index >= 0 ? outputDisplayUrl(st.images[index]) : api.entryBytesUrl(source, file),
         meta: null,
       };
     }
     return null;
+  }
+
+  function canCompareSide(side) {
+    return mediaKind(side?.file ?? side?.image) !== "archive";
+  }
+
+  function nextWorkbenchFeedIndex(dir) {
+    const index = findByFile(current()?.image);
+    if (index < 0) return null;
+    const order = view();
+    let position = order.indexOf(index) + dir;
+    while (order[position] != null && entryKind(st.images[order[position]]) === "archive") position += dir;
+    return order[position];
   }
 
   // --- feed seams (the Grid registers its handles here) -------------------------
@@ -493,6 +613,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // the feed's scroll position — Grid's scroll handler is the ONLY writer;
   // the rail's wave bounds are the other consumer (one signal, both consumers)
   const [feedScrollTop, setFeedScrollTop] = createSignal(0);
+  // Applied coordinates can lead native event publication (or be coalesced).
+  // Direction is measured from the last applied write/event, not presentation.
+  let feedMotionOrigin = 0;
+  let absoluteFeedWrites = 0;
   // Presentation consumers follow actual motion, not coordinate rebasing.
   // Classification stays with this scroll owner, shared with current/settle.
   const [feedMotionRevision, setFeedMotionRevision] = createSignal(0);
@@ -506,15 +630,33 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // a COMPENSATION scroll (landing/merge) is not motion at all: the settle
   // it triggers must not reassign current — the scroll exists to preserve
   // position, and with sub-card estimate error the viewport-middle pick
-  // would hop. Restores keep their snap-quiet but DO track current.
+  // would hop. Restoring the already-current entry also keeps current;
+  // different-entry reveals and offset restores still track the stopped range.
   const [suppressSettleCurrent, setSuppressSettleCurrent] = createSignal(false);
-  let pendingCompensatedTop = null; // the one DOM write, not its settle window
+  const programmaticMotion = makeProgrammaticMotion();
+  let landingPriority = null; // the transition's DOM write, through the current render turn
   let feedSettleTimer = 0;
   let pendingFeedSettle = null; // ownership of this debounce, never a preview ID
   let gestureStart = null; // scrollTop at the gesture's origin
   const FEED_SETTLE_MS = 150;
   const wheelArbiter = makeWheelArbiter(performance.now());
   let wheelHoldTimer = 0;
+  let pendingWheelDirection = 0;
+
+  function expectWheelTravel(dy) {
+    const col = feedScrollEl();
+    if (col && (dy < 0 ? col.scrollTop > 0 : dy > 0 && col.scrollTop < col.scrollHeight - col.clientHeight)) {
+      pendingWheelDirection = Math.sign(dy);
+      cancelTransitionLanding();
+      // A wheel supersedes an index landing before native travel is applied.
+      // Leave offset-based smooth glides alone: their wheel policy is separate.
+      const vz = feedVirtualizer();
+      if (vz?.scrollState?.index != null) {
+        vz.scrollToOffset(col.scrollTop, { behavior: "instant" });
+        feedMotionOrigin = col.scrollTop;
+      }
+    }
+  }
 
   function releaseFeedWheel(delta) {
     const col = feedScrollEl();
@@ -522,7 +664,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // Accepted wheel motion is user travel, not a restore or compensation.
     setBrowseRestore(null);
     setProgrammaticScrollUntil(0);
-    col.scrollTo({ top: col.scrollTop + delta.dy, left: col.scrollLeft + delta.dx, behavior: "instant" });
+    expectWheelTravel(delta.dy);
+    const applied = writeFeedOffset("user", el =>
+      el.scrollTo({ top: el.scrollTop + delta.dy, left: el.scrollLeft + delta.dx, behavior: "instant" }));
+    // Unlike native wheels, released travel is already applied by this owner.
+    // Record it now; its later event has zero displacement from the new origin.
+    if (applied) recordFeedDirection(Math.sign(applied), feedScrollContext());
   }
 
   function feedWheel({ media, ctrl, dx, dy, cancelable = true }) {
@@ -539,18 +686,19 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       setBrowseRestore(null);
       batch(retireFeedScroll);
       quietScrolls();
-      if (col) feedVirtualizer()?.scrollToOffset(col.scrollTop, { behavior: "instant" });
+      writeFeedOffset("restore", col => feedVirtualizer()?.scrollToOffset(col.scrollTop, { behavior: "instant" }));
     } else if (result.release) releaseFeedWheel(result.release);
     else if (result.deadline != null) {
       wheelHoldTimer = setTimeout(() => {
         wheelHoldTimer = 0;
         releaseFeedWheel(wheelArbiter.tick(performance.now()));
       }, Math.max(1, Math.ceil(result.deadline - performance.now())));
-    }
+    } else if (!result.prevent && !ctrl) expectWheelTravel(dy);
     return result;
   }
 
   function retireFeedScroll() {
+    pendingWheelDirection = 0;
     clearTimeout(wheelHoldTimer);
     wheelHoldTimer = 0;
     wheelArbiter.reset(performance.now());
@@ -558,7 +706,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     feedSettleTimer = 0;
     pendingFeedSettle = null;
     gestureStart = null;
-    pendingCompensatedTop = null;
+    programmaticMotion.retire();
     setSuppressSettleCurrent(false);
     setFeedActivity("settled");
   }
@@ -568,53 +716,66 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     !st.inventory.loading && scheduled.revision === browseRevision &&
     scheduled.virtualizer === feedVirtualizer() && scheduled.col === feedScrollEl();
   const validScrollContext = (scheduled) => validAcquisitionContext(scheduled) &&
-    scheduled.commitEligible !== false && !scheduled.session.loading;
-
-  // The existing midpoint-crossing rule, shared by committed settle and rail.
-  // Keys fence a virtualizer's old position geometry during identity reorders.
-  function feedTargetEntryId(items, viewportTop, clientHeight) {
-    if (!Array.isArray(items) || !Number.isFinite(viewportTop) || viewportTop < 0 ||
-        !Number.isFinite(clientHeight) || clientHeight <= 0) return null;
-    const mid = viewportTop + clientHeight / 2;
-    let target = null, previousStart = -Infinity;
-    for (const item of items) {
-      if (!item || !Number.isFinite(item.start) || item.start < previousStart) return null;
-      previousStart = item.start;
-      const entry = Number.isInteger(item.index) && item.index >= 0 ? feedEntryAt(item.index) : null;
-      if (item.key !== undefined && (!entry || item.key !== entry.id)) return null;
-      if (item.start <= mid && entry) target = entry.id;
-    }
-    return target;
-  }
+    scheduled.commitEligible !== false && scheduled.kind !== "clamp" && !scheduled.session.loading;
 
   function feedMarkerEntryId() {
     const committed = currentEntry()?.entry.id ?? null;
     if (feedActivity() !== "scrolling" || st.diff.open || suppressSettleCurrent() ||
         !validScrollContext(pendingFeedSettle)) return committed;
     const col = feedScrollEl(), vz = feedVirtualizer();
-    return col && vz ? feedTargetEntryId(vz.getVirtualItems(), feedScrollTop(), col.clientHeight) ?? committed : committed;
+    return col && vz ? selectFeedTarget(vz.getVirtualItems(), feedScrollTop(), col.clientHeight, {
+      entryAt: feedEntryAt, scrollHeight: col.scrollHeight, totalCount: entriesWithKnownSize().length,
+    }) ?? committed : committed;
   }
 
-  function publishFeedScroll(top) {
-    const compensated = top === pendingCompensatedTop;
-    // Native events may coalesce compensation and user travel. Only the exact
-    // applied position is non-motion, and a later return to it is new travel.
-    pendingCompensatedTop = null;
-    if (top !== feedScrollTop() && !compensated) setFeedMotionRevision(v => v + 1);
+  function publishFeedScroll(top, kind) {
+    feedMotionOrigin = top;
+    if (top !== feedScrollTop() && kind !== "compensation" && kind !== "landing" && kind !== "clamp") setFeedMotionRevision(v => v + 1);
     setFeedScrollTop(top);
+  }
+
+  function feedScrollContext() {
+    return { session: sourceSession, revision: browseRevision,
+      virtualizer: feedVirtualizer(), col: feedScrollEl(), commitEligible: !sourceSession?.loading };
+  }
+
+  function recordFeedDirection(direction, scheduled) {
+    if (validScrollContext(scheduled) && !st.diff.open && !suppressSettleCurrent() &&
+        (!scrollQuiet() || direction === pendingWheelDirection)) lastFeedDirection = direction;
+    pendingWheelDirection = 0;
   }
 
   function feedScrolled(top) {
     if (disposed) return;
     wheelArbiter.scrolled(performance.now());
     top = top ?? feedScrollEl()?.scrollTop ?? 0;
-    const scheduled = { session: sourceSession, revision: browseRevision,
-      virtualizer: feedVirtualizer(), col: feedScrollEl(), commitEligible: !sourceSession?.loading };
+    const scheduled = feedScrollContext();
     if (!validAcquisitionContext(scheduled)) {
-      batch(() => { retireFeedScroll(); publishFeedScroll(top); });
+      batch(() => { const kind = programmaticMotion.classify(top); retireFeedScroll(); publishFeedScroll(top, kind); });
       return;
     }
-    if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
+    const direction = Math.sign(top - feedMotionOrigin);
+    const request = browseRestore();
+    const col = scheduled.col;
+    const max = col ? Math.max(0, col.scrollHeight - col.clientHeight) : NaN;
+    if (request?.transitionMode === "feed" && col) {
+      // The shrinking layout can clamp the viewport before the target has a
+      // size. Classify the clamp as part of the pending landing, not travel.
+      if (isLayoutClamp(request.top, top, max)) {
+        request.top = max;
+        programmaticMotion.expect(max, "landing");
+        setSuppressSettleCurrent(true);
+      }
+    }
+    const kind = isLayoutClamp(feedMotionOrigin, top, max) ? "clamp" : programmaticMotion.classify(top);
+    scheduled.kind = kind;
+    if (kind === "user" && direction) {
+      cancelTransitionLanding();
+      if (!scrollQuiet() && !suppressSettleCurrent()) setBrowseRestore(null);
+      // Native and deferred wheels both count after observed travel, even
+      // while the snap quiet period still protects an earlier restore.
+      recordFeedDirection(direction, scheduled);
+    }
     clearTimeout(feedSettleTimer);
     pendingFeedSettle = scheduled;
     batch(() => {
@@ -625,7 +786,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         // the src window freezes mid-gesture: a 200-card sweep fires nothing
         window_.freeze();
       }
-      publishFeedScroll(top);
+      publishFeedScroll(top, kind);
     });
     feedSettleTimer = setTimeout(() => feedSettle(scheduled), FEED_SETTLE_MS);
   }
@@ -648,20 +809,22 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // error the viewport-middle pick hops to the wrong card
     batch(() => {
       if (validScrollContext(scheduled) && !suppressSettleCurrent()) {
-        actions.current.settleFromRange(vz.getVirtualItems(), col.scrollTop, col.clientHeight);
+        actions.current.settleFromRange(vz.getVirtualItems(), col.scrollTop, col.clientHeight, col.scrollHeight);
       }
       feedSettleTimer = 0;
       pendingFeedSettle = null;
-      pendingCompensatedTop = null;
-      setSuppressSettleCurrent(false);
+      if (scheduled.kind !== "clamp") programmaticMotion.retire();
+      // A prior write's settle may run after wheel admission but before its
+      // travel. Only observed travel or context retirement consumes that wheel.
+      if (scheduled.kind !== "clamp") setSuppressSettleCurrent(false);
       setFeedActivity("settled");
     });
     // 2. snap tidy — small, directional, capped; never while a programmatic
     // scroll is in flight or the workbench is open
     const net = gestureStart == null ? 0 : col.scrollTop - gestureStart;
     gestureStart = null;
-    if (scheduled.commitEligible && !scrollQuiet() && !st.diff.open) {
-      if (snapTidy(col, vz.getVirtualItems(), { direction: Math.sign(net), net })) quietScrolls();
+    if (scheduled.commitEligible && scheduled.kind !== "clamp" && !scrollQuiet() && !st.diff.open) {
+      if (snapTidy(col, vz.getVirtualItems(), { direction: Math.sign(net), net }, smoothFeedOffset)) quietScrolls();
     }
     // The owned readiness reconciliation observes the final stopped geometry.
     setAcquisitionRevision((v) => v + 1);
@@ -673,39 +836,122 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // displacement, so the settle's net travel stays the user's own however late
   // its timer runs — a landing can never invite the snap tidy. No wall-clock
   // window takes part; the settle it triggers keeps current.
-  function compensateFeed(delta) {
+  function rebaseFeedVirtualizer() {
+    const col = feedScrollEl(), vz = feedVirtualizer();
+    if (col && vz) vz.scrollOffset = col.scrollTop;
+  }
+
+  function writeFeedOffset(kind, write, target) {
     const col = feedScrollEl();
-    if (!col || !delta) return;
+    if (!col) return 0;
     const before = col.scrollTop;
-    col.scrollTop = before + delta;
+    write(col);
     const applied = col.scrollTop - before;
+    if (kind === "restore" || kind === "landing") {
+      absoluteFeedWrites++;
+      // Grid may already have rebased a not-yet-applied compensation. The
+      // next virtual window belongs to this newer absolute write, even at a
+      // clamp or while a smooth destination has not yet been applied.
+      rebaseFeedVirtualizer();
+    }
+    if (target === undefined) feedMotionOrigin = col.scrollTop;
+    // Instant writes read the applied offset, including any native clamp.
+    // Smooth writes register their endpoint; progress uses the existing quiet policy.
+    if (target !== undefined ? target !== before : applied) programmaticMotion.expect(target ?? col.scrollTop, kind);
+    return applied;
+  }
+
+  function smoothFeedOffset(top) {
+    const col = feedScrollEl();
+    if (!col) return;
+    const max = Math.max(0, col.scrollHeight - col.clientHeight);
+    // Replace the virtualizer's retained landing as well as native motion;
+    // a pending index reconciliation must not cancel this newer smooth target.
+    writeFeedOffset("restore", () => feedVirtualizer()?.scrollToOffset(top, { behavior: "smooth" }), Math.min(top, max));
+  }
+
+  function compensateFeed(delta, count = absoluteFeedWrites) {
+    if (count !== absoluteFeedWrites) { rebaseFeedVirtualizer(); return; }
+    const col = feedScrollEl();
+    if (!col || !delta || browseRestore()?.transitionMode || landingPriority) return;
+    const applied = writeFeedOffset("compensation", el => { el.scrollTop += delta; });
     // No movement means no scroll event/settle to consume suppression.
     if (!applied) return;
     setSuppressSettleCurrent(true);
-    pendingCompensatedTop = col.scrollTop;
     if (gestureStart != null) gestureStart += applied;
   }
 
-  function restoreToIndex(idx) {
+  function feedDiagnostics() {
+    const request = browseRestore();
+    return {
+      motionOrigin: feedMotionOrigin, absoluteWrites: absoluteFeedWrites,
+      pendingWheelDirection, activity: feedActivity(), suppressSettleCurrent: suppressSettleCurrent(),
+      browseRestore: request ? { id: request.id, revision: request.revision,
+        transitionMode: request.transitionMode, top: request.top } : null,
+      pendingCompensation: feedRegistration()?.pendingCompensation?.() ?? null,
+    };
+  }
+
+  function restoreToIndex(idx, { preserveCurrent = idx >= 0 && st.images[idx]?.id === currentEntry()?.entry.id } = {}) {
     if (idx < 0) return;
     // the virtualizer's index space is the size-known list (a subset of
     // view) — map into IT, not the view (they only coincide when every
     // entry's size is known)
     const knownPos = entriesWithKnownSize().indexOf(idx);
     if (knownPos < 0) return;
+    if (candidatesView() === "grid") {
+      const grid = gridRegistration();
+      if (grid?.ready()) grid.reveal(knownPos);
+      else queueCandidateLanding(st.images[idx].id);
+      return;
+    }
     // The core resolves a jump from its measurement memo, refreshed only when
     // read; a known-list change in this same turn would otherwise leave the
     // one scrollToIndex looking up a stale (or absent) item and silently not move.
     seams.virtualizer?.getMeasurements?.();
-    seams.virtualizer?.scrollToIndex(knownPos, { align: "center" });
     // a programmatic center, not user scrolling — keep the snap from
     // immediately pulling the centered card back to the top edge
     quietScrolls();
+    // A view swap is not browsing, including when centering clamps at an edge.
+    const applied = writeFeedOffset(preserveCurrent ? "landing" : "restore",
+      () => seams.virtualizer?.scrollToIndex(knownPos, { align: "center" }));
+    if (preserveCurrent && applied) setSuppressSettleCurrent(true);
     wantRangeNow();
   }
 
   // --- shared acquisition and metadata lane -----------------------------------
   const acquisition = makeAcquisition();
+  createEffect(() => {
+    const query = parameterQuery();
+    if (!query) {
+      setParameterReply(null);
+      return;
+    }
+    const key = Symbol("parameter-matches"), controller = new AbortController();
+    let retry, delay = 1000;
+    const valid = () => !controller.signal.aborted && parameterQuery() === query && ownsSession(query.owner);
+    async function readParameterMatches() {
+      try {
+        const reply = await acquisition.submit({ key, resourceClass: "control", priority: "foreground", valid,
+          run: ({ priority }) => api.parameterMatches(query.owner.id, query.condition, { priority, signal: controller.signal }) });
+        if (!valid() || reply?.retired) return;
+        if (!Array.isArray(reply?.names) || !Number.isSafeInteger(reply.pending) || reply.pending < 0) {
+          throw new Error("Invalid parameter matches");
+        }
+        setParameterReply({ query, names: new Set(reply.names), pending: reply.pending });
+      } catch {
+        if (!valid()) return;
+        retry = setTimeout(readParameterMatches, delay);
+        delay = Math.min(delay * 2, 8000);
+      }
+    }
+    onCleanup(() => {
+      clearTimeout(retry);
+      controller.abort();
+      acquisition.cancel(key);
+    });
+    untrack(readParameterMatches);
+  });
   createEffect(() => {
     const active = feedActivity() !== "settled" || resizing();
     untrack(() => acquisition.setGesture(active));
@@ -716,25 +962,34 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     nodes: options => api.nodes(options), status: options => api.prefetch(options),
     priorityFor: item => item.priority === "background" ? "background" : acquisition.priority(item.id),
     setPending: value => setSt("metaPending", value),
+    setVersion: version => {
+      const listed = listedMetadata();
+      if (listed && listed.version !== version) setListedMetadata({ owner: listed.owner, version });
+    },
     setNodes: registry => setSt("nodesRegistry", registry),
     setStatus: value => setSt("scraper", reconcile(value)),
     // The identities a reply may publish into: every entry, or the named ones.
     capture: (names) => {
-      if (!names) return new Map(st.images.map(image => [image.filename, image.hash]));
+      const identity = image => `${image.outputRevision}:${image.hash ?? ""}`;
+      if (!names) return new Map(st.images.map(image => [image.filename, identity(image)]));
       const byId = imageIdxById(), out = new Map();
       for (const name of names) {
         const idx = byId.get(`${sourceSession.id}:${name}`);
-        if (idx !== undefined) out.set(name, st.images[idx].hash);
+        if (idx !== undefined) out.set(name, identity(st.images[idx]));
       }
       return out;
     },
-    apply(name, meta, dims, owner, snapshot) {
+    apply(name, meta, dims, owner, snapshot, outputRevision, extracted) {
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
-      if (!snapshot.has(name) || snapshot.get(name) !== image.hash) return false;
+      if (snapshot.get(name) !== `${image.outputRevision}:${image.hash ?? ""}` ||
+          outputRevision != null && outputRevision !== image.outputRevision) return false;
       let graphChanged = false;
-      if (meta && !image.meta) { setSt("images", idx, { meta, extracted: true }); graphChanged = true; }
+      if (shouldAdoptMetadata(image.meta, meta, extracted)) {
+        graphChanged = !sameMetadata(image.meta, meta);
+        setSt("images", idx, { ...(graphChanged && { meta }), hasMeta: true, extracted: true });
+      }
       if (dims?.width && dims?.height && !(image.width && image.height)) {
         setSt("images", idx, { width: dims.width, height: dims.height });
       }
@@ -746,9 +1001,13 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
+      if (record.outputRevision != null && record.outputRevision !== image.outputRevision) return false;
       if ((image.hash ?? "") !== identity || image.hash && record.hash && record.hash !== image.hash) return false;
       const patch = {};
-      if (record.meta && !image.meta) patch.meta = record.meta;
+      if (shouldAdoptMetadata(image.meta, record.meta, record.extracted)) {
+        if (!sameMetadata(image.meta, record.meta)) patch.meta = record.meta;
+        patch.hasMeta = true;
+      } else if (!image.meta) patch.hasMeta = false;
       if ((record.meta || record.extracted) && !image.extracted) patch.extracted = true;
       if (Object.hasOwn(record, "generationTimeMs")) Object.assign(patch, { generationTimeMs: record.generationTimeMs, generationTimeRevision: recordRevision });
       if (record.width && record.height && !(image.width && image.height)) Object.assign(patch, { width: record.width, height: record.height });
@@ -801,8 +1060,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // Parameter filtering needs metadata for candidates outside the filtered feed.
   // Retain that demand through the same bounded acquisition/metadata owner.
   createEffect(() => {
-    const parameter = filter().parameter, indices = folderView(), loading = st.inventory.loading;
-    if (parameter && !loading) untrack(() => {
+    const condition = parameterCondition(), indices = folderView(), loading = st.inventory.loading;
+    if (condition && !loading) untrack(() => {
       if (ownsSession(sourceSession)) requestBackgroundDimensions(sourceSession, indices.map(i => st.images[i]), "full");
     });
   });
@@ -810,7 +1069,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // --- image list load -----------------------------------------------------------
   const judgments = makeJudgments({
     entryFor: (id) => st.images[imageIdx(id)],
-    write: (collection, filename, patch) => api.setJudgment(collection, filename, patch),
+    sourceFor: id => sourceRecords.get(id),
+    isCurrent: target => !disposed && sourceRecords.get(target.host) === target.source,
+    write: (collection, filename, patch, target) => api.setJudgment(collection, filename, patch, {
+      origin: sourceOrigin(collection, target.source?.host), outputRevision: target.outputRevision,
+    }),
     onError: (message) => actions.status.error(message),
     onDownVote(event) {
       if (disposed) { event.dispose(); return; }
@@ -864,6 +1127,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const name = s.id, wasReady = s.inventoryReady;
     const floor = s.acceptedArrivalSeq ?? s.arrivalFloor;
     let idx = -1;
+    const changedContent = [];
     batch(() => {
       if (s.source) {
         s.source.setReachability(true);
@@ -872,32 +1136,50 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       setSt("images", reconcile(inventory.entries.map((e) => {
         const id = `${name}:${e.name}`, live = st.images[imageIdx(id)], start = before.get(id);
-        const sameContent = live && !(e.hash && live.hash && e.hash !== live.hash);
+        const outputRevision = e.outputRevision ?? 0;
+        const sameContent = live && outputRevision === live.outputRevision && !(e.hash && live.hash && e.hash !== live.hash);
+        if (live && !sameContent) changedContent.push(id);
         const enriched = sameContent ? live : null;
+        const meta = enriched?.meta && enriched.meta !== start?.meta ? enriched.meta : e.meta ?? enriched?.meta ?? null;
         return {
-          id, host: name, filename: e.name,
+          id, host: name, filename: e.name, outputRevision,
           size: e.size ?? enriched?.size ?? null, hash: e.hash ?? enriched?.hash ?? null, state: e.state,
-          meta: enriched?.meta && enriched.meta !== start?.meta ? enriched.meta : e.meta ?? enriched?.meta ?? null,
+          meta,
+          hasMeta: !!(meta || (enriched && start && enriched.hasMeta !== start.hasMeta
+            ? enriched.hasMeta : e.hasMeta ?? enriched?.hasMeta)),
           extracted: e.extracted || !!enriched?.extracted,
           generationTimeMs: enriched?.generationTimeMs,
           generationTimeRevision: enriched?.generationTimeRevision,
-          judgment: judgments.overlay(id, e.judgment, read),
+          judgment: judgments.overlay(id, e.judgment, read, { host: name, outputRevision }),
           width: enriched?.width && enriched.width !== start?.width ? enriched.width : e.width ?? enriched?.width ?? null,
           height: enriched?.height && enriched.height !== start?.height ? enriched.height : e.height ?? enriched?.height ?? null,
           modified: e.modified ?? null,
           arrivalSeq: e.arrivalSeq ?? null,
         };
       })));
+      retireStaleDrafts();
+      restoreNoteDrafts();
+      if (changedContent.length) {
+        sizes_.reconcile();
+        for (const id of changedContent) window_.replace(st.images[imageIdx(id)]);
+      }
       if (inventory.coverage === "recursive" || s.source?.host.kind === "folder") {
         sourceSelection.prune(name, s.address, inventory.entries.map(entry => entry.name));
         selectionChanged();
       }
       s.inventoryReady = true;
       s.pendingBrowse = false;
+      if (Number.isSafeInteger(inventory.metaVersion) && inventory.metaVersion >= 0 &&
+          (!listedMetadata() || inventory.metaVersion > listedMetadata().version)) {
+        setListedMetadata({ owner: s, version: inventory.metaVersion });
+      }
       setSt("inventory", { revision: inventory.revision, coverage: inventory.coverage,
         folders: inventory.folders, subfolders: inventory.subfolders, skipped: inventory.skipped, loading: false });
       const c = current();
-      if (!c || c.remote === name) idx = applyBrowseTarget(wasReady ? { ...browseTarget, ...liveBrowseTarget() } : browseTarget);
+      if (!c || c.remote === name) {
+        const pending = parameterBrowse?.owner === s && parameterBrowse.revision === browseRevision;
+        idx = applyBrowseTarget(pending ? parameterBrowse.target : wasReady ? { ...browseTarget, ...liveBrowseTarget() } : browseTarget);
+      }
       if (wasReady) setFeedMergeNonce((n) => n + 1);
       s.acceptedArrivalSeq = inventory.arrivals?.sequence ?? null;
       if (floor != null) railArrivals.stage(st.images
@@ -941,6 +1223,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       browseRevision++;
       setAcquisitionRevision((v) => v + 1);
       setBrowseRestore(null);
+      setCandidateLanding(null);
       browseTarget = { ...target, folder: hostsView()[host()]?.kind === "folder" ? "" : target.folder ?? "", filter: target.filter ?? "" };
       setSelectedFolder(browseTarget.folder); setFilter(normalizeFilter(browseTarget.filter));
     });
@@ -951,6 +1234,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   function applyBrowseTarget(target) {
     let idx = target.current ? findByFile(target.current) : -1;
     if (target.explicit && idx >= 0 && !inFolder(st.images[idx].filename, selectedFolder())) setSelectedFolder("");
+    if (target.current !== null && parameterQuery() && !acceptedParameterMatch()) {
+      parameterBrowse = { owner: sourceSession, revision: browseRevision, target };
+      assignCurrent(idx >= 0 ? { remote: host(), image: st.images[idx].filename } : null, { intent: false, persist: false });
+      return -1;
+    }
     const visible = view();
     if (target.current === null) idx = -1;
     else if (idx < 0 || !visible.includes(idx)) idx = visible[0] ?? -1;
@@ -962,24 +1250,52 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
 
   // A navigation restores once, when its selected entry has dimensions. This
   // is data-driven (no timer or repeated scroll), fenced by source and intent.
-  function restoreBrowse(idx) {
+  function cancelTransitionLanding() {
+    if (browseRestore()?.transitionMode) setBrowseRestore(null);
+    landingPriority = null;
+    if (!programmaticMotion.retire()) return;
+    setSuppressSettleCurrent(false);
+    setProgrammaticScrollUntil(0);
+  }
+
+  function restoreBrowse(idx, { transition = false } = {}) {
     if (idx < 0) return;
     const image = st.images[idx], position = view().indexOf(idx);
     if (position < 0) return;
-    if (sizeKnown(image)) { restoreToIndex(idx); return; }
-    setBrowseRestore({ id: image.id, session: sourceSession, revision: browseRevision });
-    wantRangeNow();
-    sizes_.resolveAhead(view(), position, position);
+    const known = sizeKnown(image);
+    if (!transition && known) { cancelTransitionLanding(); restoreToIndex(idx); return; }
+    setBrowseRestore({ id: image.id, session: sourceSession, revision: browseRevision,
+      ...(transition && { transitionMode: candidatesView(), top: feedScrollEl()?.scrollTop }) });
+    if (!known) {
+      wantRangeNow();
+      sizes_.resolveAhead(view(), position, position);
+    }
   }
+
+  function landCurrentTransition(request, index) {
+    // Store and view effects can publish in either order after layout. The
+    // explicit current landing wins over this render turn's compensation.
+    landingPriority = request;
+    queueMicrotask(() => { if (landingPriority === request) landingPriority = null; });
+    restoreToIndex(index, { preserveCurrent: true });
+  }
+
   createEffect(() => {
     const request = browseRestore();
     if (!request) return;
-    const idx = imageIdxById().get(request.id);
-    if (!ownsSession(request.session) || request.revision !== browseRevision || currentEntry()?.entry.id !== request.id) {
+    const currentTarget = currentEntry();
+    const mode = request.transitionMode;
+    if (!ownsSession(request.session) || request.revision !== browseRevision || currentTarget?.entry.id !== request.id ||
+        mode && (mode !== candidatesView() || st.diff.open || !view().includes(currentTarget.index))) {
       untrack(() => setBrowseRestore(null)); return;
     }
-    if (idx === undefined || !sizeKnown(st.images[idx]) || feedActivity() !== "settled") return;
-    untrack(() => { setBrowseRestore(null); restoreToIndex(idx); });
+    if (mode) {
+      if (feedPositionOf(request.id) == null || !(mode === "grid" ? gridRegistration()?.ready() : feedFrame(feedRegistration()))) return;
+      untrack(() => { setBrowseRestore(null); landCurrentTransition(request, currentTarget.index); });
+    } else {
+      if (!sizeKnown(currentTarget.entry) || feedActivity() !== "settled") return;
+      untrack(() => { setBrowseRestore(null); restoreToIndex(currentTarget.index); });
+    }
   });
 
   async function loadImages(name, arrivalFloor) {
@@ -1063,7 +1379,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const read = judgments.beginRead(name);
     try {
       const prevIds = new Set(st.images.map((i) => i.id));
-      const before = new Map(st.images.map((i) => [i.id, { meta: i.meta, width: i.width, height: i.height }]));
+      const before = new Map(st.images.map((i) => [i.id, { meta: i.meta, hasMeta: i.hasMeta, width: i.width, height: i.height }]));
       const inventory = inventoryReply(await api.inventory(name), hostsView()[name]?.kind), entries = inventory.entries;
       if (!ownsSession(s)) return false;
       acceptInventory(s, inventory, read, before);
@@ -1128,13 +1444,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   }
 
   // --- deletion --------------------------------------------------------------------
-  // Port of the ConfirmDelete confirm path: delete, plan the pointer, scrub the
-  // trail, patch the list, then navigate. Computed against the PRE-delete list
-  // (adjacency needs the original indices), executed after it.
+  // Comparison still closes when either side is deleted; a solo feed viewer
+  // follows the same replacement as the feed.
   function closeDeletedWorkbench(images) {
     // the workbench may be sitting on one of these images — either side of
     // the pair (input:<host> sides name input-dir files of that host)
-    if (st.diff.open) {
+    if (st.diff.open && !diffPresentation().feedContinuation) {
       const { a, b } = diffPair();
       // Deleting an output entry affects only output-root sides of that name.
       const sideMatches = (side, img) => {
@@ -1150,15 +1465,20 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   }
 
   async function deleteImages(images) {
-    closeDeletedWorkbench(images);
-    const addresses = images.map(img => hostsView()[img.host]?.address);
-    const results = await Promise.allSettled(images.map((img) => api.deleteEntry(img.host, img.filename)));
+    const stillCurrent = img => {
+      const live = st.images[imageIdx(img.id)];
+      return !disposed && sourceRecords.get(img.host) === img.source && (!live || live.outputRevision === img.outputRevision);
+    };
+    const addresses = images.map(img => img.source?.address);
+    const results = await Promise.allSettled(images.map((img) => stillCurrent(img)
+      ? api.deleteEntry(img.host, img.filename, { outputRevision: img.outputRevision, origin: img.origin })
+      : Promise.reject(new Error("Output or source changed; close and review the current image"))));
     const okIds = new Set();
     results.forEach((r, i) => {
       if (r.status === "fulfilled") {
-        okIds.add(images[i].id);
+        if (stillCurrent(images[i])) okIds.add(images[i].id);
       } else {
-        console.error(`delete failed: ${images[i].filename}: ${r.reason?.message ?? r.reason}`);
+        actions.status.error(`Delete failed: ${images[i].filename}: ${r.reason?.detail || r.reason?.message || r.reason}`);
       }
     });
     if (okIds.size === 0) return false; // nothing succeeded
@@ -1176,26 +1496,18 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     }
     selectionChanged();
     if (!images.length) return;
-    const hostName = images[0].host;
-    const deletedFiles = new Set(images.filter((i) => okIds.has(i.id)).map((i) => i.filename));
-    const plan = planDeleteCurrent(
-      folderView().map((idx) => st.images[idx]), deletedFiles, hostName, current(), currentStack().at(-1) ?? null);
-    // deleted images are dead ends — scrub them from the back-trail
-    setCurrentStack(currentStack().filter((p) =>
-      p.remote !== hostName || p.image == null || !deletedFiles.has(p.image)));
-    setSt("images", (imgs) => imgs.filter((i) => !okIds.has(i.id)));
-    if (plan) {
-      if (plan.kind === "pop") popCurrent();
-      else if (plan.kind === "set") assignCurrent({ remote: hostName, image: plan.image }, { push: false });
-      else assignCurrent(null, { push: false });
-      mirrorCurrentHash();
+    const deletedFiles = new Map();
+    for (const { host, filename } of images) {
+      if (!deletedFiles.has(host)) deletedFiles.set(host, new Set());
+      deletedFiles.get(host).add(filename);
     }
-    if (plan && plan.kind !== "clear") {
-      // the pointer moved — the feed follows it (scrolling IS browsing: an
-      // off-viewport pointer is overridden by the next scroll settle)
-      const idx = findByFile(current()?.image);
-      if (idx >= 0) restoreToIndex(idx);
-    }
+    batch(() => {
+      // Deleted images are dead ends: scrub them from the back-trail.
+      setCurrentStack(currentStack().filter((p) =>
+        !deletedFiles.get(p.remote)?.has(p.image)));
+      guardCurrentVisibility(view().filter(i => !okIds.has(st.images[i].id)));
+      setSt("images", (imgs) => imgs.filter((i) => !okIds.has(i.id)));
+    });
     return true;
   }
 
@@ -1207,8 +1519,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     isCurrent: source => !disposed && sourceRecords.get(source.id) === source.record,
     read: confirmDelete, publish: setConfirmDelete,
     preview: (source, options) => api.deleteDownVoted(source.id, { preview: true }, source.origin, options),
-    remove: (source, names) => api.deleteDownVoted(source.id, { names }, source.origin),
-    apply: (source, names) => applyDeletedImages(names.map(filename => ({ id: `${source.id}:${filename}`, host: source.id, filename }))),
+    remove: (source, targets) => api.deleteDownVoted(source.id, { targets }, source.origin),
+    apply: (source, names, targets) => {
+      const revisions = new Map(targets.map(target => [target.name, target.outputRevision]));
+      applyDeletedImages(names.flatMap(filename => {
+        const id = `${source.id}:${filename}`, live = st.images[imageIdx(id)];
+        return !live || live.outputRevision === revisions.get(filename) ? [{ id, host: source.id, filename }] : [];
+      }));
+    },
     status: message => actions.status.info(message), closeMenu: () => setMenuOpen(false),
   });
 
@@ -1228,8 +1546,58 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     a.remove();
   }
   // note autosave: one timer per note key, owned by the store 
-  const noteTimers = {};
+  const noteDrafts = new Map();
+  const noteDraftStorage = makeNoteDraftStorage({ storage, onError: message => actions.status.error(message) });
   const NOTE_SAVE_MS = 500;
+  function releaseNoteDraft(key, draft) {
+    if (!draft || noteDrafts.get(key) !== draft) return;
+    clearTimeout(draft.timer);
+    noteDrafts.delete(key);
+    setSt("drafts", key, undefined);
+    judgments.release(draft.id, key, draft.record);
+  }
+  function clearNoteDraft(key, draft) {
+    if (!draft || noteDrafts.get(key) !== draft) return;
+    if (noteDraftStorage.remove(draft.backup)) releaseNoteDraft(key, draft);
+  }
+  function draftStorageKey(record, sign) {
+    return noteDraftKey(sourceOrigin(record.host, record.source?.host), record.filename, record.outputRevision, sign);
+  }
+  function retireNoteDraft(key, draft) {
+    // The persistence owner retains the original backup; new content gets no overlay.
+    releaseNoteDraft(key, draft);
+    actions.status.error(`Feedback not carried forward for ${draft.record.filename}: the output or source changed`);
+  }
+  function retireSourceDrafts(source) {
+    for (const [key, draft] of noteDrafts) {
+      if (draft.record.source === source) retireNoteDraft(key, draft);
+    }
+  }
+  function retireStaleDrafts() {
+    for (const [key, draft] of noteDrafts) {
+      if (!judgments.current(draft.id, draft.record)) retireNoteDraft(key, draft);
+    }
+  }
+  function restoreNoteDrafts() {
+    for (const image of st.images) for (const sign of ["pos", "neg"]) {
+      const key = `${image.id}:${sign}`;
+      if (noteDrafts.has(key)) continue;
+      const backup = noteDraftStorage.get(draftStorageKey({ ...image, source: sourceRecords.get(image.host) }, sign));
+      if (!backup) continue;
+      const { ok, record } = judgments.retain(image.id, key);
+      if (!ok) continue;
+      noteDrafts.set(key, { id: image.id, sign, text: backup.text, record, backup, timer: null });
+      setSt("drafts", key, backup.text);
+    }
+  }
+  async function saveNoteDraft(key, draft, save) {
+    if (noteDrafts.get(key) !== draft || disposed) return;
+    clearTimeout(draft.timer);
+    if (!judgments.current(draft.id, draft.record)) { retireNoteDraft(key, draft); return; }
+    const result = await save?.(draft.text, draft.id, draft.record);
+    if (result?.ok && judgments.current(draft.id, draft.record)) clearNoteDraft(key, draft);
+    return result;
+  }
 
   // : every card's size is DATA before it renders — listing dims →
   // meta dims → off-DOM measurement (sizes store). The virtualizer's item
@@ -1272,7 +1640,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     srcFor: (id) => {
       if (inlineTargets.has(id)) return inlineTargets.get(id).src;
       const img = st.images[imageIdxById().get(id)];
-      return img ? api.entryBytesUrl(img.host, img.filename) : null;
+      return img ? outputDisplayUrl(img) : null;
     },
     imageAt: (i) => st.images[i],
     entryFor: (id) => st.images[imageIdxById().get(id)],
@@ -1314,14 +1682,16 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // resolver walks VIEW positions — the visible window's edges are mapped
   // between the two so the behind window covers every pending entry above
   // the first visible, and the ahead window stages past the last.
-  function stageResolveAhead() {
-    const vz = feedVirtualizer();
-    const items = vz?.getVirtualItems() ?? [];
-    if (!items.length) return;
+  function stageResolveAhead(range) {
+    if (!range) {
+      const items = feedVirtualizer()?.getVirtualItems() ?? [];
+      if (!items.length) return;
+      range = [items[0].index, items[items.length - 1].index];
+    }
     const known = entriesWithKnownSize();
     const v = view();
-    const firstView = v.indexOf(known[items[0].index]);
-    const lastView = v.indexOf(known[items[items.length - 1].index]);
+    const firstView = v.indexOf(known[range[0]]);
+    const lastView = v.indexOf(known[range[1]]);
     if (firstView < 0 || lastView < 0) return;
     sizes_.resolveAhead(v, firstView, lastView);
   }
@@ -1333,8 +1703,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     entryAt: feedEntryAt,
     count: () => entriesWithKnownSize().length,
     admit: (entry, onStart, { valid, nonce }) => {
-      const s = sourceSession, hash = entry.hash;
-      const live = () => ownsSession(s) && valid() && st.images[imageIdx(entry.id)]?.hash === hash;
+      const s = sourceSession, hash = entry.hash, revision = entry.outputRevision;
+      const live = () => {
+        const image = st.images[imageIdx(entry.id)];
+        return ownsSession(s) && valid() && image?.hash === hash && image?.outputRevision === revision;
+      };
       acquisition.submit({ key: Symbol("feed-src-admission"), id: entry.id, resource: false, valid: live,
         run: () => {
           const interest = { onStart, valid: live, nonce };
@@ -1352,6 +1725,61 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return frame?.ready === false || !Number.isFinite(frame?.width) || frame.width <= 0 ||
       !Number.isFinite(frame?.height) || frame.height <= 0 ? null : frame;
   }
+  function candidatesRange() {
+    if (candidatesView() === "grid") return gridRegistration()?.visibleRange() ?? null;
+    const frame = feedFrame(feedRegistration());
+    if (!frame) return null;
+    const top = feedScrollTop(), bottom = top + frame.height;
+    let first = Infinity, last = -1;
+    for (const item of frame.items ?? []) {
+      if (item.end <= top || item.start >= bottom) continue;
+      first = Math.min(first, item.index);
+      last = Math.max(last, item.index);
+    }
+    return last < 0 ? null : [first, last];
+  }
+
+  function queueCandidateLanding(id, currentOnly = false) {
+    setCandidateLanding(id ? { id, currentOnly, mode: candidatesView(), revision: browseRevision } : null);
+  }
+  function tryCandidateLanding() {
+    const request = candidateLanding();
+    if (!request || request.mode !== candidatesView()) return;
+    const position = feedPositionOf(request.id);
+    if (request.revision !== browseRevision || request.currentOnly && currentEntry()?.entry.id !== request.id ||
+        position == null && !view().includes(imageIdxById().get(request.id))) {
+      untrack(() => setCandidateLanding(null));
+      return;
+    }
+    if (position == null || !(request.mode === "grid" ? gridRegistration()?.ready() : feedFrame(feedRegistration()))) return;
+    untrack(() => {
+      setCandidateLanding(null);
+      restoreToIndex(imageIdxById().get(request.id), { preserveCurrent: request.currentOnly });
+    });
+  }
+  createEffect(tryCandidateLanding);
+
+  // Both views feed the same size/metadata owners. Grid mounts thumbnail
+  // display leases only for its row window; it never starts full feed cards.
+  createEffect(() => {
+    acquisitionRevision();
+    if (candidatesView() !== "grid" || !gridRegistration()?.ready() || !ownsSession(sourceSession) ||
+        !sourceSession.inventoryReady || sourceSession.pendingBrowse || st.inventory.loading) return;
+    const range = candidatesRange(), pending = pendingSizeCount();
+    if (!range) {
+      if (!entriesWithKnownSize().length && pending) untrack(() => sizes_.resolveAhead(view(), 0, 0));
+      return;
+    }
+    const ids = [];
+    for (let i = range[0]; i <= range[1]; i++) {
+      const id = feedEntryAt(i)?.id;
+      if (id) ids.push(id);
+    }
+    untrack(() => {
+      wantRangeNow(ids);
+      if (pending) stageResolveAhead(range);
+    });
+  });
   // ONE readiness -> acquisition reconciliation. Geometry/range changes are
   // real dependencies, independent of permission to commit scrolling state.
   createEffect(() => {
@@ -1359,7 +1787,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const registration = feedRegistration(), s = sourceSession;
     const ce = currentEntry(), known = entriesWithKnownSize(), pending = pendingSizeCount();
     const loading = st.inventory.loading;
-    if (disposed || !ownsSession(s) || !s.inventoryReady || s.pendingBrowse || loading || feedActivity() !== "settled" || !registration) return;
+    if (disposed || candidatesView() !== "feed" || !ownsSession(s) || !s.inventoryReady || s.pendingBrowse || loading || feedActivity() !== "settled" || !registration) return;
     const frame = feedFrame(registration);
     if (!frame) return;
     const items = frame.items ?? [];
@@ -1437,7 +1865,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // persistence lives here). Keys are image ids ("host:filename") for
   // candidates, "anchor:<name>" for anchors; normalized image-space centres;
   // default-absent (an untouched view is absent, not a default object).
-  const viewDirty = new Set();
+  const viewPersistence = makeDebouncedSettings({ save: patch => saveSetting("core.views", patch, "Image views") });
   // Compatibility belongs to the owning port, not to individual renderers.
   // A legacy value is retained untouched until a real fit is available; the
   // first compatible read replaces it once, so resize never reinterprets it.
@@ -1447,16 +1875,6 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     const converted = readZoomView(v, geometry);
     write(key, converted);
     return converted;
-  }
-  let viewsTimer = null;
-  async function flushViews() {
-    clearTimeout(viewsTimer);
-    viewsTimer = null;
-    if (!viewDirty.size) return;
-    const patch = {};
-    for (const k of viewDirty) patch[k] = st.views[k] ?? null;
-    viewDirty.clear();
-    await api.setSettings("core.views", patch).catch(() => {});
   }
 
   // --- anchor helpers --------------------------------------------------------------
@@ -1499,12 +1917,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     });
   }
 
-  // wire shape → store shape; capabilities.delete drives the affordances
+  const registryObservation = ({ online, capabilities, stale }) => ({ online, capabilities, stale });
+  // Wire shape -> store shape; capabilities.delete drives the affordances.
   const toHosts = (colls) => Object.fromEntries(Object.entries(colls ?? {}).map(([n, c]) => [n, {
     address: c.address, kind: c.kind, online: c.online,
     pinned: !!c.pinned, autoRefresh: !!c.autoRefresh,
     incarnation: c.incarnation, sourceVersion: c.sourceVersion,
     capabilities: c.capabilities ?? null,
+    ...(validRegistryObservation(c) ? registryObservation(c) : {}),
   }]));
 
   let booted = false;
@@ -1553,13 +1973,15 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const next = Object.fromEntries(Object.entries(frame.sources).map(([id, value]) => {
           const record = sourceRecords.get(id), keep = record && sameSource(record, value);
           const flags = keep ? record.confirmed : value;
-          return [id, { ...(keep ? hostsView()[id] : { online: null, capabilities: null }), address: value.address,
+          return [id, { ...(keep ? record.registryHost : { online: null, capabilities: null }),
+            ...(value.stale !== undefined ? registryObservation(value) : {}), address: value.address,
             kind: value.kind, incarnation: value.incarnation,
             pinned: flags.pinned, autoRefresh: flags.autoRefresh, sourceVersion: flags.sourceVersion }];
         }));
         sourceRecords.reconcile(next);
         for (const [id, value] of Object.entries(frame.sources)) {
           const record = sourceRecords.get(id);
+          if (value.stale !== undefined) record.streamRegistry = true;
           confirmAttributes(record, value);
           acceptActivity(record, value.activity);
           record.acceptArrivals(value.arrivals);
@@ -1593,16 +2015,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       resyncSources(); return false;
     }
     membershipFloor = membershipFloor?.epoch === cursor.epoch && membershipFloor.revision > cursor.revision ? membershipFloor : cursor;
+    const observation = !removed && validRegistryObservation(reply) ? registryObservation(reply) : { online: reply.online };
     batch(() => {
       if (removed) sourceRecords.delete(id);
       else {
         const record = sourceRecords.get(id);
         if (record && sameSource(record, reply)) {
           if (!confirmAttributes(record, reply)) resyncSources();
-          record.patchHost({ online: reply.online });
+          if (!record.streamRegistry) record.patchHost(observation);
         } else sourceRecords.reconcile({ ...hostsView(), [id]: {
           address: reply.address, kind: reply.kind, incarnation: reply.incarnation, sourceVersion: reply.sourceVersion,
-          pinned: reply.pinned, autoRefresh: reply.autoRefresh, online: reply.online, capabilities: null,
+          pinned: reply.pinned, autoRefresh: reply.autoRefresh, capabilities: null, ...observation,
         } });
       }
       registryRevision++;
@@ -1651,8 +2074,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   function resyncSources() { deliveryDispose?.resync?.(); }
 
   const bootstrapDiscovery = {};
+  const discoveryTargets = () => [...sourceRecords.values()].filter(record => !record.streamRegistry);
   const sourceDiscovery = makeSourceDiscovery({
-    capture: () => ({ targets: sourcesReady() ? [...sourceRecords.values()] : [bootstrapDiscovery],
+    capture: () => ({ targets: sourcesReady() ? discoveryTargets() : [bootstrapDiscovery],
       revision: registryRevision, stamps: new Map([...sourceRecords].map(([id, r]) => [id, { record: r, revision: r.revision }])) }),
     read: options => api.collections(options),
     accept: acceptDiscovery,
@@ -1667,15 +2091,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // Discovery enriches current stream identities; it never owns membership.
       next = Object.fromEntries([...sourceRecords].map(([id, record]) => {
         const discovered = next[id];
-        if (stamps.get(id)?.record !== record || !sameSource(record, discovered)) return [id, { ...hostsView()[id] }];
+        if (record.streamRegistry || stamps.get(id)?.record !== record || !sameSource(record, discovered)) return [id, record.registryHost];
         if (knownCapabilities(discovered.capabilities)) accepted.push(record);
-        return [id, { ...hostsView()[id], online: discovered.online,
-          capabilities: enrichCapabilities(hostsView()[id].capabilities, discovered.capabilities) }];
+        return [id, { ...record.registryHost, ...(discovered.stale !== undefined ? registryObservation(discovered) : {
+          online: discovered.online, capabilities: enrichCapabilities(record.registryHost.capabilities, discovered.capabilities),
+        }) }];
       }));
     } else {
       for (const [id, source] of Object.entries(next)) {
         const record = sourceRecords.get(id);
-        source.capabilities = enrichCapabilities(record && sameSource(record, source) ? record.host.capabilities : null, source.capabilities);
+        if (source.stale === undefined) source.capabilities = enrichCapabilities(
+          record && sameSource(record, source) ? record.registryHost.capabilities : null, source.capabilities);
       }
     }
     for (const [id, source] of Object.entries(next)) {
@@ -1698,11 +2124,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     return accepted;
   }
 
-  function refreshHosts(options) { return sourceDiscovery.refresh(options); }
+  function refreshHosts(options) {
+    if (streamEpoch && Object.keys(hostsView()).length && !discoveryTargets().length) return Promise.resolve(true);
+    return sourceDiscovery.refresh(options);
+  }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
+    keyEdits.next();
+    viewPersistence.dispose();
+    settingsPersistence.dispose();
     for (const slot of Object.keys(chipTimers)) clearTimeout(chipTimers[slot]);
     for (const action of chipActions.values()) action.dispose?.();
     chipActions.clear();
@@ -1710,6 +2142,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     resolveMembership();
     runtimeIdentity.dispose();
     downVotedDeletion.dispose();
+    for (const [key, draft] of noteDrafts) releaseNoteDraft(key, draft);
+    noteDraftStorage.dispose();
     sourceDiscovery.dispose();
     for (const disposeFeature of featureDisposals) disposeFeature();
     featureDisposals.clear();
@@ -1720,6 +2154,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     sizes_.dispose();
     players.dispose();
     metadata.dispose();
+    setListedMetadata(null);
     acquisition.dispose();
     clearTimeout(sourceSession?.retryTimer);
     for (const record of sourceRecords.values()) record.freshness.retire();
@@ -1737,7 +2172,6 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
   // items (the Symbol(solid-proxy) defineProperty trap)
   const registeredFeatures = [];
   const featureDisposals = new Set();
-  const [displayReader, setDisplayReader] = createSignal(null);
   let comparisonProvider = null;
   const comparisonContext = () => ({ session: st.diff.session, open: st.diff.open,
     eligible: st.diff.open && diffPresentation().comparison && !differenceReason(),
@@ -1756,9 +2190,22 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     createEffect(() => { priority(); input.order?.(); untrack(() => acquisition.reconcile()); });
     return display;
   }
+  // Modal control reads are independent of the feed's current source. Their
+  // owner aborts the transport and also retires any queued admission.
+  async function surfaceControl(run, { signal }) {
+    if (signal.aborted) return;
+    const key = Symbol("surface-control");
+    function cancel() { acquisition.cancel(key); }
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await acquisition.submit({ key, scoped: false, resourceClass: "control", priority: "foreground",
+        valid: () => !signal.aborted, run });
+    } finally { signal.removeEventListener("abort", cancel); }
+  }
   function updateFeedFilter(value) {
     const v = normalizeFilter(value);
     if (JSON.stringify(v) === JSON.stringify(filter())) return;
+    quietScrolls(); // A filter can clamp the viewport without user travel.
     batch(() => {
       retireFeedScroll();
       browseRevision++;
@@ -1778,8 +2225,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // commands before data bindings/affordances join the registry.
       register(f) {
         if (registeredFeatures.some((x) => x.name === f.name)) return;
-        const installed = f.install?.({ state: stateObj, handles, setSt, reconcile, surfaceDisplay,
+        const installed = f.install?.({ state: stateObj, handles, setSt, reconcile, surfaceDisplay, surfaceControl,
           reportError: message => { if (!disposed) return actions.status.error(message); },
+          reportWarning: message => { if (!disposed) return actions.status.warning(message); },
           comparison: { context: comparisonContext, accepted: () => displayReader()?.() ?? {} } });
         if (installed) {
           spaces.register(installed.workspaceSpaces ?? []); setSpacesRevision(n => n + 1);
@@ -1818,7 +2266,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       await membershipReady;
       if (disposed) return;
       const ui = await api.settings("core.ui").catch(() => ({}));
-      setSt("ui", ui);
+      settingsPersistence.seed("core.ui", ui);
+      setSt("ui", { ...ui, nextImage: ui.nextImage === "older" || ui.nextImage === "newer" ? ui.nextImage : "auto" });
       // persisted info-panel split hydrates the uiSt tree the details pane
       // renders from (clamped — a wild stored value must not poison the
       // layout); infoLayout hydrates from its localStorage key at signal
@@ -1828,10 +2277,13 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       setSt("nodesRegistry", await api.nodes().catch(() => ({})));
       const del = await api.settings("core.delete").catch(() => ({}));
+      settingsPersistence.seed("core.delete", del);
       setSt("deletePrefs", { useAssetsPlus: del.useAssetsPlus ?? true });
       const jns = await api.settings("core.judgment").catch(() => ({}));
+      settingsPersistence.seed("core.judgment", jns);
       setSt("judgmentPrefs", "downvoteHides", jns.downvoteHides ?? true);
       const files = await api.settings("core.files").catch(() => ({}));
+      settingsPersistence.seed("core.files", files);
       setSt("filePrefs", "sourcePrefix", files.sourcePrefix ?? true);
       setSt("scraper", reconcile(await api.prefetch().catch(() => null)));
       actions.anchors.load();
@@ -1855,7 +2307,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // captures outgoing memory first, then restores the incoming pair.
       async select(name, { keepFile, target, historyMode = "push", force = false } = {}) {
         setHostMenuOpen(false);
-        if (!force && !keepFile && !target && host() === name && ownsSession(sourceSession)) return sourceSession.loadTask;
+        if (!force && !keepFile && !target && host() === name && ownsSession(sourceSession)) {
+          if (settingsPersistence.field("core.ui", "host")?.failed) {
+            void saveSetting("core.ui", { host: name }, "Selected source memory");
+          }
+          return sourceSession.loadTask;
+        }
         persistBrowse();
         target ??= keepFile ? routeTarget(parseUrl()) : rememberedTarget(name);
         if (!isFolderPath(target.folder ?? "") || (target.current != null && !isEntryName(hostsView()[name]?.kind, target.current))) {
@@ -1869,7 +2326,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
           assignCurrent(target.current ? { remote: name, image: target.current } : null, { persist: false, intent: false });
         });
         if (historyMode !== "none") mirrorCurrentHash(historyMode);
-        api.setSettings("core.ui", { host: name }).catch(() => {});
+        // Persistence owns its explicit result/report; navigation never waits for memory.
+        void saveSetting("core.ui", { host: name }, "Selected source memory");
         const task = loadImages(name, arrivalFloor);
         if (sourceSession?.id === name) sourceSession.loadTask = task;
         await task;
@@ -1877,17 +2335,18 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       async add(name, addr) {
         name = (name ?? "").trim();
         addr = (addr ?? "").trim();
-        if (!name || !addr) return { ok: false };
+        if (!name || !addr) return sourceFailure(new Error("Name and address are required"), name || "(unnamed)", "add");
         const capturedEpoch = streamEpoch;
         try {
           const saved = await api.addCollection(name, addr);
+          if (disposed) return { ok: true, stale: true };
           acceptMembershipReply(saved, name, false, capturedEpoch);
           registryRevision++;
           sourceDiscovery.reconcile();
           if (!sourcesReady() || !Object.hasOwn(hostsView(), name)) sourceDiscovery.refresh();
           return { ok: true };
-        } catch {
-          return { ok: false };
+        } catch (error) {
+          return sourceFailure(error, name, "add");
         }
       },
       async remove(name) {
@@ -1895,10 +2354,10 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const capturedEpoch = streamEpoch;
         try {
           const saved = await api.removeCollection(name);
-          if (disposed || sourceRecords.get(name) !== record) return;
+          if (disposed || sourceRecords.get(name) !== record) return { ok: true, stale: true };
           if (streamEpoch) {
             acceptMembershipReply(saved, name, true, capturedEpoch);
-            sourceDiscovery.reconcile(); return;
+            sourceDiscovery.reconcile(); return { ok: true };
           }
           registryRevision++;
           sourceRecords.delete(name);
@@ -1906,7 +2365,8 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
           if (host() === name) {
             await actions.hosts.select(Object.keys(hostsView())[0] ?? null);
           }
-        } catch { /* surfaced by the status chrome once it lands */ }
+          return { ok: true };
+        } catch (error) { return sourceFailure(error, name, "remove", !disposed && sourceRecords.get(name) === record); }
       },
       toggleMenu() { setHostMenuOpen(!hostMenuOpen()); },
       openMenu() { setHostMenuOpen(true); },
@@ -1930,8 +2390,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
             if (sourceSession?.source === record) drainRefresh(sourceSession);
             return { ok: true };
           } catch (error) {
-            if (sourceRecords.get(id) === record && !disposed) actions.status.error(`source ${id} save failed: ${error.message}`);
-            return { ok: false };
+            return sourceFailure(error, id, "attributes", sourceRecords.get(id) === record && !disposed);
           } finally {
             record.writes--;
             if (sourceRecords.get(id) === record && !record.writes) {
@@ -2077,7 +2536,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       },
       async setDownvoteHides(on) {
         setSt("judgmentPrefs", "downvoteHides", on);
-        await api.setSettings("core.judgment", { downvoteHides: on }).catch(() => {});
+        return saveSetting("core.judgment", { downvoteHides: on }, "Down-vote hiding");
       },
     },
 
@@ -2095,6 +2554,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     views: {
       async init() {
         const stored = await api.settings("core.views").catch(() => ({}));
+        settingsPersistence.seed("core.views", stored);
         const clean = {};
         for (const [k, v] of Object.entries(stored)) if (v) clean[k] = v;
         setSt("views", reconcile(clean));
@@ -2106,9 +2566,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         if (v) setSt("views", key, reconcile(v));
         else setSt("views", key, undefined);
         if (!persist) return;
-        viewDirty.add(key);
-        clearTimeout(viewsTimer);
-        viewsTimer = setTimeout(flushViews, 400);
+        viewPersistence.set(key, v ?? null);
       },
     },
 
@@ -2120,33 +2578,27 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     notes: {
       setDraft(id, cls, text, save) {
         const key = `${id}:${cls}`;
-        judgments.retain(id, key);
+        const previous = noteDrafts.get(key);
+        if (previous && !judgments.current(id, previous.record)) retireNoteDraft(key, previous);
+        const { ok, record } = judgments.retain(id, key);
+        if (!ok) return;
+        clearTimeout(previous?.timer);
+        const backup = noteDraftStorage.set(draftStorageKey(record, cls), text);
+        const draft = { id, sign: cls, text, record, backup, timer: setTimeout(() => saveNoteDraft(key, draft, save), NOTE_SAVE_MS) };
+        noteDrafts.set(key, draft);
         setSt("drafts", key, text);
-        clearTimeout(noteTimers[key]);
-        noteTimers[key] = setTimeout(async () => {
-          delete noteTimers[key];
-          const result = await save?.(text, id);
-          if (result?.ok && st.drafts[key] === text) actions.notes.clearDraft(id, cls);
-        }, NOTE_SAVE_MS);
       },
-      async flushDraft(id, cls, save) {
+      flushDraft(id, cls, save, outputRevision) {
         const key = `${id}:${cls}`;
-        const text = st.drafts[key];
-        clearTimeout(noteTimers[key]);
-        delete noteTimers[key];
-        if (text === undefined) return;
-        judgments.retain(id, key);
-        const result = await save?.(text, id);
-        if (result?.ok && st.drafts[key] === text) actions.notes.clearDraft(id, cls);
-        return result;
+        const draft = noteDrafts.get(key);
+        if (!draft || outputRevision != null && outputRevision !== draft.record.outputRevision) return;
+        return saveNoteDraft(key, draft, save);
       },
       clearDraft(id, cls) {
         const key = `${id}:${cls}`;
-        clearTimeout(noteTimers[key]);
-        delete noteTimers[key];
-        setSt("drafts", key, undefined);
-        judgments.release(id, key);
+        clearNoteDraft(key, noteDrafts.get(key));
       },
+      save: judgments.saveNote,
     },
 
     ui: {
@@ -2160,6 +2612,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       async refresh() {
         const s = sourceSession;
         try {
+          if (Object.values(hostsView()).some(host => host.stale !== undefined)) await api.refreshCollections();
           await refreshHosts();
           if (ownsSession(s)) await requestRefresh(s);
         } catch (error) { if (ownsSession(s)) actions.status.error(`couldn't refresh sources: ${error.message}`); }
@@ -2182,7 +2635,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
             setUiSt("info", "split", r);
             // optimistic: the local split stands; a failed persist only
             // loses the memory across reloads
-            api.setSettings("core.ui", { infoSplit: r }).catch(() => {});
+            return saveSetting("core.ui", { infoSplit: r }, "Details split");
           },
         },
       },
@@ -2220,18 +2673,19 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       assign(next, options) { batch(() => { retireFeedScroll(); assignCurrent(next, options); }); },
       pop() { return batch(() => { retireFeedScroll(); return popCurrent(); }); },
       mirror: mirrorCurrentHash,
-      // scrolling IS browsing: once the scroll SETTLES, the last card whose
-      // top crossed the feed's vertical midpoint becomes current (debounced
-      // by the caller — a fast scroll must not spend a render per frame).
+      // Scrolling is browsing: once the scroll settles, commit the physical
+      // edge card or the last card whose top crossed the feed's midpoint.
       // items: the virtualizer's visible range — [{ index, start, size }] in
       // scroll order, where index is a KNOWN-LIST position (the virtualizer's
       // index space) — mapped through entriesWithKnownSize, never view
       // (they only coincide when every entry's size is known). Viewport
       // geometry comes from the seamed scroll element. Index math, never
       // the DOM.
-      settleFromRange(items, viewportTop, clientHeight) {
+      settleFromRange(items, viewportTop, clientHeight, scrollHeight) {
         if (st.diff.open) return;
-        const id = feedTargetEntryId(items, viewportTop, clientHeight);
+        const id = selectFeedTarget(items, viewportTop, clientHeight, {
+          entryAt: feedEntryAt, scrollHeight, totalCount: entriesWithKnownSize().length,
+        });
         const entry = id == null ? null : st.images[imageIdxById().get(id)];
         if (!entry || entry.filename === current()?.image) return;
         assignCurrent({ remote: host(), image: entry.filename });
@@ -2240,7 +2694,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     },
 
     confirm: {
-      open(req) { if (confirmDelete()?.kind === "down-voted" && !downVotedDeletion.cancel()) return false; setConfirmDelete(req); },
+      open(req) {
+        if (confirmDelete()?.kind === "down-voted" && !downVotedDeletion.cancel()) return false;
+        const capture = image => {
+          const live = st.images[imageIdx(image.id)], source = sourceRecords.get(image.host);
+          return { ...image, source, origin: sourceOrigin(image.host, source?.host), outputRevision: live?.outputRevision ?? 0 };
+        };
+        setConfirmDelete(req.image ? { image: capture(req.image) } : { images: req.images.map(capture) });
+      },
       close() { if (confirmDelete()?.kind === "down-voted") return downVotedDeletion.cancel(); setConfirmDelete(null); },
     },
 
@@ -2263,6 +2724,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // All openers supply a subject and pair to this single session owner.
       // An omitted B retains the right pane's ordinary current/default.
       open({ subject = "a", pair = { a: diffPair().a } } = {}) {
+        if (!canCompareSide(pair.a) || !canCompareSide(pair.b)) return false;
         if (!pair.a || !resolveSide(pair.a) || (subject === "b" && (!pair.b || !resolveSide(pair.b)))) return false;
         batch(() => {
           retireFeedScroll();
@@ -2316,10 +2778,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // node images)
       step(dir) {
         if (st.diff.col === "feed") {
-          const v = view();
-          const idx = findByFile(current()?.image);
-          const next = idx >= 0 ? v[v.indexOf(idx) + dir] : null;
+          const next = nextWorkbenchFeedIndex(dir);
           if (next == null) return;
+          lastFeedDirection = dir;
           batch(() => { retireFeedScroll(); assignCurrent({ remote: host(), image: st.images[next].filename }); });
           mirrorCurrentHash();
           return;
@@ -2396,7 +2857,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       // resolution). A push entry keeps the /diff URL so browser
       // back/forward close/re-open via the route.
       openDiff(left, right, { push, subject = "a" } = {}) {
-        if (!left || !resolveSide(left)) return false;
+        if (!left || !canCompareSide(left) || !canCompareSide(right) || !resolveSide(left)) return false;
         const remote = left.source ?? left.remote, image = left.file ?? left.image;
         if (Object.hasOwn(hostsView(), remote) && remote !== host()) {
           const context = typeof location === "undefined" ? { folder: "", filter: "" } : parseUrl();
@@ -2432,10 +2893,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         batch(() => {
           if (seams.virtualizer !== (seamsIn?.virtualizer ?? null) || feedScrollEl() !== (seamsIn?.scrollEl ?? null)) retireFeedScroll();
           seams.virtualizer = seamsIn?.virtualizer ?? null;
+          feedMotionOrigin = seamsIn?.scrollEl?.scrollTop ?? 0;
           setFeedScrollEl(seamsIn?.scrollEl ?? null);
           setFeedVirtualizer(seamsIn?.virtualizer ?? null);
           setFeedRegistration(registration);
         });
+        untrack(tryCandidateLanding);
         return () => {
           if (feedRegistration() !== registration) return;
           retireExposure();
@@ -2444,6 +2907,41 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
             setFeedRegistration(null); setFeedScrollEl(null); setFeedVirtualizer(null);
           });
         };
+      },
+      registerGrid(seamsIn) {
+        setGridRegistration(seamsIn);
+        untrack(tryCandidateLanding);
+        return () => { if (gridRegistration() === seamsIn) setGridRegistration(null); };
+      },
+      gridWheel(dy) {
+        if (disposed || candidatesView() !== "grid" || !dy) return;
+        cancelTransitionLanding();
+        setBrowseRestore(null);
+        setCandidateLanding(null);
+      },
+      swapView(mode) {
+        if (mode === candidatesView()) return;
+        const next = { ...candidatesPrefs(), mode };
+        batch(() => {
+          cancelTransitionLanding();
+          retireFeedScroll();
+          window_.freeze();
+          lastAcquisition = null;
+          setCandidatesPrefs(next);
+          queueCandidateLanding(currentEntry()?.entry.id, true);
+        });
+        preference.write(next);
+      },
+      resizeTiles(size) {
+        const next = { ...candidatesPrefs(), tileSize: normalizeTileSize(size) };
+        if (next.tileSize === gridTileSize()) return;
+        setCandidatesPrefs(next);
+        preference.write(next);
+      },
+      selectTile(id) {
+        const position = feedPositionOf(id);
+        if (candidatesView() !== "grid" || position == null || currentEntry()?.entry.id === id) return;
+        actions.current.set(host(), feedEntryAt(position).filename);
       },
       restoreToIndex,
       // Reveal one entry: immediately when its size is known, else once it is
@@ -2463,10 +2961,12 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       retryImage(id) { window_.retry(id); },
       // floating button: back to the top of the feed
       scrollTop() {
+        cancelTransitionLanding();
+        if (candidatesView() === "grid") { gridRegistration()?.reveal(0); return; }
         const col = feedScrollEl();
         if (!col) return;
         quietScrolls();
-        col.scrollTo({ top: 0, behavior: "smooth" });
+        smoothFeedOffset(0);
       },
     },
 
@@ -2523,7 +3023,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // --- status stack ----------------------------------------------------------
     // transient: one shared chip, fades 6s after its last update. active:
     // pinned chips keyed by slot, visible for the activity's duration.
-    // error: sticky. ALL chips dismiss on click.
+    // error: sticky. Warning chips clear through their producer's handle.
     status: {
       info(msg) {
         setSt("chips", (chips) => {
@@ -2561,6 +3061,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         const slot = `err-${++errSeq}`;
         setSt("chips", (chips) => [...chips, { slot, kind: "error", msg }]);
         return slot;
+      },
+      warning(msg) {
+        const slot = `warning-${++errSeq}`;
+        setSt("chips", chips => [...chips, { slot, kind: "warning", msg }]);
+        return () => actions.status.dismiss(slot);
       },
       clear(slot) {
         actions.status.dismiss(slot);
@@ -2607,31 +3112,51 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         if (!id) return;
         const combo = comboFromEvent(e);
         const res = keymap.rebind(id, combo);
-        if (res.conflict) {
-          actions.status.error(`${combo} already bound to ${res.conflict}`);
+        if (res.conflict || res.error) {
+          actions.status.error(res.error ?? `${combo} already bound to ${res.conflict}`);
         } else {
-          api.setSettings("core.keys", { [id]: combo }).catch(() => {});
-          actions.status.info(`${id} → ${combo}`);
+          const ticket = keyEdits.next();
+          bumpKeys();
+          setCapturing(null);
+          return saveKeys({ [id]: combo }, ticket, `${id} -> ${combo}`);
         }
         bumpKeys();
         setCapturing(null);
       },
       resetOne(id) {
+        const ticket = keyEdits.next();
         keymap.resetKey(id);
-        api.setSettings("core.keys", { [id]: null }).catch(() => {});
         bumpKeys();
+        return saveKeys({ [id]: null }, ticket, `${id} reset to default`);
       },
       async resetAll() {
-        const saved = await api.settings("core.keys").catch(() => ({}));
-        keymap.resetAll();
-        for (const id of Object.keys(saved)) {
-          api.setSettings("core.keys", { [id]: null }).catch(() => {});
+        const ticket = keyEdits.next();
+        let saved;
+        try { saved = await api.settings("core.keys"); }
+        catch (error) {
+          const result = mutationFailure(error, { label: "Key bindings reset", retained: true },
+            message => actions.status.error(message), keyEdits.current(ticket));
+          if (keyEdits.current(ticket)) {
+            if (keyResetReadSlot) actions.status.clear(keyResetReadSlot);
+            keyResetReadSlot = result.slot;
+          }
+          return result;
         }
-        actions.status.info("keys reset to defaults");
+        if (!keyEdits.current(ticket)) return { ok: false, stale: true };
+        // Include local edits admitted before this read, even if their save is
+        // still queued and the GET has not seen them yet.
+        const ids = new Set([...Object.keys(saved), ...settingsPersistence.keys("core.keys")]);
+        keymap.resetAll();
         bumpKeys();
+        const result = await saveKeys(Object.fromEntries([...ids].map(id => [id, null])), ticket, "keys reset to defaults");
+        if (result.ok && !result.stale && keyEdits.current(ticket) && keyResetReadSlot) {
+          actions.status.clear(keyResetReadSlot); keyResetReadSlot = null;
+        }
+        return result;
       },
       async loadSaved() {
         const saved = await api.settings("core.keys").catch(() => ({}));
+        settingsPersistence.seed("core.keys", saved ?? {});
         keymap.setKeymap(saved ?? {});
         bumpKeys();
       },
@@ -2696,7 +3221,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       closeInfo() { setSt("infoOverlay", "open", false); },
       setPaneWidth(w) {
         setAnchorPaneWidth(w);
-        api.setSettings("core.ui", { anchorWidth: w + "px" }).catch(() => {});
+        return saveSetting("core.ui", { anchorWidth: w + "px" }, "Anchor width");
       },
       async loadPaneWidth() {
         const ui = await api.settings("core.ui").catch(() => ({}));
@@ -2737,9 +3262,13 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     // --- menu / settings rows -----------------------------------------------------
     menu: {
       setFilter(v) { setMenuFilter(v); },
+      async nextImage(value) {
+        setSt("ui", "nextImage", value);
+        return saveSetting("core.ui", { nextImage: value }, "Next image");
+      },
       async sourcePrefix(on) {
         setSt("filePrefs", "sourcePrefix", on);
-        await api.setSettings("core.files", { sourcePrefix: on }).catch(() => {});
+        return saveSetting("core.files", { sourcePrefix: on }, "Source prefix");
       },
       async scraperToggle(on) {
         await api.setPrefetch({ enabled: on });
@@ -2750,9 +3279,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
         setSt("scraper", reconcile(await api.prefetch().catch(() => st.scraper)));
       },
       async deleteAssetsPlus(on) {
-        await api.setSettings("core.delete", { useAssetsPlus: on }).catch(() => {});
+        const result = await saveSetting("core.delete", { useAssetsPlus: on }, "AssetsPlus deletion", false);
+        if (!result.ok || disposed) return result;
         setSt("deletePrefs", { ...st.deletePrefs, useAssetsPlus: on });
         await refreshHosts({ invalidate: true }); // Fence pre-toggle capability observations.
+        return result;
       },
     },
   };
@@ -2791,6 +3322,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     get deletePrefs() { return st.deletePrefs; },
     get ui() { return st.ui; },
     get judgmentPrefs() { return st.judgmentPrefs; },
+    get nextImage() { return st.ui.nextImage; },
     get filePrefs() { return st.filePrefs; },
     resizing,
     downloadName: (image) => namesFor(image).download,
@@ -2809,6 +3341,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     get diff() { return st.diff; },
     diffPair,
     diffSubject,
+    viewerFeedbackEntry,
     diffKind,
     diffViews,
     diffPresentation,
@@ -2819,7 +3352,9 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     get drafts() { return st.drafts; },
     cardState(id, { current: override, surface = "card" } = {}) {
       const img = st.images[imageIdxById().get(id)];
-      return cardState(img?.judgment, !!img && (override ?? currentEntry()?.entry.id === id), { surface, unseen: surface==='rail' && entryHasNew(id) });
+      return cardState(img?.judgment, !!img && (override ?? currentEntry()?.entry.id === id), {
+        surface, unseen: surface === "rail" && entryHasNew(id), kind: entryKind(img),
+      });
     },
     get views() { return st.views; },
     // derived
@@ -2839,7 +3374,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     feedFilter: filter,
     filterSummary,
     filterParameters,
-    filterLoading: () => filter().parameter ? folderView().filter(i => !st.images[i].meta && !st.images[i].extracted).length : 0,
+    filterLoading,
     filterTotal: () => folderView().length,
     hostMenuOpen,
     menuOpen,
@@ -2853,8 +3388,18 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     keysPanelOpen,
     workspace,
     infoLayout,
+    candidatesView,
+    gridTileSize,
+    candidatesRange,
+    gridScrollTop: () => gridRegistration()?.scrollTop?.(),
+    gridThumbnail(id) {
+      const entry = st.images[imageIdxById().get(id)];
+      return entry && mediaKind(entry.filename) === "image" ? outputDisplayUrl(entry) : null;
+    },
     feedScrollEl,
     feedScrollTop,
+    feedAbsoluteWrites: () => absoluteFeedWrites,
+    feedDiagnostics,
     feedMotionRevision,
     feedMergeNonce,
     feedVirtualizer,

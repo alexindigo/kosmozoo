@@ -57,9 +57,9 @@ module.exports = async ({ cdp, ENGINE, FAKE, KZ, check }) => {
   const image = fs.readFileSync(workPath('tests/fixtures/flux-lora.png'));
   const form = new FormData(); form.append('image', new Blob([image]), inputName);
   assert((await fetch(FAKE + '/api/upload/image', { method: 'POST', body: form })).ok);
-  await post(FAKE + '/__test/activity', { objectInfoByHost: { localhost: objectInfo },
+  await post(FAKE + '/__test/activity', { objectInfoByHost: { '127.0.0.3': objectInfo },
     publish: [{ name: filename, fixture: 'flux-lora.png', graph, mtime: 2100000100 }] });
-  await post(ENGINE + '/api/collections', { name: source, address: `localhost:${new URL(FAKE).port}` });
+  await post(ENGINE + '/api/collections', { name: source, address: `127.0.0.3:${new URL(FAKE).port}` });
   const failures = [];
   try {
     await cdp.poll(`(async()=>!!${KZ}.state.hosts[${JSON.stringify(source)}])()`);

@@ -34,6 +34,7 @@ function outcomeOf(entry) {
 }
 export function historyOption(entry, { now = Date.now(), entries = [] } = {}) {
   const summary = entry.summary ?? {}, targets = summary.targets ?? [], changes = changedValues(summary.parameters ?? []);
+  const sourceLabel = summary.destinationSources?.join(", ") || "Host unknown";
   const peers = entries.filter(other => minuteKey(other.createdAt) === minuteKey(entry.createdAt));
   const seconds = peers.length > 1;
   const fractional = seconds && peers.some(other => other !== entry && other.createdAt !== entry.createdAt && Math.floor(other.createdAt / 1000) === Math.floor(entry.createdAt / 1000));
@@ -41,9 +42,9 @@ export function historyOption(entry, { now = Date.now(), entries = [] } = {}) {
   const day = historyDay(entry.createdAt, now), target = targets[0] ?? "Unknown image", extraTargets = Math.max(0, targets.length - 1);
   const fullTime = date(entry.createdAt, { year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", ...(fractional ? { fractionalSecondDigits: 3 } : {}) });
   const outcome = outcomeOf(entry), values = changes.map(p => `${p.label} ${p.value}`);
-  return { target, extraTargets, day, dayKey: dayKey(entry.createdAt), time, fullTime, datetime: datetime(entry.createdAt), changes, ...outcome,
+  return { target, extraTargets, sourceLabel, day, dayKey: dayKey(entry.createdAt), time, fullTime, datetime: datetime(entry.createdAt), changes, ...outcome,
     // Exact filenames remain in the accessible name; only the visual name truncates.
-    name: [targets.join(", ") || target, fullTime, ...values, outcome.outcome, outcome.count].filter(Boolean).join(", "),
+    name: [targets.join(", ") || target, sourceLabel, fullTime, ...values, outcome.outcome, outcome.count].filter(Boolean).join(", "),
     caption: [`${day} ${time}`, `${target}${extraTargets ? ` +${extraTargets}` : ""}`, values[0]].filter(Boolean).join("  ") };
 }
 export function historyFull(entry) {
@@ -53,6 +54,8 @@ export function historyFull(entry) {
     datetime: datetime(entry.createdAt) };
 }
 export function fitHistoryChanges(width, minimums, moreWidth, gap = 12) {
+  const completeWidth = minimums.reduce((sum, value) => sum + value, 0) + Math.max(0, minimums.length - 1) * gap;
+  if (completeWidth <= width) return minimums.length;
   let used = 0;
   for (let i = 0; i < minimums.length; i++) {
     used += minimums[i] + (i ? gap : 0);
@@ -61,7 +64,7 @@ export function fitHistoryChanges(width, minimums, moreWidth, gap = 12) {
   return minimums.length;
 }
 export function historyKey(key, active, length) {
-  if (key === "Escape" || key === "Tab") return { close: true, ...(key === "Tab" ? { tab: true } : {}) };
+  if (key === "Escape") return { close: true };
   if (!length) return null;
   if (key === "Enter" || key === " ") return { recall: active };
   const next = { ArrowDown: Math.min(length - 1, active + 1), ArrowUp: Math.max(0, active - 1), Home: 0, End: length - 1 }[key];

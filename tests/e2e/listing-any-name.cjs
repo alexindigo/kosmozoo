@@ -104,7 +104,9 @@ const card = name => `[...document.querySelectorAll('.card')].find(el=>el.datase
     fs.writeFileSync(path.join(E, 'result.json'), JSON.stringify({ proof, errors }, null, 2));
     console.log(JSON.stringify({ names: proof.length, submitted: proof.length, skipped: 3, cleared: true, pageErrors: errors }));
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     fs.writeFileSync(path.join(E, 'failure.json'), JSON.stringify(await page.evaluate(`({body:document.body.innerText,options:[...document.querySelectorAll('.vz-input-option')].map(el=>el.dataset.inputName),errors:${JSON.stringify(errors)}})`), null, 2));
-    await shot('listing-failure'); throw error;
+    }, () => shot('listing-failure')]);
+    throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

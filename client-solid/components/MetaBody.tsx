@@ -12,7 +12,8 @@
 
 import { createMemo, createUniqueId, For, Show } from "solid-js";
 import { useAppStore } from "../store/app-store.js";
-import { fullFieldRows, valueDiffer, nodeImages, imageReference } from "../store/fields.js";
+import { fmtBytes, fullFieldRows, valueDiffer, nodeImages, imageReference } from "../store/fields.js";
+import { singleLineText } from "../lib/single-line-text.js";
 import { useMeasuredSrc, useImageDisplay } from "../lib/img-measure.js";
 import { iconSvg } from "/js/icons.mjs";
 import { IconButton } from "./IconButton.js";
@@ -47,6 +48,9 @@ export function MetaBody(props) {
 
   return (
     <div>
+      <Show when={props.meta?.archive?.files?.length}>
+        <ArchiveContents files={props.meta.archive.files} />
+      </Show>
       <Show
         when={rows().length > 0}
         fallback={
@@ -106,6 +110,18 @@ export function MetaBody(props) {
       </Show>
     </div>
   );
+}
+
+function ArchiveContents(props) {
+  const id = `archive-contents-${createUniqueId()}`;
+  return <section class="archive-contents" aria-labelledby={id}>
+    <h3 id={id}>Archive contents</h3>
+    <ul>
+      <For each={props.files}>{file =>
+        <li><span title={file.name}>{singleLineText(file.name)}</span><span>{fmtBytes(file.size)}</span></li>
+      }</For>
+    </ul>
+  </section>;
 }
 
 function InfoGroup(props) {

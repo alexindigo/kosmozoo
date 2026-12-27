@@ -13,7 +13,7 @@ function normalize(field, value) {
   return Object.keys(notes).length ? notes : null;
 }
 
-export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
+export function makeJudgments({ entryFor, sourceFor = () => null, isCurrent = () => true, apply, write, onError, onDownVote }) {
   const writes = new Map();
   const reads = new Set();
   let revision = 0;
@@ -22,11 +22,19 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
     return { ok: false, error: message };
   };
 
+  const matches = (record, entry) => record.source === sourceFor(entry.host) && record.outputRevision === (entry.outputRevision ?? 0);
+  const stale = "output or source changed; review the current image";
+  const current = (id, record) => {
+    const entry = entryFor(id);
+    return !record.retired && isCurrent(record) && (!entry || matches(record, entry));
+  };
   function recordFor(id, entry) {
     let record = writes.get(id);
+    if (entry && record && !matches(record, entry)) { record.retired = true; record = null; }
     if (!record) {
       // Capture the address, never retain a live image proxy across awaits.
-      record = { host: entry.host, filename: entry.filename, fields: {}, held: new Set(), promise: Promise.resolve() };
+      record = { host: entry.host, filename: entry.filename, source: sourceFor(entry.host),
+        outputRevision: entry.outputRevision ?? 0, fields: {}, held: new Set(), promise: Promise.resolve() };
       writes.set(id, record);
     }
     return record;
@@ -39,15 +47,17 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
     for (const read of reads) {
       if (read.collection === record.host && states.some((state) => state.revision > read.revision)) return;
     }
-    writes.delete(id);
+    if (writes.get(id) === record) writes.delete(id);
   }
 
-  function issue(id, intent, changes) {
+  function issue(id, intent, changes, captured) {
     let pending, patch, commandRevision;
     try {
       if (typeof id !== "string") throw new Error("entry ID required");
       const entry = entryFor(id);
-      pending = writes.get(id);
+      pending = captured ?? writes.get(id);
+      if (captured && !current(id, captured)) throw new Error(stale);
+      if (entry && !captured && pending && !matches(pending, entry)) pending = null;
       if (!entry && !pending?.held.size && !Object.values(pending?.fields ?? {}).some((f) => f.active)) {
         throw new Error(`entry unavailable: ${id}`);
       }
@@ -75,7 +85,8 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
         return [field, normalize(field, value)];
       }));
       if (!Object.keys(patch).length) throw new Error("empty judgment patch");
-      pending = recordFor(id, entry);
+      pending = captured ?? recordFor(id, entry);
+      if (!current(id, pending)) throw new Error(stale);
       const previousVote = pending.fields.vote?.active ? pending.fields.vote.desired
         : normalize("vote", entry ? entry.judgment?.vote : pending.fields.vote?.desired);
       if (onDownVote && patch.vote === "down" && previousVote !== "down") {
@@ -100,7 +111,9 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
     pending.promise = pending.promise.then(async () => {
       let outcome;
       try {
-        await write(pending.host, pending.filename, patch);
+        if (!current(id, pending)) throw new Error(stale);
+        await write(pending.host, pending.filename, patch, pending);
+        if (!current(id, pending)) throw new Error(stale);
         for (const [field, value] of Object.entries(patch)) pending.fields[field].confirmed = value;
         outcome = { ok: true };
       } catch (error) {
@@ -116,7 +129,7 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
         state.revision = ++revision;
         settled[field] = state.desired;
       }
-      apply(id, settled);
+      if (current(id, pending)) apply(id, settled);
       reclaim(id, pending);
       return outcome;
     });
@@ -148,7 +161,7 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
             if (!live) return Promise.resolve([]);
             // Admit each restore before releasing its captured address, including
             // when the user has navigated away from the original collection.
-            const restoring = accepted.map(item => issue(item.id, { type: "set", patch: { vote: item.vote } }, []));
+            const restoring = accepted.map(item => issue(item.id, { type: "set", patch: { vote: item.vote } }, [], item.record));
             dispose();
             return Promise.all(restoring);
           },
@@ -172,10 +185,9 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
       const notes = record.fields.notes ??= { active: false, revision: 0 };
       if (entry && !notes.active) notes.confirmed = notes.desired = normalize("notes", entry.judgment?.notes);
       record.held.add(key);
-      return { ok: true };
+      return { ok: true, record };
     },
-    release(id, key) {
-      const record = writes.get(id);
+    release(id, key, record = writes.get(id)) {
       if (!record) return;
       record.held.delete(key);
       reclaim(id, record);
@@ -190,9 +202,17 @@ export function makeJudgments({ entryFor, apply, write, onError, onDownVote }) {
       for (const [id, record] of writes) if (record.host === read.collection) reclaim(id, record);
     },
     get size() { return writes.size; },
-    overlay(id, judgment, read) {
+    current,
+    saveNote(id, sign, text, record) { return issue(id, { type: "note", sign, text }, [], record); },
+    overlay(id, judgment, read, entry = entryFor(id)) {
+      const record = writes.get(id);
+      if (record && entry && !matches(record, entry)) {
+        record.retired = true;
+        writes.delete(id);
+        return judgment;
+      }
       let result = judgment;
-      for (const [field, state] of Object.entries(writes.get(id)?.fields ?? {})) {
+      for (const [field, state] of Object.entries(record?.fields ?? {})) {
         if (state.active || state.revision > read.revision) {
           if (result === judgment) result = { ...judgment };
           if (state.desired == null) delete result[field];

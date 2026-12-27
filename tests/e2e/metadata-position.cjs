@@ -106,6 +106,9 @@ module.exports = async ({ ENGINE, FAKE, check }) => {
           if (delay) assert(activeBytes > 0 && byteStarts > 0, 'metadata is rendered before pending image responses finish');
           let selectionMs = firstMs;
           if (scenario === 'back-top') {
+            await page.evaluate(`(async()=>{const s=${KZ};s.actions.current.set(${JSON.stringify(source)},${JSON.stringify(names.at(-1))});s.actions.feed.restoreToIndex(s.state.currentEntry().index);s.actions.feed.scrollTop()})()`);
+            await page.poll(`(async()=>${KZ}.state.feedScrollEl().scrollTop===0)()`);
+            check(`metadata positions: ${delay ? 'slow' : 'fast'} same-turn restore and back-top reaches zero`, true);
             await page.evaluate(`(async()=>{const s=${KZ};s.actions.current.set(${JSON.stringify(source)},${JSON.stringify(names.at(-1))});s.actions.feed.restoreToIndex(s.state.currentEntry().index)})()`);
             await page.poll(`(async()=>${KZ}.state.feedScrollEl().scrollTop>1000)()`);
             await page.evaluate(`(async()=>${KZ}.actions.feed.scrollTop())()`);
@@ -139,12 +142,16 @@ module.exports = async ({ ENGINE, FAKE, check }) => {
           }
         } catch (error) {
           failure = error;
-          const state = await page.evaluate(`(async()=>{const s=${KZ};return{current:s.state.current(),details:document.querySelector('#workspace .info-body')?.innerText}})()`);
-          results.push({ delay, scenario, activeBytes, byteStarts, state, trace, error: String(error) });
+          let state = null;
+          await require('./failure-report.cjs').reportFailure(error, [async () => {
+          state = await page.evaluate(`(async()=>{const s=${KZ};return{current:s.state.current(),details:document.querySelector('#workspace .info-body')?.innerText}})()`);
+          }, async () => {
           if (delay && scenario === 'initial') {
             const shot = await page.send('Page.captureScreenshot', { format: 'png' });
             fs.writeFileSync(workPath('tests/e2e/.shots/metadata-slow-top-failed.png'), Buffer.from(shot.data, 'base64'));
           }
+          }]);
+          results.push({ delay, scenario, activeBytes, byteStarts, state, trace, error: String(error) });
           check(`metadata positions: ${delay ? 'slow' : 'fast'} ${scenario}`, false, `${error.message}; ${JSON.stringify({activeBytes,byteStarts,state})}`);
         } finally {
           await page.close(); page = null;

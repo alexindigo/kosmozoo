@@ -9,7 +9,8 @@
 
 import { createSignal, createEffect, createMemo, For, Show } from "solid-js";
 import { useAppStore, clampSplit } from "../store/app-store.js";
-import { fmtBytes, fmtGenerationTime } from "../store/fields.js";
+import { archiveSummary, fmtBytes, fmtGenerationTime } from "../store/fields.js";
+import { entryKind } from "../store/media-geometry.js";
 import { useDrag } from "../lib/drag.js";
 import { flash } from "../lib/flash.js";
 import { singleLineText } from "../lib/single-line-text.js";
@@ -69,7 +70,7 @@ export function DetailsBody() {
     <div class="info-body metabody">
       <Show when={im()} fallback={<div class="info-none">No image selected.</div>}>
         <Show
-          when={im()?.meta || im()?.extracted !== false}
+          when={im()?.meta || (!im()?.hasMeta && im()?.extracted !== false)}
           fallback={<div class="info-none">loading metadata…</div>}
         >
           <Show
@@ -129,6 +130,7 @@ function Head(props) {
   const name = () => props.im.filename ?? props.im.name ?? "";
   const subText = () => {
     const im = props.im;
+    if (entryKind(im) === "archive") return archiveSummary(im.size, im.meta?.archive);
     const bits = [];
     // dimensions: the entry's own dims (listing / dims pass) first, the
     // extractor meta's as the fallback — the filesize needs no dims

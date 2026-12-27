@@ -82,7 +82,7 @@ async function healthyTraffic({ page, traffic, ENGINE, KZ, check }) {
     // Characterize the actual HTTP1 pool boundary with six native streams.
     await other.evaluate(`window.__poolReady=0;window.__poolExtra=Array.from({length:4},()=>{const s=new EventSource('/api/events');
       let first=true;s.addEventListener('sources',()=>{if(first){first=false;window.__poolReady++;}});return s;});`);
-    await other.poll('window.__poolReady===4',10000);
+    await other.poll('window.__poolReady===4',10000,50,{ firstLoad: "counts" });
     const boundary=await other.evaluate(`(async()=>{const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),1000);
       try{return{status:(await fetch('/api/settings/core.ui?pool-boundary=1',{signal:abort.signal,cache:'no-store'})).status};}
       catch(error){return{error:error.name};}finally{clearTimeout(timer);}})()`);

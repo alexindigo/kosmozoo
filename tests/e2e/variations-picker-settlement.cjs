@@ -3,8 +3,42 @@ const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs
 const { freshRecipe } = require('./recipe-helpers.cjs');
 const { addParameter } = require('./variation-add-helpers.cjs');
 
+async function verifyModalPressOrigin(cdp, invoke, check) {
+  for (const variant of ['keys', 'variations']) {
+    const keys = variant === 'keys', root = keys ? '#keysPanel' : '.vz-root';
+    const input = keys ? '#keysSearch' : '.vz-prefix';
+    await invoke(keys ? 'keys.panel.toggle' : 'variations.open', keys ? {} : { id: 'fake:flux-controlnet.png' });
+    await cdp.poll(`!!document.querySelector(${JSON.stringify(input)})`);
+    await cdp.clickAt(input);
+    await cdp.send('Input.insertText', { text: 'selected dialog text' });
+    const box = await cdp.evaluate(`document.querySelector(${JSON.stringify(input)}).getBoundingClientRect().toJSON()`);
+    await cdp.mouse('mousePressed', box.right - 5, box.y + box.height / 2, { buttons: 1, clickCount: 1 });
+    await cdp.mouse('mouseMoved', box.x + 5, box.y + box.height / 2, { buttons: 1 });
+    await cdp.mouse('mouseMoved', 2, 2, { buttons: 1 });
+    const selection = () => cdp.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(input)});return e&&[e.value,e.selectionStart,e.selectionEnd]})()`);
+    const before = await selection();
+    assert(before[1] !== before[2], 'trusted drag selects dialog text');
+    await cdp.mouse('mouseReleased', 2, 2, { buttons: 0, clickCount: 1 });
+    assert(await cdp.evaluate(`!!document.querySelector(${JSON.stringify(root)})&&!document.querySelector('.vz-discard')`));
+    assert.deepEqual(await selection(), before);
+    await cdp.mouse('mousePressed', 2, 2, { buttons: 1, clickCount: 1 });
+    await cdp.mouse('mouseMoved', box.x + 5, box.y + box.height / 2, { buttons: 1 });
+    await cdp.mouse('mouseReleased', box.x + 5, box.y + box.height / 2, { buttons: 0, clickCount: 1 });
+    assert(await cdp.evaluate(`!!document.querySelector(${JSON.stringify(root)})&&!document.querySelector('.vz-discard')`));
+    await cdp.mouse('mousePressed', 2, 2, { buttons: 1, clickCount: 1 });
+    await cdp.mouse('mouseReleased', 2, 2, { buttons: 0, clickCount: 1 });
+    if (!keys) {
+      await cdp.poll("!!document.querySelector('.vz-discard')");
+      await cdp.clickAt('.vz-discard-confirm');
+    }
+    await cdp.poll(`!document.querySelector(${JSON.stringify(root)})`);
+    check(`modal press origin: ${variant} preserves text selection on inside-origin release, genuine backdrop click closes`, true);
+  }
+}
+
 module.exports = async ({ cdp, KZ, check }) => {
   const invoke = (id, args = {}) => cdp.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  await verifyModalPressOrigin(cdp, invoke, check);
   const point = selector => cdp.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   const outside = await point('#chrome .logo');
   // The same outside-click owner serves both ordinary header dropdowns.

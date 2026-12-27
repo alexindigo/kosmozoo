@@ -108,7 +108,7 @@ Deno.test("hosts: loading existing explicit-port rows leaves every stored field 
   } finally { await rig.close(); }
 });
 
-Deno.test("hosts: real add route canonicalizes before persistence, identity comparison and probing", async () => {
+Deno.test("hosts: real add route canonicalizes before persistence and identity comparison without probing inline", async () => {
   const rig = await mkStateRig("hosts-default-route");
   const context = sourceContext(rig);
   const router = makeRouter(context);
@@ -126,7 +126,7 @@ Deno.test("hosts: real add route canonicalizes before persistence, identity comp
     assertEquals(added.status, 200);
     const source = await added.json();
     assertEquals(source.address, "comfy.home:80");
-    assertEquals(source.online, true);
+    assertEquals([source.online, source.capabilities, source.stale], [null, null, false]);
     assertEquals(rig.store.collectionGet("studio").address, "comfy.home:80");
     assertEquals(rig.hosts.studio, "comfy.home:80");
     const before = rig.store.collectionGet("studio");
@@ -136,11 +136,11 @@ Deno.test("hosts: real add route canonicalizes before persistence, identity comp
     assertEquals((await post("comfy.home")).status, 200, "bare address also matches an existing canonical row");
     assertEquals((await post("comfy.home:8188")).status, 409);
     assertEquals(rig.store.collectionGet("studio"), before);
-    assertEquals(probes, Array(3).fill("http://comfy.home:80/api/system_stats"));
     for (const address of ["comfy.home:0", "comfy.home:65536", "comfy.home:nope", 80, {}]) {
       assertEquals((await post(address)).status, 400);
     }
     assertEquals(rig.store.collectionGet("studio"), before);
+    assertEquals(probes, [], "registration reads the committed projection; only the registry probes");
   } finally {
     globalThis.fetch = originalFetch;
     context.sourceActivity.stop();
@@ -149,7 +149,7 @@ Deno.test("hosts: real add route canonicalizes before persistence, identity comp
   }
 });
 
-Deno.test("hosts: POST adds + persists + probes; DELETE removes; last host guarded", async () => {
+Deno.test("hosts: POST adds and persists a cold source; DELETE removes; last host guarded", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kz-hosts2-"));
   const rig = await mkStateRig("hosts", { dir, feedbackPath: "feedback.json" });
   const { settings, store } = rig;
@@ -163,7 +163,7 @@ Deno.test("hosts: POST adds + persists + probes; DELETE removes; last host guard
   }));
   assertEquals(r.status, 200);
   const added = await r.json();
-  assertEquals(added.online, false); // nothing on port 2, probed
+  assertEquals([added.online, added.capabilities, added.stale], [null, null, false]);
   assert("b" in hosts, "runtime map mutated in place");
   // persisted (to the collection table)
   assertEquals(store.collectionGet("b").address, "127.0.0.1:2");

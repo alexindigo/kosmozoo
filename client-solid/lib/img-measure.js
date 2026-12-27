@@ -3,6 +3,7 @@
 // view. Per-kind strategies: images probe with `Image`, videos with a retained
 // `<video preload="metadata">`; audio (and video whose dimensions are already
 // authoritative) needs no probe, so its src starts without a native resource.
+// Archives are immediately size-ready and have no native consumer at all.
 import { createSignal, createEffect, createMemo, onMount, onCleanup, untrack } from "solid-js";
 import { FAILURE_SIZE } from "../store/media-geometry.js";
 
@@ -59,7 +60,7 @@ function detach(el) {
   if (player) el.load();
 }
 
-// kindOf(id) → "image" | "video" | "audio"; knownSize(id) → authoritative
+// kindOf(id) → "image" | "video" | "audio" | "archive"; knownSize(id) → authoritative
 // listing/extractor dimensions, which win over a late measurement error.
 export function makeImageMeasurements({ acquisition, srcFor, identityFor = id => id,
   kindOf = () => "image", knownSize = () => null }) {
@@ -122,6 +123,7 @@ export function makeImageMeasurements({ acquisition, srcFor, identityFor = id =>
   function request(id, interest = {}) {
     if (disposed) return;
     const kind = kindOf(id);
+    if (kind === "archive") return;
     if (kind === "audio" || kind === "video" && knownSize(id)) {
       // Nothing to measure: the native display owns this resource's lifetime.
       if (!interest.onStart || interest.valid && !interest.valid()) return;

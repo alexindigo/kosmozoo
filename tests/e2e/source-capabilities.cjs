@@ -5,6 +5,7 @@ const { CDP, collectPageErrors, sleep } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
 const { observeSources } = require('./source-traffic.cjs');
 const { addParameter } = require('./variation-add-helpers.cjs');
+const { createCapabilityFrameGate } = require('./capability-frame-gate.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18660';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:18661';
 const KZ = '(await import("/store/instance.js")).appStore';
@@ -46,17 +47,28 @@ const card = '.card[data-name="flux-controlnet.png"]';
     const enabled = await fetch(FAKE + '/__test/activity', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ assetsPlusDelete: true }) });
     assert(enabled.ok); await enabled.json();
+    // Setup may already have probed the fake before it advertised AssetsPlus.
+    // Revalidate through the real policy boundary, not a stale cached result.
+    await http('/api/settings/core.delete', 'PATCH', { useAssetsPlus: false });
+    await http('/api/settings/core.delete', 'PATCH', { useAssetsPlus: true });
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1200, deviceScaleFactor: 1, mobile: false });
     await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `(()=>{
       const original=window.fetch, Native=window.EventSource;
-      const probe=window.__capRead={hold:true,inventoryHold:true,failures:1,reads:0,active:0,max:0,streams:0,maxStreams:0,waiters:[],inventoryWaiters:[]};
+      const probe=window.__capRead={hold:true,inventoryHold:true,failures:1,reads:0,active:0,max:0,streams:0,maxStreams:0,heldFrames:0,waiters:[],inventoryWaiters:[]};
       window.__capPage=crypto.randomUUID();
-      window.EventSource=class extends Native {constructor(...args){super(...args);this.retired=false;probe.streams++;probe.maxStreams=Math.max(probe.maxStreams,probe.streams)}
+      const streams=new Set();
+      const createGate=${createCapabilityFrameGate.toString()};
+      window.EventSource=class extends Native {constructor(...args){super(...args);this.gate=createGate();streams.add(this);this.retired=false;probe.streams++;probe.maxStreams=Math.max(probe.maxStreams,probe.streams)}
+        addEventListener(type,listener,options){return super.addEventListener(type,type==='sources'?event=>{
+          const accepted=this.gate.accept(event,probe.hold);
+          if(probe.hold&&!accepted)probe.heldFrames++;
+          if(accepted)return listener(accepted);
+        }:listener,options)}
         close(){if(!this.retired){this.retired=true;probe.streams--}return super.close()}};
       const wait=(array,signal)=>new Promise((resolve,reject)=>{
         const aborted=()=>reject(new DOMException('Retired','AbortError'));if(signal?.aborted)return aborted();
         signal?.addEventListener('abort',aborted,{once:true});array.push(()=>{signal?.removeEventListener('abort',aborted);resolve()});});
-      probe.release=()=>{probe.hold=false;probe.waiters.splice(0).forEach(resolve=>resolve())};
+      probe.release=()=>{probe.hold=false;probe.waiters.splice(0).forEach(resolve=>resolve());for(const stream of streams)if(!stream.retired){const event=stream.gate.release();if(event)stream.dispatchEvent(new MessageEvent('sources',event))}};
       probe.releaseInventory=()=>{probe.inventoryHold=false;probe.inventoryWaiters.splice(0).forEach(resolve=>resolve())};
       window.fetch=async(url,options)=>{
         const u=new URL(typeof url==='string'?url:url.url,location.href);
@@ -72,15 +84,20 @@ const card = '.card[data-name="flux-controlnet.png"]';
       };
     })()` });
     await page.goto(ENGINE + '/#fake#flux-controlnet.png');
-    await page.poll(`(async()=>!!${KZ}.state.hosts.fake&&${KZ}.state.inventory.loading)()`);
+    await page.poll(`(async()=>!!${KZ}.state.hosts.fake&&${KZ}.state.inventory.loading)()`, 10000, 50, { firstLoad: "counts" });
+    assert.equal(await page.evaluate(`(async()=>${KZ}.state.hosts.fake.capabilities)()`), null);
     assert.equal(await page.evaluate('!!document.querySelector("#outputFolder")'), false);
     record('pending unknown subfolders omit FolderPicker');
+    assert.equal(await page.evaluate('!!document.querySelector(".card:not(.card--probe)")'), false);
+    record('both held capability publications leave unknown capability and inventory pending');
+    await page.poll('__capRead.waiters.length>0', 10000, 50, { firstLoad: "counts" }); await page.evaluate('__capRead.release()');
+    await page.poll('!!document.querySelector("#outputFolder")', 20000, 50, { firstLoad: "counts" });
+    assert.equal(await page.evaluate('__capRead.inventoryHold'), true);
+    assert.equal(await page.evaluate('!!document.querySelector(".card:not(.card--probe)")'), false);
+    record('discovery alone exposes FolderPicker before inventory acceptance');
     await page.evaluate('__capRead.releaseInventory()');
-    await page.poll(`!!document.querySelector('${card} .bookmark')&&!!document.querySelector('#outputFolder')`, 25000);
+    await page.poll(`!!document.querySelector('${card} .bookmark')`, 25000);
     await invoke('selection.set', { id: 'fake:flux-controlnet.png', value: true });
-    assert.deepEqual(await page.evaluate(allRows), [null, null, null]);
-    await capture('unknown'); record('unknown capability omits Card, BulkBar and probe Delete; accepted inventory restores folders');
-    await page.poll('__capRead.waiters.length>0', 10000); await page.evaluate('__capRead.release()');
     await mode('trash'); await capture('recovered-trash');
     assert.equal(await page.evaluate('__capRead.reads'), 2);
 
@@ -115,8 +132,8 @@ const card = '.card[data-name="flux-controlnet.png"]';
     const before = await page.evaluate(retained);
     assert(before.card && before.noteNode && before.panel && before.fileInput && before.nativeFile);
     assert(before.trail.length > 0 && before.anchors.length > 0 && before.anchors[0].same && before.anchors[0].sourceSame);
-    await page.evaluate(`(async()=>{__capRead.hold=true;window.__capPolicy=${KZ}.actions.menu.deleteAssetsPlus(false);return true})()`);
-    await page.poll('__capRead.waiters.length>0');
+    await page.evaluate(`(async()=>{__capRead.hold=true;__capRead.heldFrames=0;window.__capPolicy=${KZ}.actions.menu.deleteAssetsPlus(false);return true})()`);
+    await page.poll('__capRead.heldFrames>0');
     assert.deepEqual(await page.evaluate(retained), before);
     await page.evaluate('__capRead.release()'); await page.evaluate('__capPolicy');
     assert.deepEqual(await page.evaluate(retained), before); await capture('retained-editor');
@@ -157,7 +174,15 @@ const card = '.card[data-name="flux-controlnet.png"]';
     // Source retirement retains existing selection-clearing semantics. Re-select
     // only for observing the bulk reader, never to trigger capability discovery.
     await invoke('selection.set', { id: 'fake:flux-controlnet.png', value: true });
+    assert.equal(await page.evaluate(`(async()=>${KZ}.state.hosts.fake.capabilities)()`), null);
+    assert.equal(await page.evaluate(`!!document.querySelector('${card} .bookmark')`), true);
     assert.deepEqual(await page.evaluate(allRows), [null, null, null]);
+    // This restart has already accepted a fresh inventory. Its independent
+    // subfolder facts are known even while discovery's Delete capability is held.
+    assert.equal(await page.evaluate(`(async()=>${KZ}.state.inventory.subfolders.supported)()`), true);
+    assert.equal(await page.evaluate('!!document.querySelector("#outputFolder")'), true);
+    await capture('unknown-delete-known-folders');
+    record('unknown Delete capability omits three Delete readers; accepted inventory retains known folders');
     await page.poll('__capRead.waiters.length>0'); await page.evaluate('__capRead.release()');
     await mode('trash'); assert.equal(await page.evaluate('__capPage'), pageToken);
     await page.poll('!!document.querySelector("#outputFolder")'); await capture('restart-recovered');

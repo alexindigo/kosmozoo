@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
-const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { openImageAdd, waitForInputPicker, holdJudgment } = require('./image-picker-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, OTHER = process.env.E2E_FAKE2, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const NAME = 'visibility-down.png', TARGET = 'visibility-target.png', UP = 'visibility-up.png';
@@ -68,18 +68,15 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     await invoke('preference.hideUp'); await page.poll('!' + present(UP));
     await invoke('preference.hideUp'); await waitName(UP);
     // Hold confirmation to observe both optimistic membership and rollback.
-    await page.send('Fetch.enable', { patterns: [{ urlPattern: `*/entries/${UP}/judgment`, requestStage: 'Request' }] });
-    let paused;
-    const onPause = event => { const message = JSON.parse(event.data); if (message.method === 'Fetch.requestPaused') paused = message.params; };
-    page.ws.addEventListener('message', onPause);
+    const hold = await holdJudgment(page, 'fake', UP);
     await evaluate(`(async()=>{window.visibilityVote=${KZ}.handles.invoke('judgment.apply',{id:'fake:${UP}',intent:{type:'set',patch:{vote:'down'}}});return true})()`);
     await page.poll('!' + present(UP));
     // The optimistic patch can land before Fetch.requestPaused arrives.
-    for (const end = Date.now() + 10000; !paused && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 25));
+    const paused = await hold.wait();
     assert(paused, 'judgment request is held while the optimistic candidate disappears');
     await page.send('Fetch.fulfillRequest', { requestId: paused.requestId, responseCode: 500, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from('{"error":"controlled rejection"}').toString('base64') });
     await evaluate('window.visibilityVote'); await waitName(UP);
-    await page.send('Fetch.disable'); page.ws.removeEventListener('message', onPause);
+    await hold.close();
     assert.equal(catalogues.length, reads, 'optimistic write and rollback reuse retained facts');
     // Search and keyboard operate on eligible names, not retained raw records.
     await page.clickAt('.vz-input-search'); await page.send('Input.insertText', { text: NAME });

@@ -8,6 +8,8 @@
 
 const { CDP, sleep, collectPageErrors } = require("./cdp.cjs");
 const { workPath, temporaryPath } = require("./paths.cjs");
+const { judgeRailMotion } = require("./rail-motion.cjs");
+const { feedGeometryReady } = require("./feed-readiness.cjs");
 
 const ENGINE = process.env.E2E_ENGINE ?? "http://127.0.0.1:18260";
 const KZ = `(await import("/store/instance.js")).appStore`;
@@ -40,11 +42,15 @@ const AUDIT = `(async () => {
   }
   const cur = document.querySelector(".card.current");
   return {
-    cards: cards.length, nullSize, maxDelta,
+    cards: cards.length, nullSize, maxDelta, width: colW,
     currentTop: cur ? cur.getBoundingClientRect().top : null,
     scrollTop: col.scrollTop,
   };
 })()`;
+
+async function waitForFeedGeometry(page) {
+  await page.poll(`(async()=>(${feedGeometryReady.toString()})(await ${AUDIT}))()`, 10000);
+}
 
 async function railMotion(page) {
   await page.evaluate(`(async () => {
@@ -71,44 +77,49 @@ async function railMotion(page) {
   })()`);
   check('rail neutral: subdued foreground-dim while card neutral stays focused-background',neutral.rail===neutral.railExpected&&neutral.card===neutral.cardExpected,JSON.stringify(neutral));
   await page.evaluate(`(async()=>{
-    const s=${KZ},col=s.state.feedScrollEl();const start=performance.now(),frames=[],events=[];
+    const s=${KZ},col=s.state.feedScrollEl();
+    const {createRoot,createEffect}=await import('/vendor/solid/solid.mjs');
+    const start=performance.now(),frames=[],events=[],transitions=[];
+    let disposeActivity;
+    createRoot(dispose=>{disposeActivity=dispose;createEffect(()=>{
+      const activity=s.state.feedActivity();transitions.push({at:performance.now()-start,activity});
+    });});
     const frame=()=>{const items=s.state.feedVirtualizer().getVirtualItems(),mid=col.scrollTop+col.clientHeight/2;
       let target=null;for(const item of items){if(item.start>mid)break;target=s.state.feedEntryAt(item.index)?.id??target;}
       frames.push({at:performance.now()-start,top:col.scrollTop,activity:s.state.feedActivity(),target,
         marker:document.querySelector('#feedRail .fr-tick.current')?.dataset.entryId??null,
         current:JSON.stringify(s.state.current()),trail:JSON.stringify(s.state.currentStack()),url:location.href,
         memory:localStorage.getItem('kosmozoo.sourceBrowse.v1'),name:document.querySelector('#workspace .info-body .ws-head .ws-name')?.textContent??null});
-      if(performance.now()-start<3000)window.__railFrame=requestAnimationFrame(frame);};
+      window.__railFrame=requestAnimationFrame(frame);};
     const onScroll=()=>events.push({at:performance.now()-start,top:col.scrollTop});col.addEventListener('scroll',onScroll);
-    window.__railRecord={frames,events,stop(){cancelAnimationFrame(window.__railFrame);col.removeEventListener('scroll',onScroll);}};frame();
+    window.__railRecord={frames,events,transitions,stop(){cancelAnimationFrame(window.__railFrame);col.removeEventListener('scroll',onScroll);disposeActivity();}};frame();
   })()`);
   try {
     const point=await page.evaluate(`(()=>{const r=document.getElementById('candidatesCol').getBoundingClientRect();const x=r.left+2,y=r.top+r.height/2;return{x,y,hit:document.elementFromPoint(x,y)?.className};})()`);
     console.log('RAIL WHEEL TARGET',JSON.stringify(point));
-    let motionShot;
     for(let i=0;i<10;i++){
       await page.mouse('mouseWheel',point.x,point.y,{deltaY:700,modifiers:0});
-      if(i===4)motionShot=capture(page,'rail-during-motion');
       await sleep(50);
     }
-    await motionShot;
     await page.poll(`(async()=>{const s=${KZ};return s.state.feedActivity()==='settled'&&s.state.current()?.image!==window.__railOriginal&&document.querySelector('#workspace .info-body .ws-head .ws-name')?.textContent===s.state.current()?.image&&document.querySelector('#feedRail .fr-tick.current')?.dataset.entryId===s.state.currentEntry()?.entry.id;})()`,20000);
     await page.poll(`window.__railRecord.frames.some(f=>f.activity==='settled'&&f.current!==window.__railRecord.frames[0].current)`);
-    const record=await page.evaluate(`window.__railRecord.stop();({frames:window.__railRecord.frames,events:window.__railRecord.events})`);
+    const record=await page.evaluate(`window.__railRecord.stop();({frames:window.__railRecord.frames,events:window.__railRecord.events,transitions:window.__railRecord.transitions})`);
     require('node:fs').writeFileSync(workPath('tests/e2e/.shots/rail-frames.json'),JSON.stringify(record,null,2));
-    const original=record.frames[0],moving=record.frames.filter(f=>f.activity==='scrolling'&&f.marker&&f.marker!==original.marker);
-    const unchanged=f=>['current','trail','url','memory','name'].every(k=>f[k]===original[k]);
-    const eventGaps=record.events.slice(1).map((e,i)=>e.at-record.events[i].at);
-    const continuous=record.events.length>=4&&record.events.at(-1).at-record.events[0].at>150&&eventGaps.every(g=>g<150);
-    check('rail timing: multiple live markers during continuous native scrolling while current/trail/URL/memory/rendered metadata remain deferred',
-      continuous&&moving.length>=3&&new Set(moving.map(f=>f.marker)).size>=2&&moving.every(f=>unchanged(f)&&f.marker===f.target),
-      JSON.stringify({events:record.events.length,maxGap:Math.max(...eventGaps),movingFrames:moving.length,markers:[...new Set(moving.map(f=>f.marker))]}));
+    const original=record.frames[0],motion=judgeRailMotion(record);
+    check('rail timing: live markers follow targets in every scrolling stretch while current/trail/URL/memory/rendered metadata remain deferred',
+      motion.ok,JSON.stringify(motion));
     const handed=record.frames.filter(f=>f.activity==='settled'&&f.current!==original.current);
     check('rail settle: fresh current/URL and visible metadata adopt target without outgoing-marker flash',handed.length>0&&handed.every(f=>f.marker===JSON.parse(f.current).remote+':'+JSON.parse(f.current).image&&f.name===JSON.parse(f.current).image),JSON.stringify(handed.at(-1)));
     const audit=await page.evaluate(AUDIT);check('rail timing: exact retained card heights',audit.maxDelta===0&&audit.nullSize===0,JSON.stringify(audit));
     await capture(page,'rail-idle-after');
+    // The recorder is stopped: capturing this separate movement cannot pause
+    // any wheel event or frame used by the timing judgment above.
+    await page.mouse('mouseWheel',point.x,point.y,{deltaY:-700,modifiers:0});
+    await page.poll(`(async()=>${KZ}.state.feedActivity()==='scrolling')()`);
+    await capture(page,'rail-during-motion');
+    await page.poll(`(async()=>${KZ}.state.feedActivity()==='settled')()`,20000);
   } finally {
-    const record=await page.evaluate(`window.__railRecord?.stop();({frames:window.__railRecord?.frames??[],events:window.__railRecord?.events??[]})`);
+    const record=await page.evaluate(`window.__railRecord?.stop();({frames:window.__railRecord?.frames??[],events:window.__railRecord?.events??[],transitions:window.__railRecord?.transitions??[]})`);
     require('node:fs').writeFileSync(workPath('tests/e2e/.shots/rail-frames-final.json'),JSON.stringify(record,null,2));
     console.log('RAIL RECORDER',JSON.stringify({events:record.events.length,frames:record.frames.length,last:record.frames.at(-1)}));
     await page.evaluate(`delete window.__railRecord;delete window.__railFrame`);
@@ -121,7 +132,8 @@ async function railMotion(page) {
   const { observeSources, healthyTraffic } = require('./source-traffic.cjs');
   const sourceTraffic = await observeSources(page);
 
-  await page.goto(ENGINE + "/");
+  await page.goto(ENGINE + "/#fake");
+  await page.readySource("fake");
   await page.poll("!!document.querySelector('.card')", 20000);
 
   // deterministic substrate: the fake collection, every entry dimmed
@@ -317,10 +329,7 @@ async function railMotion(page) {
       && fixedGlow.border === 'rgb(255, 136, 0)', JSON.stringify(fixedGlow));
   await page.evaluate(`(async () => ${KZ}.actions.current.set('fixture-dir', 'flux-basic.png'))()`);
   await page.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 900, deviceScaleFactor: 1, mobile: false });
-  await page.poll(`(async () => {
-    const audit = await ${AUDIT};
-    return audit.cards > 0 && audit.maxDelta === 0;
-  })()`, 10000);
+  await waitForFeedGeometry(page);
   const narrow = await page.evaluate(AUDIT);
   check("narrow viewport: icon controls preserve exact card geometry", narrow.cards > 0 && narrow.nullSize === 0 && narrow.maxDelta === 0, JSON.stringify(narrow));
   const containment = await page.evaluate(`(() => {
@@ -339,10 +348,7 @@ async function railMotion(page) {
     kz.actions.anchors.setPaneWidth(560);
     return previous;
   })()`);
-  await page.poll(`(async () => {
-    const audit = await ${AUDIT};
-    return audit.cards > 0 && audit.maxDelta === 0;
-  })()`, 10000);
+  await waitForFeedGeometry(page);
   await page.poll(`(() => {
     const el = document.querySelector('${card}');
     const bounds = el.getBoundingClientRect();
@@ -354,6 +360,7 @@ async function railMotion(page) {
   check("resized workspace: narrow feed actions fit with exact geometry on desktop", compressed.cards > 0 && compressed.nullSize === 0 && compressed.maxDelta === 0, JSON.stringify(compressed));
   await page.evaluate(`(async () => ${KZ}.actions.anchors.setPaneWidth(${compressedWidth}))()`);
   await page.send('Emulation.clearDeviceMetricsOverride');
+  await waitForFeedGeometry(page);
   const reordered = await page.evaluate(`(async () => {
     const kz = ${KZ};
     const { api } = await import('/js/api.mjs');
@@ -701,14 +708,15 @@ async function railMotion(page) {
     }
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
     await page.evaluate(`(async () => ${KZ}.actions.anchors.setPaneWidth(300))()`);
+    await waitForFeedGeometry(page);
   } catch (error) { check('topbar content-sized geometry', false, error.message); }
 
   // End-of-chain proof: real external completion -> listing -> real image
   // acquisition -> decoded card, while the incremental merge retains edits.
   const FAKE_ACTIVITY = process.env.E2E_FAKE ?? 'http://127.0.0.1:18261';
-  const control = async (body) => {
+  const control = async (body, signal) => {
     const r = await fetch(FAKE_ACTIVITY + '/__test/activity', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
     });
     if (!r.ok) throw new Error('activity fixture control failed');
   };
@@ -838,9 +846,9 @@ async function railMotion(page) {
     await page.clickAt('.pinned-source[data-source="fake"]');
     await page.poll(`document.querySelector('.card[data-name="e2e-source-inactive.png"] img')?.naturalWidth > 0`, 20000);
     check('normal pinned selection reads latest completed output', true);
-    // A slow initial history baseline may absorb an execution as old history.
-    // First-known activity must still catch up a feed loaded while unknown.
-    await control({ delays: { history: 4000 } });
+    // Unknown persists through both baseline and reconciliation reads. Hold the
+    // baseline explicitly so this output belongs to it, not to the second read.
+    await control({ historyBaseline: '127.0.0.2' });
     await page.evaluate(`(async () => {
       const s = ${KZ};
       await fetch('/api/prefetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused: false, enabled: true }) });
@@ -850,7 +858,9 @@ async function railMotion(page) {
       await s.actions.hosts.select('startup-window');
     })()`);
     await page.poll(`(async () => ${KZ}.state.sourceActivity['startup-window']?.state === 'unknown')()`, 5000);
+    await control({ waitHistoryBaseline: true }, AbortSignal.timeout(5000));
     await control({ finish: [{ id: 'during-startup-history', output: 'e2e-startup-window.png' }] });
+    await control({ releaseHistoryBaseline: true });
     await page.poll(`document.querySelector('.card[data-name="e2e-startup-window.png"] img')?.naturalWidth > 0`, 25000);
     const startup = await page.evaluate(`(async () => ({
       host: ${KZ}.state.host(), revision: ${KZ}.state.sourceActivity['startup-window'].terminalRevision,
@@ -858,7 +868,6 @@ async function railMotion(page) {
     }))()`);
     check('first known activity catches up decoded output without replaying startup history as new finishes',
       startup.host === 'startup-window' && startup.revision === 0 && startup.decoded > 0, JSON.stringify(startup));
-    await control({ delays: {} });
     await page.evaluate(`(async () => { const s = ${KZ}; await s.actions.hosts.select('fake'); await s.actions.hosts.remove('startup-window'); })()`);
   } catch (error) { check('source completion consumer/preservation case', false, error.message); }
   finally {

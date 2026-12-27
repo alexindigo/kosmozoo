@@ -1,3 +1,5 @@
+const assert = require('node:assert/strict');
+
 // Drive the real acquisition surface; no synthetic mode/select compatibility.
 exports.waitForInputPicker = cdp => cdp.poll("!!document.querySelector('.vz-input-popover.is-placed:popover-open:not([inert])')");
 exports.openImageAdd = async (cdp, row = '.vz-image-set') => {
@@ -41,6 +43,12 @@ exports.waitForSelectedPreviews = async cdp => {
   await exports.waitForVisibleImages(cdp, '.vz-image-tile img');
 };
 
+function inputWindowReady(state, requireFocus) {
+  if (requireFocus && !state.focus) throw new Error('Picker focus changed: ' + JSON.stringify(state));
+  return state.ready && (!requireFocus || state.visible) ? state : null;
+}
+exports.inputWindowReady = inputWindowReady;
+
 // Focus can settle before native scrolling reaches the virtualizer. Observe
 // public row geometry against the existing idle policy, not an instantaneous
 // option count or a private virtualizer/debug port.
@@ -64,9 +72,69 @@ exports.waitForIdleInputWindow = async (cdp, expectedName) => {
     return {ready:JSON.stringify(actual)===JSON.stringify(expected),focus,visible,actual,expected,range,columns,step,scrollTop:list.scrollTop,mounted:document.querySelectorAll('.vz-input-option').length};
   })()`;
   try {
-    const settled=await cdp.poll(`(async()=>{const state=await ${snapshot};if(!state.focus)throw new Error('Picker focus changed: '+JSON.stringify(state));return state.ready&&state.visible?state:null})()`,3000);
+    const settled=await cdp.poll(`(async()=>(${inputWindowReady.toString()})(await ${snapshot},${expectedName !== undefined}))()`,3000);
     console.log('SETTLED_INPUT_WINDOW',JSON.stringify(settled));
+    return settled;
   } catch(error) {
-    error.message+=' '+JSON.stringify(await cdp.evaluate(snapshot));throw error;
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
+      console.error('image picker snapshot', await cdp.evaluate(snapshot));
+    }]);
+    throw error;
   }
 };
+
+function matchesJudgment(request, { collection, name, origin, outputRevision }) {
+  const url = new URL(request.url);
+  if (decodeURIComponent(url.pathname) !== `/api/collections/${collection}/entries/${name}/judgment` ||
+      request.method !== 'PATCH') return false;
+  assert.deepEqual(JSON.parse(url.searchParams.get('origin')), origin, 'judgment source identity');
+  assert.equal(url.searchParams.get('outputRevision'), String(outputRevision), 'judgment output revision');
+  return true;
+}
+
+async function holdJudgment(cdp, collection, name) {
+  const identity = await cdp.evaluate(`(async()=>{
+    const store=(await import('/store/instance.js')).appStore;
+    const image=store.state.images.find(image=>image.host===${JSON.stringify(collection)}&&image.filename===${JSON.stringify(name)});
+    const response=await fetch('/api/collections/'+encodeURIComponent(${JSON.stringify(collection)})+'/entries?inventory=1&arrivals=items-v1');
+    if(!response.ok)throw new Error('Cannot capture judgment origin: '+response.status);
+    return {origin:(await response.json()).origin,outputRevision:image?.outputRevision};
+  })()`);
+  assert(identity.origin && Number.isInteger(identity.outputRevision), 'missing judgment identity: ' + JSON.stringify(identity));
+  const expected = { collection, name, ...identity };
+  let paused, failure, notify;
+  const arrived = new Promise(resolve => { notify = resolve; });
+  const onPause = async event => {
+    const message = JSON.parse(event.data);
+    if (message.method !== 'Fetch.requestPaused') return;
+    const params = message.params;
+    try {
+      if (matchesJudgment(params.request, expected)) {
+        assert(!paused, 'duplicate held judgment');
+        paused = params; notify(); return;
+      }
+    } catch (error) { failure = error; notify(); }
+    try { await cdp.send('Fetch.continueRequest', { requestId: params.requestId }); }
+    catch (error) { failure = error; notify(); }
+  };
+  cdp.ws.addEventListener('message', onPause);
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/judgment*', requestStage: 'Request' }] });
+  return {
+    async wait() {
+      let timer;
+      try {
+        await Promise.race([arrived, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Judgment request not held: ' + JSON.stringify(expected))), 10000); })]);
+        if (failure) throw failure;
+        return paused;
+      } finally { clearTimeout(timer); }
+    },
+    async close() {
+      await cdp.send('Fetch.disable');
+      cdp.ws.removeEventListener('message', onPause);
+      if (failure) throw failure;
+    },
+  };
+}
+
+exports.matchesJudgment = matchesJudgment;
+exports.holdJudgment = holdJudgment;

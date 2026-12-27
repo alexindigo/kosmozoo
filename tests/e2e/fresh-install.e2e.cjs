@@ -68,7 +68,7 @@ function check(name, ok, detail = '') {
       const offline = await page.evaluate(`({errors:[...document.querySelectorAll('#statusStack .statuschip.error')].map(el=>el.textContent),
         row:document.querySelector('.hostpick[data-source="unreachable"]').textContent,
         dot:document.querySelector('#hostBtn .hdot').classList.contains('off')})`);
-      check('unreachable source has exactly one error line and is presented offline', offline.errors.length === 1 && offline.row.includes('offline') && offline.dot, JSON.stringify(offline));
+      check('unreachable source has exactly one error line and is presented offline', offline.errors.length === 1 && offline.row.includes('Offline') && offline.dot, JSON.stringify(offline));
     }
     check('fresh page has no uncaught exceptions', errors.length === 0, errors.join('; '));
   } catch (error) {

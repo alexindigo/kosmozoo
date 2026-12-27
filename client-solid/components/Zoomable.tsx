@@ -19,7 +19,8 @@ export function Zoomable(props) {
     props.onPhase?.(p);
   };
   return <MediaBox src={display.read().src} fetchPriority={display.read().priority} kind={kind()} alt={props.alt} failed={props.failed}
-    size={props.size} onOpen={props.onOpen} onErrorClick={props.onErrorClick} onPhase={phase}
+    size={props.size} onOpen={props.onOpen} onSelect={props.onSelect} archiveSummary={props.archiveSummary}
+    onErrorClick={props.onErrorClick} onPhase={phase}
     registerPlayer={store.actions.media.register} onPlaybackError={store.actions.media.report}
     focused={props.focused} controlsMount={props.controlsMount}
     registerExposure={props.registerExposure}

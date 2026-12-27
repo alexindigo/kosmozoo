@@ -5,6 +5,8 @@ import { UPLOAD_IMG_EXT } from "../../store/fields.js";
 import { focusMemory } from "./draft.js";
 import { imageIdentity, uploadImage } from "./image-set.js";
 import { InputPicker } from "./InputPicker.js";
+import { SizeBadge } from "./SizeBadge.js";
+import { canBadgeImageSetItem, useSizeBadge } from "./size-badge.js";
 import { FolderImages } from "./FolderImages.js";
 import { Thumbnail } from "./Thumbnail.js";
 import { ImageAction } from "./ImageAction.js";
@@ -33,13 +35,13 @@ export function ImageSetPanel(props) {
     props.onAdd(result.images.map(uploadImage), index);
   };
   onCleanup(props.registerEditor({ suspend: clearDrop, resume() {} }));
-  return <ParameterRow class={`vz-imgrow vz-image-set${dropping() ? " vz-image-dropping" : ""}`} row={row} enabled={() => row().enabled} filteredOut={props.filteredOut}
+  return <ParameterRow class={`vz-imgrow vz-image-set${dropping() ? " vz-image-dropping" : ""}`} row={row} cohort={props.cohort} enabled={() => row().enabled} filteredOut={props.filteredOut}
     attributes={{ "data-image-id": props.id,
       onDragEnter: event => { if (isFileDrag(event.dataTransfer)) { event.preventDefault(); dragDepth++; setDropping(true); } },
       onDragOver: event => { if (isFileDrag(event.dataTransfer)) { event.dataTransfer.dropEffect = "copy"; setDropping(true); } },
       onDragLeave: () => { if (--dragDepth <= 0) clearDrop(); },
       onDrop: event => { if (!isFileDrag(event.dataTransfer)) return; clearDrop(); addFiles(droppedFiles(event.dataTransfer), undefined, true); }
-    }} onEnable={props.onEnable} onInsert={props.onInsert} registerFocus={props.registerFocus}
+    }} onEnable={props.onEnable} onReset={props.onReset} onInsert={props.onInsert} registerFocus={props.registerFocus}
     status={<Show when={status()}><SingleLineText class="vz-image-drop-status" role="status" value={status()} /></Show>}
     summary={`${row().items.length} ${row().items.length === 1 ? "image" : "images"}`}>
     <div class="vz-image-content">
@@ -49,8 +51,8 @@ export function ImageSetPanel(props) {
         <Show when={props.sources.length}><InputPicker label="ComfyUI images" totalSelected={props.totalSelected ?? row().items.length + row().acquiring} parameterLabel={row().label} roots={COMFY_ROOTS} noun={root => `${root === "output" ? "generated" : "imported"} images`}
           sources={props.sources} sourceInputs={props.sourceInputs} inputState={props.inputState} inputSelection={props.inputSelection}
           onSource={props.onSource} onRetrySource={props.onRetrySource} registerTabKeys={props.registerTabKeys}
-          current={row().current} currentRoot={row().currentRoot ?? (row().fromOutput ? "output" : "input")} positionRevision={row().images} thumbnail={props.inputThumbnail} registerThumbnail={props.registerThumbnail}
-          onToggle={props.onToggleInput} peekTarget={props.peekTarget}
+          current={row().current} currentRoot={row().currentRoot ?? (row().fromOutput ? "output" : "input")} thumbnail={props.inputThumbnail} registerThumbnail={props.registerThumbnail}
+          byteCounts={props.byteCounts} onToggle={props.onToggleInput} peekTarget={props.peekTarget}
           registerPopup={props.registerPopup} registerEditor={props.registerEditor} rememberFocus={props.rememberFocus} /></Show>
         <input type="file" ref={fileInput} class="vz-imgfilespick" hidden multiple accept="image/*" onChange={e => {
           addFiles({ files: [...e.currentTarget.files] }); e.currentTarget.value = "";
@@ -68,7 +70,7 @@ export function ImageSetPanel(props) {
             inputState={(service, photo) => props.pexels.state(service, photo)} itemLabel={props.pexels.label}
             onSource={(service, _root, query) => props.pexels.request(service, query)} onMore={(service, _root, query) => props.pexels.more(service, query)}
             onRetrySource={(service, _root, query) => props.pexels.retry(service, query)} registerTabKeys={props.registerTabKeys}
-            positionRevision={row().images} thumbnail={(service, photo) => props.pexels.thumbnail(service, photo)} registerThumbnail={props.registerThumbnail}
+            thumbnail={(service, photo) => props.pexels.thumbnail(service, photo)} registerThumbnail={props.registerThumbnail}
             onToggle={(service, photo) => props.pexels.toggle(service, photo)}
             fullImage={(service, photo) => props.pexels.image(service, photo)} peekTarget={props.peekTarget}
             registerPopup={props.registerPopup} registerEditor={props.registerEditor} rememberFocus={props.rememberFocus} />
@@ -83,7 +85,7 @@ export function ImageSetPanel(props) {
         <ImageGrid images={row().images} onMove={props.onMove} registerEditor={props.registerEditor}
           dropping={dropping()} onFiles={(resources, index) => { clearDrop(); addFiles(resources, index, true); }}
           thumbnail={props.thumbnail} fullImage={props.fullImage} archiveThumbnail={props.archiveThumbnail} targetThumbnail={props.targetThumbnail} pathThumbnail={props.pathThumbnail} registerThumbnail={props.registerThumbnail}
-          rememberFocus={props.rememberFocus} onRemove={props.onRemove} onRotate={props.onRotate} peekTarget={props.peekTarget} />
+          byteCounts={props.byteCounts} rememberFocus={props.rememberFocus} onRemove={props.onRemove} onRotate={props.onRotate} peekTarget={props.peekTarget} />
       </div>
     </div>
   </ParameterRow>;
@@ -205,6 +207,7 @@ function ImageGrid(props) {
           } else if (['Delete', 'Backspace'].includes(event.key)) { event.preventDefault(); props.onRemove(item()); }
         }}>
         <ImageTile item={item} thumbnail={props.thumbnail} fullImage={props.fullImage} archiveThumbnail={props.archiveThumbnail} targetThumbnail={props.targetThumbnail} pathThumbnail={props.pathThumbnail} registerThumbnail={props.registerThumbnail}
+          byteCounts={props.byteCounts}
           rememberFocus={props.rememberFocus} onRemove={() => props.onRemove(item())} alt={alt} onRotate={() => rotate(item(), tile)} peekTarget={props.peekTarget} />
       </div>;
     }}</For>
@@ -223,10 +226,24 @@ function ImageTile(props) {
   // displays, registered only while the tile is near the viewport. The
   // preview is this tile's peek surface: it peeks its own current picture.
   const peek = props.peekTarget?.(() => ({ src: url(), full: props.fullImage?.(props.item()) ?? url(), local: !!file(), name: name() })) ?? {};
+  const badge = useSizeBadge({ address: url, byteCounts: props.byteCounts, localBytes: () => file()?.size ?? null });
+  const badged = () => !!props.byteCounts && canBadgeImageSetItem(props.item()?.kind);
   return <>
-    <div class="vz-image-preview" {...peek}><Thumbnail src={url()} name={name()} local={!!file()} lazy register={props.registerThumbnail} rememberFocus={props.rememberFocus} /></div>
+    <div class="vz-image-preview" {...peek}>
+      <Thumbnail src={url()} name={name()} local={!!file()} lazy register={props.registerThumbnail} rememberFocus={props.rememberFocus}
+        onNatural={badged() ? badge.setNatural : undefined} onInvalidate={badged() ? props.byteCounts.invalidate : undefined} />
+      <Show when={badged()}><SizeBadge badge={badge} labelled /></Show>
+    </div>
     <Show when={props.item()?.sameCurrent}><span class="vz-image-same" aria-hidden="true" /></Show>
     <Show when={props.item()?.each}><span class="vz-image-each">each</span></Show>
+    <Show when={props.item()?.burnRisk}>{risk =>
+      <span class="vz-image-burn" classList={{ "is-red": risk().level === "red" }} role="img" aria-label={risk().text} title={risk().text}>
+        <svg viewBox="0 0 13 13" aria-hidden="true">
+          <path class="vz-image-burn-shape" d="M6.5 1 12 11.5H1Z" />
+          <path class="vz-image-burn-mark" d="M6.5 4.25v3m0 1.9v.25" />
+        </svg>
+      </span>}
+    </Show>
     <div class="vz-image-remove">
       <IconButton chrome variant="overlay" icon={iconSvg("x")} title={`Remove ${props.item()?.name}`} onAction={props.onRemove} />
     </div>

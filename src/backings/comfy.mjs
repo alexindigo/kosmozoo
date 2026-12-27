@@ -9,6 +9,8 @@ import { makeGenerationTimes } from "./comfy-generation.mjs";
 import { InventoryError, bounded, cancelled } from "./inventory.mjs";
 import { cloneJsonValue, parseExactJson, stringifyExactJson } from "../parameters.mjs";
 import { makePromptLane, promptRequest } from "./comfy-submission.mjs";
+import { isArchivePrompt } from "../extractor.mjs";
+import { cancelResponseBody } from "../lifetime.mjs";
 
 const HOST_TIMEOUT_MS = 10_000;
 
@@ -22,12 +24,13 @@ export function viewUrl(addr, name, kind) {
 }
 
 // Online probe: only the status code of /api/system_stats is inspected.
-export async function probe(addr, { fetcher = fetch } = {}) {
+export async function probe(addr, { fetcher = fetch, signal } = {}) {
   try {
-    const r = await fetcher(`http://${addr}/api/system_stats`, { signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
-    await r.body?.cancel();
+    const r = await fetcher(`http://${addr}/api/system_stats`, { signal: signal ?? AbortSignal.timeout(HOST_TIMEOUT_MS) });
+    await cancelResponseBody(r);
     return r.status === 200;
-  } catch {
+  } catch (error) {
+    if (signal) throw error; // a failed check is not confirmed offline
     return false;
   }
 }
@@ -55,7 +58,10 @@ export function parseListingEntry(n) {
 export async function list(addr, kind = "output", options = {}) {
   if (kind === "output") return (await inventory(addr, options)).items;
   const r = await (options.fetcher ?? fetch)(`http://${addr}/internal/files/${kind}`, { signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
-  if (!r.ok) throw new Error(`ComfyUI listing: ${r.status}`); // E8: a down host is not an empty dir
+  if (!r.ok) {
+    await cancelResponseBody(r);
+    throw new Error(`ComfyUI listing: ${r.status}`); // E8: a down host is not an empty dir
+  }
   const raw = await r.json();
   if (kind === "input") {
     return normalizeRootInventory(raw).items.map(item => item.name)
@@ -68,15 +74,20 @@ export async function list(addr, kind = "output", options = {}) {
 // is rewritten under the same name — the revalidation signal. ComfyUI's
 // ETag (aiohttp derives it from mtime_ns+size; fallback Last-Modified|CL).
 // Compare for equality only — stamps are never ordered.
-export async function stat(addr, name, kind = "output", { fetcher = fetch } = {}) {
+export async function stat(addr, name, kind = "output", { fetcher = fetch, signal } = {}) {
   if (!validName(name)) return null;
+  const timeout = AbortSignal.timeout(HOST_TIMEOUT_MS);
+  let r;
   try {
-    const r = await fetcher(viewUrl(addr, name, kind), { method: "HEAD", signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
+    r = await fetcher(viewUrl(addr, name, kind), { method: "HEAD",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!r.ok) return null;
     const { stamp, size } = interpretHeaders(r);
     return stamp == null && size == null ? null : { stamp, size: Number.isNaN(size) ? null : size };
   } catch {
     return null;
+  } finally {
+    await cancelResponseBody(r);
   }
 }
 
@@ -86,7 +97,7 @@ export async function stat(addr, name, kind = "output", { fetcher = fetch } = {}
 // both. Upstream serves some files as application/octet-stream (with
 // nosniff) — the browser can't render those, so map the extension when the
 // upstream type is useless.
-export async function read(addr, name, kind = "output", { range, idleMs = HOST_TIMEOUT_MS, fetcher = fetch } = {}) {
+export async function read(addr, name, kind = "output", { range, idleMs = HOST_TIMEOUT_MS, fetcher = fetch, signal } = {}) {
   if (!validName(name)) return { status: 400 };
   const controller = new AbortController();
   let timer;
@@ -100,7 +111,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
   try {
     r = await fetcher(viewUrl(addr, name, kind), {
       headers: range ? { Range: `bytes=${range[0]}-${range[1]}` } : undefined,
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
   } catch {
     clear();
@@ -108,10 +119,11 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
   }
   if (!r.ok) {
     clear();
-    await r.body?.cancel();
+    await cancelResponseBody(r);
     return { status: r.status };
   }
   const headers = new Headers();
+  const { stamp, size } = interpretHeaders(r);
   const mime = EXT_MIME[name.split(".").pop().toLowerCase()];
   const ct = r.headers.get("Content-Type");
   if (mime && (!ct || /octet-stream/i.test(ct))) headers.set("Content-Type", mime);
@@ -119,7 +131,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
   const cl = r.headers.get("Content-Length");
   if (cl) headers.set("Content-Length", cl);
   const reader = r.body?.getReader();
-  if (!reader) { clear(); return { status: r.status, body: null, headers }; }
+  if (!reader) { clear(); return { status: r.status, body: null, headers, stamp, size }; }
   progress();
   const body = new ReadableStream({
     async pull(stream) {
@@ -136,7 +148,7 @@ export async function read(addr, name, kind = "output", { range, idleMs = HOST_T
       try { await reader.cancel(reason); } finally { reader.releaseLock(); }
     },
   });
-  return { status: r.status, body, headers };
+  return { status: r.status, body, headers, stamp, size };
 }
 
 // Upload one image into the input dir (the same mechanism the ComfyUI web
@@ -175,7 +187,7 @@ export async function write(addr, name, bytes, { fetcher = fetch } = {}) {
 // a 60 s TTL; network errors and odd shapes fall through uncached.
 const ASSETS_PLUS_TTL_MS = 60_000;
 
-export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch } = {}) {
+export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch, signal } = {}) {
   const c = cache.get(addr);
   if (c && Date.now() - c.t < ASSETS_PLUS_TTL_MS) return c.v;
   try {
@@ -183,7 +195,7 @@ export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch }
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ relpaths: ["__kosmozoo_capability_probe__"], mode: "trash" }),
-      signal: AbortSignal.timeout(HOST_TIMEOUT_MS),
+      signal: signal ?? AbortSignal.timeout(HOST_TIMEOUT_MS),
     });
     if (r.ok) {
       const d = await r.json();
@@ -191,10 +203,15 @@ export async function hasAssetsPlus(addr, cache = new Map(), { fetcher = fetch }
         cache.set(addr, { v: true, t: Date.now() });
         return true;
       }
-    } else if (r.status === 404) {
-      cache.set(addr, { v: false, t: Date.now() }); // no extension
+    } else {
+      await cancelResponseBody(r);
+      if (r.status === 404) {
+        cache.set(addr, { v: false, t: Date.now() }); // no extension
+        return false;
+      }
     }
-  } catch { /* unreachable — not definitive, not cached */ }
+    if (signal) throw new Error(`AssetsPlus capability: incompatible response (${r.status})`);
+  } catch (error) { if (signal) throw error; /* not definitive; mutation check falls through */ }
   return false;
 }
 
@@ -212,7 +229,10 @@ export async function remove(addr, name, { fetcher = fetch } = {}) {
   } catch (e) {
     return { ok: false, mode: null, detail: `host unreachable: ${e?.message ?? e}` };
   }
-  if (!r.ok) return { ok: false, mode: null, detail: `host returned ${r.status}` };
+  if (!r.ok) {
+    await cancelResponseBody(r);
+    return { ok: false, mode: null, detail: `host returned ${r.status}` };
+  }
   let d;
   try { d = await r.json(); } catch { return { ok: false, mode: null, detail: "host returned no JSON" }; }
   if (!Array.isArray(d?.removed) || !Array.isArray(d?.failed)) {
@@ -222,6 +242,51 @@ export async function remove(addr, name, { fetcher = fetch } = {}) {
   return { ok: false, mode: null, detail: d.failed.includes(name) ? "not found on host" : "delete failed on host" };
 }
 
+function archivePromptsByOutput(history) {
+  const prompts = new Map();
+  // ComfyUI appends UUID-keyed entries on completion. Queue numbers can
+  // go backwards (submit to front) and are not history order.
+  for (const entry of Object.values(history ?? {}).reverse()) {
+    const prompt = entry?.prompt?.[2];
+    if (!isArchivePrompt(prompt)) continue;
+    for (const node of Object.values(entry?.outputs ?? {})) {
+      for (const items of Object.values(node ?? {})) {
+        if (!Array.isArray(items)) continue;
+        for (const item of items) {
+          if (item?.type !== "output" || !isEntryLeaf(item.filename)) continue;
+          const subfolder = item.subfolder ?? "";
+          if (subfolder !== "" && !isEntryPath(subfolder)) continue;
+          const name = subfolder ? `${subfolder}/${item.filename}` : item.filename;
+          if (validName(name) && !prompts.has(name)) prompts.set(name, prompt);
+        }
+      }
+    }
+  }
+  return prompts;
+}
+
+async function fetchFullHistory(addr, fetcher, signal) {
+  const response = await fetcher(`http://${addr}/api/history`, { signal });
+  if (!response.ok || signal.aborted) {
+    await cancelResponseBody(response);
+    signal.throwIfAborted();
+    throw new Error(`ComfyUI telemetry /api/history: ${response.status}`);
+  }
+  return parseExactJson(await response.text());
+}
+
+// History is optional provenance; the archive remains usable if ComfyUI has
+// cleared it or the history request fails.
+export async function historyPromptForOutput(addr, name, { fetcher = fetch } = {}) {
+  if (!validName(name)) return null;
+  try {
+    const history = await fetchFullHistory(addr, fetcher, AbortSignal.timeout(HOST_TIMEOUT_MS));
+    return archivePromptsByOutput(history).get(name) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // Best-effort history cleanup for the hide path: find the prompt that
 // produced the file and delete its history entry. The file itself is
 // untouched — this only tidies Comfy's own history panel.
@@ -229,7 +294,10 @@ export async function historyDelete(addr, name, { fetcher = fetch } = {}) {
   if (!validName(name)) return false;
   try {
     const r = await fetcher(`http://${addr}/api/history`, { signal: AbortSignal.timeout(HOST_TIMEOUT_MS) });
-    if (!r.ok) return false;
+    if (!r.ok) {
+      await cancelResponseBody(r);
+      return false;
+    }
     const history = await r.json();
     let promptId = null;
     for (const [pid, entry] of Object.entries(history)) {
@@ -249,6 +317,7 @@ export async function historyDelete(addr, name, { fetcher = fetch } = {}) {
       body: JSON.stringify({ delete: [promptId] }),
       signal: AbortSignal.timeout(HOST_TIMEOUT_MS),
     });
+    await cancelResponseBody(dr);
     return dr.ok;
   } catch {
     return false;
@@ -448,7 +517,7 @@ function inputSchema(input, prefix, budget, depth = 0) {
   return schema;
 }
 
-export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, signal, graph } = {}) {
+export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, signal, graph, checkInstalled = [] } = {}) {
   // Cache the backend catalogue, not the success/failure of one consumer's
   // expansion. Only that graph's class definitions spend its schema budget.
   const classes = graph === undefined ? null : [...new Set(Object.values(graph).map(node => String(node?.class_type ?? "")))].sort();
@@ -460,7 +529,7 @@ export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, sig
       const timeout = AbortSignal.timeout(HOST_TIMEOUT_MS);
       const r = await fetcher(`http://${addr}/api/object_info`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       if (!r.ok) {
-        r.body?.cancel().catch(() => {});
+        await cancelResponseBody(r);
         throw new Error(`ComfyUI object_info returned HTTP ${r.status}`);
       }
       const raw = parseExactJson(await r.text());
@@ -472,10 +541,13 @@ export async function objectInfo(addr, cache = new Map(), { fetcher = fetch, sig
     if (c.raw) cache.set(addr, c);
   }
   // Retain only the latest view, so graph changes cannot grow a scope cache.
-  if (c.scope === scope) return c.view;
-  const out = objectInfoView(c.raw, classes, c.error);
-  c.scope = scope; c.view = out;
-  return out;
+  if (c.scope !== scope) {
+    c.view = objectInfoView(c.raw, classes, c.error);
+    c.scope = scope;
+  }
+  // Optional synthetic classes are capability checks, not graph requirements.
+  return checkInstalled.length && c.view.installed ? { ...c.view,
+    installed: new Set([...c.view.installed, ...checkInstalled.filter(type => Object.hasOwn(c.raw, type))]) } : c.view;
 }
 
 // Pure normalization of one raw catalogue for the given class scope (null: all).
@@ -522,35 +594,41 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
     return bounded(async () => {
       const response = await fetcher(`http://${addr}${path}`, { signal: combined });
       const payload = response.ok ? await response.json() : null;
-      if (!response.ok) response.body?.cancel().catch(() => {});
+      if (!response.ok) await cancelResponseBody(response);
       assertAlive();
       return { status: response.status, ok: response.ok, payload };
     }, { signal: combined, timeoutMs: requestTimeoutMs,
       timeoutError: new InventoryError("discovery-timeout", `ComfyUI discovery deadline: ${path}`),
       onTimeout: (error) => timeout.abort(error) });
   };
+  async function readConfig(signal, shared) {
+    const path = "/api/assets_plus/config";
+    const r = shared ? await request(path, signal) : await (async () => {
+      const response = await fetcher(`http://${addr}${path}`, { signal });
+      const payload = response.ok ? await response.json() : null;
+      if (!response.ok) await cancelResponseBody(response);
+      return { status: response.status, ok: response.ok, payload };
+    })();
+    if (r.status === 404 && (!shared || !recursiveKnown)) {
+      return { supported: false, reason: "AssetsPlus is unavailable; stock ComfyUI lists output root only" };
+    }
+    if (!r.ok) throw new Error(`ComfyUI inventory config: ${r.status}`);
+    const d = r.payload;
+    if (!d || typeof d.recursive !== "boolean" || !Array.isArray(d.allowed_extensions) ||
+        d.allowed_extensions.some((x) => typeof x !== "string") ||
+        !Number.isInteger(d.list_limit) || d.list_limit <= 0 ||
+        (d.scan_depth !== null && !Number.isInteger(d.scan_depth))) {
+      throw new Error("ComfyUI inventory config: incompatible response");
+    }
+    return { supported: true, reason: null };
+  }
   async function discover(signal = owner.signal) {
     assertAlive();
     if (config && clock() - config.at < ASSETS_PLUS_TTL_MS) return config.value;
     if (configTask) return configTask;
     configTask = (async () => {
-      const r = await request("/api/assets_plus/config", signal);
+      const value = await readConfig(signal, true);
       assertAlive();
-      let value;
-      if (r.status === 404 && !recursiveKnown) {
-        value = { supported: false, reason: "AssetsPlus is unavailable; stock ComfyUI lists output root only" };
-      } else {
-        if (!r.ok) throw new Error(`ComfyUI inventory config: ${r.status}`);
-        const d = r.payload;
-        assertAlive();
-        if (!d || typeof d.recursive !== "boolean" || !Array.isArray(d.allowed_extensions) ||
-            d.allowed_extensions.some((x) => typeof x !== "string") ||
-            !Number.isInteger(d.list_limit) || d.list_limit <= 0 ||
-            (d.scan_depth !== null && !Number.isInteger(d.scan_depth))) {
-          throw new Error("ComfyUI inventory config: incompatible response");
-        }
-        value = { supported: true, reason: null };
-      }
       config = { at: clock(), value };
       return value;
     })().finally(() => { configTask = null; });
@@ -617,7 +695,7 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
     const records = [], unavailable = [], current = new Set(listed.items.map((item) => item.name));
     for (const item of listed.items) {
       const result = results.get(item.name);
-      if (result?.kind === "present") records.push({ name: item.name, size: result.size ?? item.size, modified: result.modified });
+      if (result?.kind === "present") records.push({ name: item.name, size: result.size ?? item.size, modified: result.modified, stamp: result.stamp });
       else if (result?.kind === "not-found") unavailable.push({ name: item.name, reason: "confirmed-source-not-found", status: 404 });
       else throw new InventoryError("incomplete-metadata", `No valid metadata for ${item.name}`, { path: item.name });
     }
@@ -627,28 +705,28 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
   owner = makeInventoryOwner({ collect, clock, epoch, waveTimeoutMs, readerTimeoutMs });
   metadata = makeMetadataCollector({ urlFor: (name, kind) => viewUrl(addr, name, kind), fetcher, clock,
     signal: owner.signal, requestTimeoutMs });
-  const telemetry = async (path, signal) => {
+  async function telemetry(path, signal) {
     const timeout = AbortSignal.timeout(HOST_TIMEOUT_MS);
     const r = await fetcher(`http://${addr}${path}`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    if (!r.ok) throw new Error(`ComfyUI telemetry ${path}: ${r.status}`);
+    if (!r.ok) {
+      await cancelResponseBody(r);
+      throw new Error(`ComfyUI telemetry ${path}: ${r.status}`);
+    }
     return r.json();
-  };
+  }
   const object = (v) => v && typeof v === "object" && !Array.isArray(v);
   const generationTimes = makeGenerationTimes();
-  const submissions = makePromptLane((prompt, { signal, onSent }) => {
-    const request = promptRequest(`http://${addr}/api/prompt`, submissionBody(prompt), {
+  const submissions = makePromptLane((body, { signal, onSent }) => {
+    const request = promptRequest(`http://${addr}/api/prompt`, body, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(HOST_TIMEOUT_MS)]), onSent,
     });
     return { sent: request.sent, result: request.result.then(async ({ response, error, sent }) => {
       try { return { ...(error ? enqueueFailure(addr, error) : await enqueueResponse(addr, response)), sent }; }
       catch (error) { return { ...enqueueFailure(addr, error), sent }; }
     }) };
-  }, { signal: owner.signal });
+  }, { signal: owner.signal, encodeBody: submissionBody });
   let historyReady = false, fullHistoryTask = null;
-  const readHistory = async ({ maxItems, promptId, signal } = {}) => {
-    const path = promptId ? `/api/history/${encodeURIComponent(promptId)}`
-      : `/api/history${maxItems === undefined ? "" : `?max_items=${maxItems}`}`;
-    const d = await telemetry(path, signal);
+  function observeHistory(d, full) {
     if (!object(d)) throw new Error("ComfyUI history: invalid object");
     const records = Object.entries(d).map(([id, entry]) => {
       if (!object(entry) || (entry.status !== undefined && !object(entry.status))) {
@@ -666,17 +744,37 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
     });
     if (!disposed) {
       generationTimes.observe(d);
-      if (maxItems === undefined && !promptId) historyReady = true;
+      if (full) historyReady = true;
     }
     return records;
-  };
-  const history = (options = {}) => {
-    if (options.maxItems !== undefined || options.promptId) return readHistory(options);
+  }
+  async function acquireFullHistory() {
+    const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(HOST_TIMEOUT_MS)]);
+    const payload = await bounded(() => fetchFullHistory(addr, fetcher, signal), { signal });
+    assertAlive();
+    const prompts = archivePromptsByOutput(payload);
+    // Optional provenance still uses valid graph/path evidence if a malformed
+    // job status makes the same payload unsuitable for telemetry.
+    try { return { prompts, records: observeHistory(payload, true) }; }
+    catch (error) { return { prompts, error }; }
+  }
+  function clearFullHistory() { fullHistoryTask = null; }
+  function joinFullHistory() {
+    assertAlive();
     if (!fullHistoryTask) {
-      fullHistoryTask = readHistory(options).finally(() => { fullHistoryTask = null; });
+      fullHistoryTask = acquireFullHistory().finally(clearFullHistory);
     }
     return fullHistoryTask;
-  };
+  }
+  async function history({ maxItems, promptId, signal } = {}) {
+    if (maxItems !== undefined || promptId) {
+      const path = promptId ? `/api/history/${encodeURIComponent(promptId)}` : `/api/history?max_items=${maxItems}`;
+      return observeHistory(await telemetry(path, signal), false);
+    }
+    const { records, error } = await bounded(joinFullHistory, { signal });
+    if (error) throw error;
+    return records;
+  }
   return {
     addr,
     inventory(options) { assertAlive(); return owner.inventory(options); },
@@ -684,7 +782,10 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
     peekInventory: owner.peekInventory,
     observeMetadata: (name, options) => metadata.observe(name, options),
     inventoryDiagnostics: () => metadata.stats(),
-    async subfolders() {
+    async subfolders({ signal } = {}) {
+      // Registry checks obey their own total deadline and do not share/alter
+      // inventory discovery, which can be serving live consumers.
+      if (signal) return await readConfig(signal, false);
       try { return await discover(); }
       catch (error) { return { supported: recursiveKnown ? true : null, reason: error.message }; }
     },
@@ -693,9 +794,9 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
       generationTimes.clear();
       await owner.disposeInventory();
       metadata.dispose();
-      await Promise.allSettled([configTask].filter(Boolean));
+      await Promise.allSettled([configTask, fullHistoryTask].filter(Boolean));
     },
-    hasAssetsPlus: () => hasAssetsPlus(addr, assetsPlus, { fetcher }),
+    hasAssetsPlus: ({ signal } = {}) => hasAssetsPlus(addr, signal ? undefined : assetsPlus, { fetcher, signal }),
     objectInfo: (options) => objectInfo(addr, objectInfoCache, { fetcher, ...options }),
     progressSocket: () => new WebSocket(`ws://${addr}/ws?clientId=${crypto.randomUUID()}`),
     enqueue: (prompt) => submissions.submit(prompt).result,
@@ -716,6 +817,13 @@ export function comfyClient(addr, { fetcher = fetch, clock = () => performance.n
         }])) };
     },
     history,
+    async historyPromptForOutput(name, { signal } = {}) {
+      if (disposed || !validName(name)) return null;
+      try {
+        const { prompts } = await bounded(joinFullHistory, { signal });
+        return disposed ? null : prompts.get(name) ?? null;
+      } catch { return null; }
+    },
     async generationTime(name) {
       if (disposed || !isEntryPath(name)) return null;
       if (!historyReady) {
@@ -744,13 +852,14 @@ export const createBinding = comfyClient;
 export function createDriver(fetcher) {
   return {
     validName,
-    probe: addr => probe(addr, { fetcher }),
+    probe: (addr, options) => probe(addr, { ...options, fetcher }),
     list: (addr, kind, options) => list(addr, kind, { ...options, fetcher }),
-    stat: (addr, name, kind) => stat(addr, name, kind, { fetcher }),
+    stat: (addr, name, kind, options) => stat(addr, name, kind, { ...options, fetcher }),
     read: (addr, name, kind, options) => read(addr, name, kind, { ...options, fetcher }),
     write: (addr, name, bytes) => write(addr, name, bytes, { fetcher }),
     remove: (addr, name) => remove(addr, name, { fetcher }),
     historyDelete: (addr, name) => historyDelete(addr, name, { fetcher }),
+    historyPromptForOutput: (addr, name) => historyPromptForOutput(addr, name, { fetcher }),
     createBinding: (addr, options) => comfyClient(addr, { ...options, fetcher }),
   };
 }
@@ -790,7 +899,9 @@ function enqueueFailure(addr, error) {
 }
 async function enqueueResponse(addr, resp) {
     if (!resp.ok) {
-      const text = await resp.text();
+      let text;
+      try { text = await resp.text(); }
+      finally { if (!resp.bodyUsed) await cancelResponseBody(resp); }
       console.error(`[comfy] enqueue ${logValue(addr)} -> ${resp.status}: ${logValue(text)}`);
       let data; try { data = JSON.parse(text); } catch { /* Non-JSON bodies remain readable evidence. */ }
       return { ok: false, status: resp.status, error: `ComfyUI ${resp.status}: ${text.slice(0, 200)}`, failure: { kind: "rejected", status: resp.status, reason: data?.error?.message ?? text, ...(data?.node_errors ? { nodeErrors: data.node_errors } : {}) } };

@@ -24,7 +24,7 @@ const audit = `(()=>{
   const verify=({rows,rail,step,stripLeft,feedLeft,tickLeft,labelLeft})=>{
     assert(Math.abs(rail.left-stripLeft)<=0.5,'band begins at the window strip edge');
     assert(Math.abs(rail.right-feedLeft)<=0.5,'band ends at the feed column boundary');
-    assert.equal(feedLeft,28,'feed column does not shift');
+    assert.equal(feedLeft,32,'feed column follows the structural rail allocation');
     assert.equal(tickLeft,8,'tick x-position does not shift');
     assert.equal(labelLeft,8,'label x-position does not shift');
     const at=i=>rows.find(row=>row.index===i);

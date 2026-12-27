@@ -44,8 +44,11 @@ export function HistoryEntry(props) {
         <Show when={props.onInspect}><button type="button" class="vh-inspect" aria-expanded={!!effects()} onClick={() => effects() ? setEffects(null) : invoke(async () => {
           const record = await props.onInspect(); if (alive) setEffects(historyPresentation(record));
         })}><span>Inspect saved effects</span><span class="vh-chevron" innerHTML={iconSvg("chevron-down", 16)} /></button></Show>
-        <Show when={effects()}><For each={effects().details}>{effect => <div class="vh-effect" data-effect-id={effect.id}>
+        <Show when={effects()}><Show when={effects().randomSeed}><p>Run seed: {effects().randomSeed}</p></Show>
+        <Show when={effects().inputScaling}><p>{effects().inputScaling}</p></Show>
+        <For each={effects().details}>{effect => <div class="vh-effect" data-effect-id={effect.id}>
           <SingleLineText value={effect.caption} /><ProblemFeedback problems={effect.problems} />
+          <For each={effect.inputScaling}>{fact => <p>{fact}</p>}</For>
         </div>}</For></Show>
       </div>
       <div class="vh-parameters"><For each={props.entry.summary.parameters.filter(p => p.kind !== "images")}>{parameter =>
@@ -81,8 +84,9 @@ export function HistoryEntry(props) {
     <Thumbnail src={props.thumbnail({ runId: props.entry.id, resourceId: "target-0" })} name={presentation().option.target}
       decorative lazy register={props.registerThumbnail} />
     <div class="vh-option-text">
-      <div class="vh-option-head"><span class="vh-option-target" title={presentation().option.target}><MiddleFilename value={presentation().option.target} />
+      <div class="vh-option-head"><span class="vh-option-target"><span class="vh-option-filenames" title={presentation().option.target}><MiddleFilename value={presentation().option.target} />
         <Show when={presentation().option.extraTargets}><span class="vh-target-count">+{presentation().option.extraTargets}</span></Show></span>
+        <SingleLineText class="vh-option-source" value={presentation().option.sourceLabel} /></span>
         <time dateTime={presentation().option.datetime} title={presentation().option.fullTime}>{presentation().option.time}</time></div>
       <div class="vh-option-detail"><HistoryChanges changes={presentation().option.changes} />
         <span class="vh-option-outcome"><Show when={!props.recalling} fallback={<span class="vz-submit-spinner" aria-label="Recalling saved run" />}>

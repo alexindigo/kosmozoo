@@ -68,7 +68,9 @@ const timed = (id, ms) => ({ id, output: `batch/${id}.png`, fixture: 'flux-basic
     fs.writeFileSync(D + '/result.json', JSON.stringify({ states, savedTargets: saved.targets.map(t => t.filename), cohortMode: saved.cohortMode, pageErrors: errors, submittedFakeJobs: 1 }, null, 2));
     console.log(JSON.stringify({ states: states.map(s => s.count), savedTargets: saved.targets.map(t => t.filename), cohortMode: saved.cohortMode, pageErrors: errors }));
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.log('batch diagnostic', await c.evaluate(`JSON.stringify({items:document.querySelectorAll('.vz-batch-item').length,count:document.querySelector('.vz-count')?.textContent,time:document.querySelector('.vz-time-value')?.textContent,messages:document.querySelector('.vz-messages')?.textContent,itemsText:document.querySelector('.vz-batch')?.textContent})`));
-    await shot('batch-diagnostic'); throw error;
+    }, () => shot('batch-diagnostic')]);
+    throw error;
   } finally { await c.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

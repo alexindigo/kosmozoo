@@ -7,7 +7,7 @@ import { sameContext } from "../../source-origin.mjs";
 import { isCreatedEntryPath } from "../../entry-path.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
 export { MAX_JOBS_PER_IMAGE } from "./limits.mjs";
-import { parseParamId, parameterIndex, cloneJsonValue, sameJsonValue, formatJsonValue } from "../../parameters.mjs";
+import { parseParamId, parameterIndex, parameterContract, cloneJsonValue, sameJsonValue, formatJsonValue } from "../../parameters.mjs";
 export { paramId, parseParamId, parameterIndex, parameterLabel, parameterAliases, parameterCurrent } from "../../parameters.mjs";
 
 // Legacy editor projection only. Typed Run uses `parameters` without flattening
@@ -130,6 +130,15 @@ export function composeOutputName(target, values = {}, prefix = "", suffix = "",
 // Preview and Run use this same projection; automatic contributions are derived,
 // never assigned over manual Prefix/Suffix or over the selected parameter value.
 export const namingProblems = proofs => proofs.flatMap(([field, proof]) => (proof.unresolved ?? []).map(issue => variationProblem("naming-token", { phase: "naming", parameter: { id: "root", label: field }, field, token: issue.token, detail: issue.detail })));
+export function validateNamingBase(request, currentValues, aliases, parameters) {
+  const prefix = String(request.prefix ?? ""), suffix = String(request.suffix ?? "");
+  const problems = namingProblems([["Prefix", templateReplaceWithProof(prefix, {}, currentValues, aliases, parameters)],
+    ["Suffix", templateReplaceWithProof(suffix, {}, currentValues, aliases, parameters)]]);
+  if (problems.length) throw problemError(problems[0]);
+  // Literal bytes cannot be recovered by any tuple, unlike expanded tokens.
+  const literal = text => text.replace(/\{[^{}]*\}/g, "");
+  outputName({ prefix: literal(prefix), suffix: literal(suffix) });
+}
 export function variationOutputName(target, request, permutation, currentValues, aliases = {}, parameters = [], { sameHost = true } = {}) {
   const automatic = request.automaticNaming === true ? automaticNaming(request.ranges ?? {}, currentValues, request.imageParams ?? {}, { sameHost }).suffix : "";
   const prefix = templateReplaceWithProof(String(request.prefix ?? ""), permutation, currentValues, aliases, parameters);
@@ -467,48 +476,56 @@ export function targetRunPlan(payload, catalogue) {
   return { payload: request, operations };
 }
 
+export function matchesRunAcknowledgement(request, ack, paged = false) {
+  const correlation = request?.acknowledgement;
+  const keys = ["version", "runId", "requestId", "target", "context"];
+  if (!paged) keys.push("accepted");
+  return validRunAcknowledgement(correlation) && shape(ack, keys) &&
+    ack.version === correlation.version && ack.runId === correlation.runId && ack.requestId === correlation.requestId &&
+    sameContext(request.context, ack.context) && shape(ack.target, ["id", "host", "filename"]) &&
+    ["id", "host", "filename"].every(key => ack.target[key] === request[key]);
+}
+
+export function makeRunProofFold(expected, total) {
+  const { ranges, imageParams, rangeSelections, imageSelections, naming } = expected;
+  const indexes = new Set(), prompts = new Set();
+  const list = (values, allowed) => Array.isArray(values) && values.length === allowed.length && new Set(values).size === values.length && values.every(value => allowed.includes(value));
+  return {
+    add(accepted, expectedIndex = accepted?.index) {
+      if (!shape(accepted, ["index", "promptId", "applied", "selections", "naming"]) || !Number.isSafeInteger(accepted.index) ||
+          accepted.index !== expectedIndex || accepted.index < 0 || accepted.index >= total || indexes.has(accepted.index) ||
+          typeof accepted.promptId !== "string" || !accepted.promptId.trim() || accepted.promptId !== accepted.promptId.trim() || prompts.has(accepted.promptId) ||
+          !shape(accepted.applied, ["ranges", "imageParams"]) || !list(accepted.applied.ranges, ranges) ||
+          !list(accepted.applied.imageParams, imageParams) || !list(accepted.naming, naming) ||
+          !shape(accepted.selections, ["ranges", "imageParams"]) || !list(accepted.selections.ranges, rangeSelections) ||
+          !list(accepted.selections.imageParams, imageSelections)) return false;
+      indexes.add(accepted.index); prompts.add(accepted.promptId); return true;
+    },
+    fields: () => indexes.size === total ? expected : null,
+  };
+}
+
 export function acknowledgedFields(request, response) {
-  const correlation = request?.acknowledgement, ack = response?.acknowledgement;
-  const ackKeys = ["version", "runId", "requestId", "target", "context", "accepted"];
-  if (!validRunAcknowledgement(correlation) || !shape(ack, ackKeys) ||
-      ack.version !== correlation.version || ack.runId !== correlation.runId || ack.requestId !== correlation.requestId ||
-      !sameContext(request.context, ack.context) ||
-      !shape(ack.target, ["id", "host", "filename"]) || ["id", "host", "filename"].some(key => ack.target[key] !== request[key]) ||
+  const ack = response?.acknowledgement;
+  if (!matchesRunAcknowledgement(request, ack) || response.exclusions?.length ||
       !Number.isSafeInteger(response.total) || response.total <= 0 || response.submitted !== response.total ||
       !Array.isArray(response.errors) || response.errors.length || !Array.isArray(ack.accepted) || ack.accepted.length !== response.total) return null;
   let expected;
   try { expected = runOperationFields(request); } catch { return null; }
-  const { ranges, imageParams, rangeSelections, imageSelections } = expected;
-  const indexes = new Set(), prompts = new Set();
-  const list = (values, allowed) => Array.isArray(values) && values.length === allowed.length && new Set(values).size === values.length && values.every(value => allowed.includes(value));
-  for (const accepted of ack.accepted) {
-    if (!shape(accepted, ["index", "promptId", "applied", "selections", "naming"]) || !Number.isSafeInteger(accepted.index) ||
-        accepted.index < 0 || accepted.index >= response.total || indexes.has(accepted.index) ||
-        typeof accepted.promptId !== "string" || !accepted.promptId.trim() || accepted.promptId !== accepted.promptId.trim() || prompts.has(accepted.promptId) ||
-        !shape(accepted.applied, ["ranges", "imageParams"]) || !list(accepted.applied.ranges, ranges) ||
-        !list(accepted.applied.imageParams, imageParams) || !list(accepted.naming, ["prefix", "suffix"]) ||
-        !shape(accepted.selections, ["ranges", "imageParams"]) || !list(accepted.selections.ranges, rangeSelections) ||
-        !list(accepted.selections.imageParams, imageSelections)) return null;
-    for (const channel of ["ranges", "imageParams"]) for (const id of accepted.selections[channel]) {
-      if (request[channel][id].enabled === true ? !accepted.applied[channel].includes(id)
-        : accepted.applied.ranges.includes(id) || accepted.applied.imageParams.includes(id)) return null;
-    }
-    indexes.add(accepted.index); prompts.add(accepted.promptId);
-  }
-  return {
-    ranges: ranges.filter(id => ack.accepted.every(item => item.applied.ranges.includes(id))),
-    imageParams: imageParams.filter(id => ack.accepted.every(item => item.applied.imageParams.includes(id))),
-    naming: ["prefix", "suffix"].filter(key => ack.accepted.every(item => item.naming.includes(key))),
-    rangeSelections: rangeSelections.filter(id => ack.accepted.every(item => item.selections.ranges.includes(id))),
-    imageSelections: imageSelections.filter(id => ack.accepted.every(item => item.selections.imageParams.includes(id))),
-  };
+  const proof = makeRunProofFold(expected, response.total);
+  return ack.accepted.every(item => proof.add(item)) ? proof.fields() : null;
 }
 
 // Batch sweeps specify offsets from each image's OWN current value, not
 // absolutes — the client can't know every image's current value, but the
 // run handler just inspected the graph and does. Resolve offsets to clamped
 // absolutes; params this graph doesn't have drop out entirely.
-export function resolveRelativeRanges(ranges, currentValues) {
+export function relativeRangeBounds(range, parameter) {
+  const contract = parameterContract(parameter);
+  return contract.knowledge === "known" ? [contract.constraints.min, contract.constraints.max] : range.clamp;
+}
+
+export function resolveRelativeRanges(ranges, currentValues, parameters = new Map()) {
   const round = (v) => Math.round(v * 1e10) / 1e10;
   const out = {};
   for (const [key, r] of Object.entries(ranges)) {
@@ -517,19 +534,22 @@ export function resolveRelativeRanges(ranges, currentValues) {
     // A fixed Value axis is absolute even when neighbouring batch axes are
     // offsets. Retain the numeric channel and its target applicability proof.
     if (r.absolute === true) { out[key] = { ...r }; continue; }
-    if ([cur, r.min, r.max, ...r.clamp].some(value => typeof value === "bigint")) {
+    // Clamp tuples in old recipes remain untouched. At resolution, a known
+    // destination declaration owns both sides, including an absent/open side.
+    const bounds = relativeRangeBounds(r, parameters.get(key));
+    if ([cur, r.min, r.max, ...bounds].some(value => typeof value === "bigint")) {
       const exact = value => {
         if (typeof value === "bigint") return value;
         if (!Number.isSafeInteger(value)) throw problemError(variationProblem("range-integer", { phase: "plan", parameter: { id: key }, value, relative: true }));
         return BigInt(value);
       };
-      const [clo, chi] = r.clamp.map(exact), base = exact(cur);
-      const clamp = value => value < clo ? clo : value > chi ? chi : value;
+      const [clo, chi] = bounds.map(value => value === undefined ? undefined : exact(value)), base = exact(cur);
+      const clamp = value => clo !== undefined && value < clo ? clo : chi !== undefined && value > chi ? chi : value;
       const lo = clamp(base + exact(r.min)), hi = clamp(base + exact(r.max));
       out[key] = { ...r, min: lo < hi ? lo : hi, max: lo > hi ? lo : hi };
       continue;
     }
-    const [clo, chi] = r.clamp;
+    const [clo = -Infinity, chi = Infinity] = bounds;
     const lo = Math.min(Math.max(cur + r.min, clo), chi);
     const hi = Math.min(Math.max(cur + r.max, clo), chi);
     out[key] = { ...r, min: round(Math.min(lo, hi)), max: round(Math.max(lo, hi)) };

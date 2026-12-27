@@ -92,7 +92,8 @@ module.exports = async ({ page, ENGINE, KZ, check, capture, control }) => {
       await settledCount(page, { test: 'Number(count)>0' });
       const run = await invoke('variations.run');
       const enqueues = await (await fetch((process.env.E2E_FAKE??'http://127.0.0.1:18261')+'/__test/enqueues')).json();
-      check(`${ext}: embedded graph probes and Variations submits SaveAudio jobs`, run?.status==='submitted' && run.submitted===run.total && run.submitted>0 && enqueues.some(r=>r.prompt?.['92']?.class_type==='SaveAudio'),JSON.stringify(run));
+      await require('./run-result.cjs').assertRunSubmitted(page, run);
+      check(`${ext}: embedded graph probes and Variations submits SaveAudio jobs`, run.submitted===run.total && run.submitted>0 && enqueues.some(r=>r.prompt?.['92']?.class_type==='SaveAudio'),JSON.stringify(run));
       await closeVariations();
     }
     check('guest browser decodes at least one audio fixture',decoded.length>0,JSON.stringify(decoded));
@@ -136,8 +137,11 @@ module.exports = async ({ page, ENGINE, KZ, check, capture, control }) => {
     check('broken audio stays in its fixed box with specific reason/actions and matching footer count',await page.evaluate(`(async()=>{const s=${KZ},e=s.state.images.find(e=>e.filename===${JSON.stringify(broken)}),r=document.querySelector('${card(broken)} .media-box').getBoundingClientRect(),text=document.querySelector('${card(broken)} .media-failure').textContent;return s.state.entriesWithKnownSize().length===1&&s.state.pendingSizeCount()===0&&s.state.cardSize(s.state.imageIdxById().get(e.id)).h===160&&Math.abs(r.width/r.height-6.4)<.01&&document.querySelectorAll('.card[data-name]').length===1&&document.querySelector('.endoflist').textContent.includes('all 1 matching')&&!!document.querySelector('${card(broken)} .download')&&text.includes(${JSON.stringify(broken)})&&text.includes("Your browser can't play this audio format.")&&text.includes('Download it to open elsewhere.')})()`));
     check('unmount retires the original audio consumer',await page.evaluate(`window.__retiredAudio.paused&&!window.__retiredAudio.getAttribute('src')&&!window.__retiredAudio.isConnected`));
   } catch(error) {
-    console.log('AUDIO FAILURE BEFORE CLEANUP',JSON.stringify(await page.evaluate(`({events:window.__audioEvents.slice(-100),players:[...document.querySelectorAll('audio')].map(e=>({src:e.getAttribute('src'),ready:e.readyState,time:e.currentTime,paused:e.paused,error:e.error?.message})),body:document.body.innerText.slice(-3000)})`)));
-    await capture(page,'audio-failure-before-cleanup');throw error;
+    await require('./failure-report.cjs').reportFailure(error, [
+      async () => console.log('AUDIO FAILURE BEFORE CLEANUP',JSON.stringify(await page.evaluate(`({events:window.__audioEvents?.slice(-100),players:[...document.querySelectorAll('audio')].map(e=>({src:e.getAttribute('src'),ready:e.readyState,time:e.currentTime,paused:e.paused,error:e.error?.message})),body:document.body.innerText.slice(-3000)})`))),
+      () => capture(page,'audio-failure-before-cleanup'),
+    ]);
+    throw error;
   } finally {
     await closeVariations();
     await page.evaluate(`(()=>{for(const t of ['loadstart','loadeddata','play','pause','emptied','error'])document.removeEventListener(t,window.__audioEventListener,true)})()`);

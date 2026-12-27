@@ -86,8 +86,11 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     console.log('ACTUAL MODEL TO BROWSER: selected faces, immutable displayed bytes, native/feedback geometry and registration agree');
     console.log(JSON.stringify({a:{hash:proof.a.record.image.hash,faces:proof.a.record.faces.length,midpoint:proof.a.midpoint,distance:proof.a.distance},b:{hash:proof.b.record.image.hash,faces:proof.b.record.faces.length,midpoint:proof.b.midpoint,distance:proof.b.distance}}));
   } catch(error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     fs.writeFileSync(path.join(E,'actual-model-failure.png'),Buffer.from((await page.send('Page.captureScreenshot',{format:'png'})).data,'base64'));
+    }, () => {
     fs.writeFileSync(path.join(E,'actual-model-failure.json'),JSON.stringify({message:String(error.stack),errors},null,2));
+    }]);
     throw error;
   } finally {await page.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

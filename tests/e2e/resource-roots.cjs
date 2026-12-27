@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { decodedRootImage } = require('./resource-readiness.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18261';
 const OTHER = process.env.E2E_FAKE2 || 'http://127.0.0.1:18262';
@@ -35,7 +36,7 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     assert((await control(FAKE, { reset: true, captureEnqueue: true, publishInputs: [{ name: NAME, ...ROOTS.input }],
       publishTemps: [{ name: NAME, ...ROOTS.temp }],
       publish: [{ name: NAME, ...ROOTS.output, mtime: 2100009001 }, { name: GEN, fixture: 'flux-lora.png', graph, width: 640, height: 480, mtime: 2100009002 }] })).ok);
-    // Another ComfyUI source holds a File whose bytes equal the TEMP current.
+    // Another ComfyUI source holds an input reference whose bytes equal the TEMP current.
     assert((await control(OTHER, { reset: true })).ok);
     const tempBytes = Buffer.from(await (await fetch(`${FAKE}/api/view?${new URLSearchParams({ filename: NAME, type: 'temp' })}`)).arrayBuffer());
     const form = new FormData(); form.append('image', new Blob([tempBytes]), 'roots-temp-copy.png');
@@ -100,20 +101,28 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     await capture('roots-viewer-temp');
     await invoke('workbench.close').catch(() => {});
     await page.goto(ENGINE + opened.url);
-    const booted = await page.poll(`new URL(document.querySelector('.dz-b img')?.src??'http://x/').search==='?kind=temp'&&document.querySelector('.dz-b img').naturalWidth>0`, 45000).then(() => true, () => false);
+    const booted = await page.poll(`(${decodedRootImage})(document.querySelector('.dz-b img'),'?kind=temp')`, 45000).then(() => true, () => false);
     const bootState = await page.evaluate(`(async()=>({href:location.pathname+location.search+location.hash,b:document.querySelector('.dz-b img')?.src??null,open:${KZ}.state.diff.open,pair:${KZ}.state.diffPair(),resolved:${KZ}.actions.diff.resolve(${KZ}.state.diffPair().b),bText:document.querySelector('.dz-b')?.textContent??null,bHtml:(document.querySelector('.dz-b')?.outerHTML??'').slice(0,400),aSrc:document.querySelector('.dz-a img')?.src??null,col:document.getElementById('diffStage')?.dataset.col,fetchStatus:(await fetch('/api/collections/fake/entries/roots-same.png/bytes?kind=temp')).status,entries:performance.getEntriesByType('resource').filter(e=>e.name.includes('roots-same')).map(e=>e.name.slice(-60)+' '+e.responseStatus)}))()`);
     check('viewer: cold /diff URL boot restores the temp root', booted && bootState.pair.b?.source === 'temp:fake', JSON.stringify({ url: opened.url, ...bootState }));
     // A real cold boot: leave the /diff document before loading the legacy URL.
     await page.goto(ENGINE + '/#fake');
     await page.goto(ENGINE + `/diff?subject=b#fake#${GEN}:input%3Afake#${NAME}`);
-    const inputBoot = await page.poll(`new URL(document.querySelector('.dz-b img')?.src??'http://x/').search==='?kind=input'&&document.querySelector('.dz-b img').naturalWidth>0`, 45000).then(() => true, () => false);
+    const inputBoot = await page.poll(`(${decodedRootImage})(document.querySelector('.dz-b img'),'?kind=input')`, 45000).then(() => true, () => false);
     const inputState = await page.evaluate(`(async()=>({b:document.querySelector('.dz-b img')?.src??null,pair:${KZ}.state.diffPair()}))()`);
     check('viewer: existing input:<host> URLs keep their meaning', inputBoot && inputState.pair.b?.source === 'input:fake', JSON.stringify(inputState));
     await invoke('workbench.close').catch(() => {});
 
+    await page.goto(ENGINE + '/#fake');
+    await page.goto(ENGINE + `/diff?subject=b#fake#${GEN}:fake#${NAME}`);
+    const outputBoot = await page.poll(`(${decodedRootImage})(document.querySelector('.dz-b img'),'')`, 45000).then(() => true, () => false);
+    const outputState = await page.evaluate(`(async()=>({b:document.querySelector('.dz-b img')?.src??null,pair:${KZ}.state.diffPair()}))()`);
+    check('viewer: cold plain-output URL decodes the output root', outputBoot && outputState.pair.b?.source === 'fake' &&
+      outputState.pair.b?.file === NAME && new URL(outputState.b).pathname === `/api/collections/fake/entries/${NAME}/bytes`, JSON.stringify(outputState));
+    await invoke('workbench.close').catch(() => {});
+
     // Variations: the temp current compares with temp bytes. The same-named
-    // input is a different resource; a foreign File equal to the temp current
-    // is "same as current" and never uploads. Run writes only the input name.
+    // input is a different resource; a foreign reference equal to the temp current
+    // is excluded after archive-byte admission. Run writes only the input name.
     await page.goto(ENGINE + `/#fake#${GEN}`);
     await page.poll(`(async()=>${KZ}.state.images.some(i=>i.filename==='${GEN}'))()`, 20000);
     await invoke('variations.open', { id: `fake:${GEN}` });
@@ -130,12 +139,28 @@ const control = (base, body) => fetch(base + '/__test/activity', { method: 'POST
     await page.keyTrusted('Escape', { vk: 27 });
     await page.poll("!document.querySelector('.vz-input-search')");
     await page.poll(`document.querySelectorAll('.vz-image-set .vz-image-tile').length===2&&!document.querySelector('.vz-image-set .vz-image-tile.is-pending')`, 15000).catch(() => {});
-    const count = await settledCount(page, '1', { timeout: 15000 }).catch(() => page.evaluate(`document.querySelector('.vz-count')?.textContent.trim()`));
-    check('variations: the temp-equal File is excluded as current; the same-named input remains', count === '1', String(count));
+    const count = await settledCount(page, '2', { timeout: 15000 }).catch(() => page.evaluate(`document.querySelector('.vz-count')?.textContent.trim()`));
+    check('variations: address-only estimate includes the foreign reference pending byte admission', count === '2', String(count));
     await capture('roots-variations');
     const before = await (await fetch(FAKE + '/__test/enqueues')).json();
-    await page.clickAt('.vz-run');
-    await page.poll(`document.querySelector('.vz-queued')?.textContent==='1 confirmed, 0 partial, 0 unknown, 0 unsent; 1 sent.'`, 30000);
+    const preparations = [];
+    function observePreparation(event) {
+      const message = JSON.parse(event.data);
+      if (message.method === 'Network.responseReceived' && /\/api\/features\/variations\/history\/[^/]+\/prepare$/.test(new URL(message.params.response.url).pathname))
+        preparations.push({ requestId: message.params.requestId, status: message.params.response.status });
+    }
+    await page.send('Network.enable');
+    page.ws.addEventListener('message', observePreparation);
+    try {
+      await page.clickAt('.vz-run');
+      await page.poll(`[...document.querySelectorAll('.vz-messages .vz-queued')].filter(el=>el.textContent==='1 confirmed, 0 partial, 0 unknown, 0 unsent; 1 sent.').length===1`, 30000);
+      assert.equal(preparations.length, 1);
+      const response = await page.send('Network.getResponseBody', { requestId: preparations[0].requestId });
+      const prepared = JSON.parse(response.base64Encoded ? Buffer.from(response.body, 'base64').toString() : response.body);
+      check('variations: real preparation excludes the temp-equal foreign reference and admits one job',
+        preparations[0].status === 200 && prepared.admittedTotal === 1, JSON.stringify(prepared));
+      if (evidence) fs.writeFileSync(`${evidence}/variations-prepared.json`, JSON.stringify(prepared, null, 1));
+    } finally { page.ws.removeEventListener('message', observePreparation); }
     const jobs = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(before.length);
     check('variations: the captured prompt assigns only the input-root name', jobs.length === 1 && jobs[0].prompt['13'].inputs.image === NAME &&
       jobs[0].prompt['11'].inputs.image === NAME && jobs[0].prompt['12'].inputs.image === `${NAME} [output]`, JSON.stringify(jobs.map(job => job.prompt['13'].inputs)));

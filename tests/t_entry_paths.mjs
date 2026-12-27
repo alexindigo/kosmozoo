@@ -115,7 +115,11 @@ Deno.test("entry addressing: same leaf, distinct real pixels/dims/stamps/judgmen
     assertEquals((await rig.ingest.ensure("h", literal)).bytes, bodies.get(`output:${literal}`));
     assertEquals((await rig.ingest.ensure("h", "inputs/deep/image.png", "input")).bytes, bodies.get("input:inputs/deep/image.png"));
     assert(calls.some((x) => x.key === "output:a/image.png" && x.range === "bytes=0-65535"));
-    assert(calls.some((x) => x.key === "input:inputs/deep/image.png" && x.method === "HEAD"));
+    assert(calls.some((x) => x.key === "input:inputs/deep/image.png" && x.method === "GET"));
+    assertEquals(rig.store.resourceCacheGet("h", "inputs/deep/image.png", "input").stamp, '"0"');
+    const beforeInputRevalidation = calls.length;
+    await rig.ingest.revalidateNow("h", "inputs/deep/image.png", { kind: "input" });
+    assert(calls.slice(beforeInputRevalidation).some((x) => x.key === "input:inputs/deep/image.png" && x.method === "HEAD"));
     const before = rig.store.hashFor("h", "a/image.png");
     bodies.set("output:a/image.png", testPng(12, 13, [255, 255, 0, 255])); stamps.set("output:a/image.png", 1);
     await rig.ingest.revalidateNow("h", "a/image.png");

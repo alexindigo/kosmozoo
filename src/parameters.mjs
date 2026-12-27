@@ -142,6 +142,12 @@ export function resourceReference(value) {
   for (const [suffix, root, length] of STOCK_ANNOTATIONS) if (value.endsWith(suffix)) return { name: value.slice(0, -length), root, annotated: true };
   return { name: value, root: "input", annotated: false };
 }
+// Both values must already name resources on the same host. Count-only transfer
+// identities are not local names and cannot inherit the current spelling.
+export function currentResourceValue(value, current) {
+  const reference = resourceReference(value), existing = resourceReference(current);
+  return reference && existing && reference.root === existing.root && reference.name === existing.name ? current : value;
+}
 export const resourceReferenceValue = (name, root = "input") => {
   if (!isResourceRoot(root)) throw Object.assign(new Error("Unknown resource root"), { resourceIssue: { root } });
   const interpreted = resourceReference(name);

@@ -13,6 +13,7 @@ export function registerHistory(app, options) {
   const route = (method, path, handler) => app.route(method, path, (req, params) => app.lifetime.run(`history ${method} ${path}`, async () => {
     try { return await handler(req, params); }
     catch (error) { const problem = problemFrom(error, { code: "history-io", phase: "history", operation: `${method} ${path}`, runId: params?.id });
+      if (method === "HEAD") return new Response(null, { status: error.status ?? 500 });
       return historyResponse({ error: problem.message, problem, ...(error.uploaded ? { uploaded: error.uploaded } : {}) }, error.status ?? 500); }
   }));
   const invalid = (field, detail, status = 400) => { throw Object.assign(problemError(variationProblem("history-request", { phase: "history", operation: "process request for", field, detail })), { status }); };
@@ -20,12 +21,10 @@ export function registerHistory(app, options) {
     try { return await readJson(req, { parse: parseExactJson }); }
     catch { invalid("JSON body", "JSON body required"); }
   };
-  const targetBody = async req => {
-    const body = await json(req);
-    if (!body || !Number.isSafeInteger(body.targetIndex) || body.targetIndex < 0 || !validOrigin(body.origin) || !isContentHash(body.snapshotHash)) {
-      invalid("targetIndex/origin/snapshotHash", "Valid target index, source origin and snapshot hash required");
-    }
-    return body;
+  const natural = (raw, field) => {
+    const n = Number(raw);
+    if (!/^(0|[1-9]\d*)$/.test(raw ?? "") || !Number.isSafeInteger(n)) invalid(field, `Valid ${field} required`);
+    return n;
   };
   route("GET", "/history", req => {
     const query = new URL(req.url).searchParams, raw = query.get("limit") ?? "50";
@@ -47,10 +46,11 @@ export function registerHistory(app, options) {
   });
   route("POST", "/history", async req => {
     const body = await json(req);
-    try { const row = owner.begin(body); return historyResponse({ id: row.id, captureState: row.capture_state }); }
+    try { const row = owner.begin(body); return historyResponse({ id: row.run_id, captureState: row.capture_state }); }
     catch (error) { error.status ??= 400; throw error; }
   });
   route("GET", "/history/<id>", (_req, { id }) => historyResponse(owner.detail(id)));
+  route("GET", "/history/<id>/progress", (_req, { id }) => historyResponse(owner.progress(id)));
   route("PUT", "/history/<id>/resources/<resourceId>", async (req, { id, resourceId }) => {
     if ((req.headers.get("Content-Type") ?? "").split(";", 1)[0] !== "application/octet-stream") invalid("Content-Type", "Image bytes required (application/octet-stream)", 415);
     return historyResponse(await owner.uploadBytes(id, resourceId, new Uint8Array(await req.arrayBuffer())));
@@ -65,26 +65,33 @@ export function registerHistory(app, options) {
     if (!Number.isSafeInteger(index) || index < 0 || !validOrigin(destination)) invalid("target/destination", "Valid target index and Run destination required");
     return historyResponse(await owner.catalogue(id, query.get("lease"), index, destination));
   });
-  route("GET", "/history/<id>/resources/<resourceId>/bytes", async (req, { id, resourceId }) => {
+  const resourceBytesPath = "/history/<id>/resources/<resourceId>/bytes";
+  route("GET", resourceBytesPath, async (req, { id, resourceId }) => {
     const bytes = await owner.bytes(id, resourceId, new URL(req.url).searchParams.get("lease"));
     const ref = app.store.variationResource(id, resourceId);
     return bytesResponse(req, bytes, ref.hash, sniffMime(bytes));
   });
-  route("POST", "/history/<id>/uploads/<effectId>", async (req, { id, effectId }) => {
-    const body = await targetBody(req);
-    if (effectId !== `${body.targetIndex}-${body.resourceId}`) invalid("upload effect identity", "Invalid upload effect identity");
-    return historyResponse(await owner.materialize(id, body.targetIndex, body.resourceId, body.origin, body.snapshotHash));
+  function historyResourceHead(req, { id, resourceId }) {
+    const count = owner.byteCount(id, resourceId, new URL(req.url).searchParams.get("lease"));
+    const headers = { "Cache-Control": "no-store" };
+    if (count != null) headers["content-length"] = String(count);
+    return new Response(null, { headers });
+  }
+  route("HEAD", resourceBytesPath, historyResourceHead);
+  route("POST", "/history/<id>/targets/<index>/run", async (req, { id, index }) => {
+    const body = await json(req);
+    if (!isContentHash(body?.manifestDigest) || !validOrigin(body?.destination)) invalid("manifestDigest/destination", "Valid manifest digest and Run destination required");
+    return historyResponse(await owner.runTarget(id, natural(index, "target index"), body.manifestDigest, body.destination));
   });
-  route("POST", "/history/<id>/prepare-target", async (req, { id }) => {
-    const body = await targetBody(req);
-    let plan;
-    try { plan = await owner.prepareTarget(id, body.targetIndex, body.origin, body.snapshotHash); }
-    catch (error) { error.status ??= 400; throw error; }
-    // The registered graph stays engine-private; clients receive request/proof only.
-    const { graph: _graph, ...publicPlan } = plan;
-    return historyResponse(publicPlan);
+  route("GET", "/history/<id>/targets/<index>/proof", (req, { id, index }) => {
+    const query = new URL(req.url).searchParams, manifest = query.get("manifestDigest"), handle = query.get("handle");
+    if (!isContentHash(manifest) || typeof handle !== "string" || handle.length !== 36) invalid("manifestDigest/handle", "Valid proof handle required");
+    const job = query.get("job"), offset = natural(query.get("offset") ?? "0", "offset");
+    const { bytes, next } = owner.proof(id, natural(index, "target index"), manifest, handle, job === null ? null : natural(job, "job index"), offset);
+    return new Response(bytes, { headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store",
+      ...(next === null ? {} : { "X-Kosmozoo-Next-Offset": String(next) }) } });
   });
-  route("POST", "/history/<id>/finish", async (req, { id }) => historyResponse(owner.finish(id, (await json(req)).error)));
+  route("POST", "/history/<id>/finish", async (req, { id }) => historyResponse(await owner.finish(id, (await json(req)).error)));
   route("DELETE", "/history/<id>", async (_req, { id }) => { await owner.remove(id); return historyResponse({ deleted: true }); });
   return owner;
 }

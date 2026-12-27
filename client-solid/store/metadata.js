@@ -3,8 +3,24 @@
 // Shown identities (the entries a consumer displays) additionally own a
 // direct, bounded record read: it never waits on the collection's snapshot,
 // deltas, publication or cursor, and retries while its identity is shown.
+// Compare accepted metadata values, ignoring reactive-store bookkeeping.
+export function sameMetadata(left, right) {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" ||
+      Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && sameMetadata(left[key], right[key]));
+}
+
+// Stored fields remain useful while re-extraction is unavailable. Only an
+// explicitly fresh graph may replace fields already delivered by either lane.
+export function shouldAdoptMetadata(current, incoming, extracted) {
+  return !!incoming && (!current || extracted === true);
+}
+
 export function makeMetadata({ acquisition, owns, want, meta, nodes, status, entry,
-  setPending, setNodes, setStatus, apply, adopt, batch, capture = () => null,
+  setPending, setNodes, setStatus, setVersion = () => {}, apply, adopt, batch, capture = () => null,
   priorityFor = item => item.priority, now = () => performance.now(),
   retryDelay = attempt => Math.min(500 * 2 ** attempt, 8000), needsEntry = image => !image.meta }) {
   let context = null, version = 0, retired = false;
@@ -16,6 +32,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
   const byId = new Map();
   // id → { id, name, identity, attempt, task, timer, settled }: one record flight each.
   const shown = new Map();
+  let displayed = [];
   const lanes = new Map(["full:foreground", "dimensions:foreground", "full:background", "dimensions:background"].map(key => [key, new Set()]));
   let projectionVersion = -1, foreground = new Set();
   const current = owner => !retired && context === owner && owns(owner);
@@ -64,6 +81,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
   function setContext(next) {
     for (const item of shown.values()) clearTimeout(item.timer);
     shown.clear();
+    displayed = [];
     context = next; version = 0; pending = 0; failures = 0; nodesDirty.clear();
     clearTimeout(retryTimer); clearTimeout(pollTimer); clearTimeout(statusTimer);
     retryTimer = pollTimer = statusTimer = null;
@@ -72,9 +90,8 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
     projectionVersion = -1; foreground.clear();
   }
 
-  // A session's first accepted listing already carries every record up to its
-  // metadata version: the delta stream continues from there, never from a
-  // full snapshot that would re-send (and re-publish) the whole collection.
+  // The first accepted listing seeds the feed's delta stream. Shown records
+  // are read independently, including metadata intentionally omitted from it.
   function resume(listed, owner) {
     if (current(owner) && version === 0 && Number.isSafeInteger(listed) && listed > 0) version = listed;
   }
@@ -142,7 +159,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
       observePending(reply.pending, owner);
       // The acknowledgement's known state publishes through the same batches,
       // without moving the delta cursor.
-      return publish(reply.items, reply.dims, owner, snapshot);
+      return publish(reply.items, reply.dims, owner, snapshot, reply.outputVersions, reply.extracted);
     }, () => {
       if (!current(owner)) return;
       retryTimer = setTimeout(() => { retryTimer = null; queueFlush(); }, Math.min(1000 * 2 ** failures++, 30000));
@@ -171,13 +188,15 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
   async function accept(reply, owner, snapshot = capture()) {
     if (!current(owner)) return;
     if (!reply.changed) { await refreshNodes(owner); return; }
-    if (await publish(reply.items, reply.dims, owner, snapshot) === false) return;
+    if (await publish(reply.items, reply.dims, owner, snapshot, reply.outputVersions, reply.extracted) === false) return;
     version = reply.v;
+    setVersion(version);
+    if (reply.reset) show(displayed, { refresh: true });
   }
 
   // Bounded, yielding publication of {name: meta} / {name: dims}; false when
   // retired before completion.
-  async function publish(itemsByName = {}, dimsByName = {}, owner, snapshot) {
+  async function publish(itemsByName = {}, dimsByName = {}, owner, snapshot, outputVersions, extracted) {
     const unique = [...new Set([...Object.keys(itemsByName ?? {}), ...Object.keys(dimsByName ?? {})])];
     if (!unique.length || !current(owner)) return current(owner);
     // Foreground identities publish first, in the foreground lane.
@@ -194,7 +213,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
             let count = 0;
             do {
               const name = names[position++];
-              if (apply(name, itemsByName?.[name], dimsByName?.[name], owner, snapshot)) nodesDirty.set(name, ++nodeRevision);
+              if (apply(name, itemsByName?.[name], dimsByName?.[name], owner, snapshot, outputVersions?.[name], extracted?.[name])) nodesDirty.set(name, ++nodeRevision);
               const item = demand.get(name);
               if (item && (item.interest === "full" ? itemsByName?.[name] !== undefined : !!dimsByName?.[name])) item.delivered = true;
               count++;
@@ -216,18 +235,24 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
   // identity was listed. Verify absence once through the direct record too.
   // A changed content identity or an entry no longer shown
   // retires its flight: a late reply cannot apply and its retry is cancelled.
-  function show(entries) {
+  function show(entries, { refresh = false } = {}) {
     const owner = context;
     if (!current(owner)) return;
+    displayed = entries.filter(Boolean);
     const wanted = new Map();
-    for (const image of entries) if (image && needsEntry(image)) wanted.set(image.id, image);
+    for (const image of displayed) {
+      if (refresh || shown.get(image.id)?.refresh || needsEntry(image)) wanted.set(image.id, image);
+    }
     for (const [id, item] of shown) {
       const image = wanted.get(id);
-      if (!image || (image.hash ?? "") !== item.identity || image.recordRevision !== item.recordRevision) { clearTimeout(item.timer); shown.delete(id); }
+      if (refresh || !image || (image.hash ?? "") !== item.identity || image.recordRevision !== item.recordRevision) {
+        clearTimeout(item.timer); shown.delete(id);
+      }
     }
     for (const [id, image] of wanted) {
       if (shown.has(id)) continue;
-      const item = { id, name: image.filename, identity: image.hash ?? "", recordRevision: image.recordRevision, attempt: 0, task: null, timer: null, settled: false };
+      const item = { id, name: image.filename, identity: image.hash ?? "", recordRevision: image.recordRevision,
+        refresh, attempt: 0, task: null, timer: null, settled: false };
       shown.set(id, item);
       readShown(item, owner);
     }
@@ -246,8 +271,9 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
       // One identity-fenced application; a refused record (the listing knows
       // different content) settles this identity until the listing moves on.
       let outcome = false;
-      batch(() => { outcome = adopt(item.name, record, owner, item.identity, item.recordRevision); });
+      batch(() => { outcome = adopt(item.name, record, owner, item.identity, item.recordRevision, item.refresh); });
       item.settled = true;
+      item.refresh = false;
       if (outcome === "graph") { nodesDirty.set(item.name, ++nodeRevision); await refreshNodes(owner); }
     }, () => { item.task = null; retryShown(item, owner); });
   }

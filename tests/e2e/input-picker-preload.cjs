@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors, sleep } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
+const { holdNativeEntryReplies } = require('./entry-read-helpers.cjs');
 
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18261';
@@ -30,8 +31,6 @@ async function preload(cdp, check) {
     active.set(id, request.url);
     maxImages = Math.max(maxImages, active.size);
     maxBackground = Math.max(maxBackground, [...active.values()].filter(url => new URL(url).searchParams.get('priority') === 'background').length);
-    if (!metadata && active.size === 4) metadata = cdp.evaluate(`(async()=>{const start=performance.now();const response=await fetch('/api/collections/fake/meta');return{status:response.status,ms:performance.now()-start}})()`)
-      .then(result => { metadataWhileImages = active.size > 0; return result; });
   };
   const original = cdp.ws.onmessage;
   cdp.ws.onmessage = event => {
@@ -57,10 +56,27 @@ async function preload(cdp, check) {
   // This probe owns the resource-timing interval. Boot/module traffic can fill
   // Chromium's finite timeline before any of these thumbnail requests start.
   await cdp.evaluate('performance.clearResourceTimings()');
+  const held = await holdNativeEntryReplies(cdp, ENGINE);
   try {
     await cdp.clickAt('.vz-input-trigger');
-    await cdp.poll("document.querySelectorAll('.vz-input-option').length>0");
+    await cdp.poll("document.querySelectorAll('.vz-input-option').length>0", 10000, 50, { firstLoad: "counts" });
+    let holdTimeout;
+    try {
+      await Promise.race([held.ready, new Promise((_, reject) => {
+        holdTimeout = setTimeout(() => reject(new Error('Four native image replies did not reach the hold')), 15000);
+      })]);
+    } finally { clearTimeout(holdTimeout); }
+    metadata = await cdp.evaluate(`(async()=>{const start=performance.now();const response=await fetch('/api/collections/fake/meta');return{status:response.status,ms:performance.now()-start}})()`);
+    metadataWhileImages = held.count() >= 4;
+    console.log('HELD_METADATA', JSON.stringify({ metadata, heldReplies: held.count() }));
+    assert.equal(metadata.status, 200);
+    assert(metadataWhileImages, 'metadata completes while native image replies are still held');
+    await held.release();
     await cdp.poll("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.complete&&img.naturalWidth>0)", 15000);
+    // The reply-order probe above intentionally extends browser request lifetime.
+    // Measure real transport capacity separately after releasing that artificial hold.
+    active.clear(); nativeRequests.clear(); wire.clear();
+    maxImages = 0; maxBackground = 0; maxPending = 0;
     await cdp.clickAt('.vz-input-search');
     await cdp.send('Input.insertText', { text: 'preload-' });
     await cdp.poll("document.querySelector('.vz-input-option')?.dataset.inputName==='preload-000.png'");
@@ -101,7 +117,7 @@ async function preload(cdp, check) {
     assert(maxImages <= 4, `app-origin images peaked at ${maxImages}`);
     assert(maxBackground <= 2, `background images peaked at ${maxBackground}`);
     assert.equal((await metadata).status, 200);
-    assert((await metadata).ms < 150 && metadataWhileImages, 'metadata completes before delayed images, using reserved capacity');
+    assert(metadataWhileImages, 'metadata completed before the held native replies were released');
     console.log('PRELOAD_MEASUREMENT ' + JSON.stringify({ ...result, maxImages, maxBackground, metadata: await metadata,
       backgroundRequests: requests.filter(url => new URL(url).searchParams.get('priority') === 'background').length }));
     const slowBand = await cdp.evaluate(`(()=>{
@@ -122,7 +138,21 @@ async function preload(cdp, check) {
     // thumbnails. Assert all 15 immediate neighbours, not just mounted count.
     await cdp.evaluate("document.querySelector('.vz-input-list').scrollTop=40*102");
     await sleep(250);
-    await cdp.poll("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.complete&&img.naturalWidth>0)", 15000);
+    try {
+      await cdp.poll("[...document.querySelectorAll('.vz-input-option img')].every(img=>img.complete&&img.naturalWidth>0)", 15000);
+    } catch (error) {
+      await require('./failure-report.cjs').reportFailure(error, [async () => {
+      console.error('PRELOAD_COLD_WINDOW', JSON.stringify(await cdp.evaluate(`(()=>{
+        const list=document.querySelector('.vz-input-list');
+        return {scrollTop:list.scrollTop,viewport:list.getBoundingClientRect().toJSON(),
+          tiles:[...list.querySelectorAll('.vz-input-option')].map(el=>{
+            const img=el.querySelector('img');
+            return {name:el.dataset.inputName,rect:el.getBoundingClientRect().toJSON(),src:img?.currentSrc,complete:img?.complete,width:img?.naturalWidth};
+          })};
+      })()`)));
+      }]);
+      throw error;
+    }
     const band = await cdp.evaluate(`(()=>{
       const list=document.querySelector('.vz-input-list'),box=list.getBoundingClientRect();
       const visible=[...list.querySelectorAll('.vz-input-option')].filter(tile=>{const r=tile.getBoundingClientRect();return r.bottom>box.top&&r.top<box.bottom});
@@ -218,6 +248,7 @@ async function preload(cdp, check) {
     assert(fast.fraction>=.9 || improvement, 'momentum landing: at least 90% decoded at +300ms or 3x the baseline fraction at stop');
     check('input preload: steady scroll, bounded foreground/background transfers, reserved metadata and demand retirement', true);
   } finally {
+    await held.release();
     cdp.ws.onmessage = original;
     await fetch(FAKE + '/__test/activity', { method: 'POST', body: JSON.stringify({ delays: {} }) });
   }

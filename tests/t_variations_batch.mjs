@@ -1,4 +1,5 @@
 import { assert, assertEquals } from "jsr:@std/assert";
+import { preparedRun } from "./helpers/variation-history-stream.mjs";
 import { makeVariationEditor } from "../client-solid/features/variations/editor.js";
 import { editorRig } from "./helpers/variation-editor.mjs";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
@@ -46,7 +47,7 @@ Deno.test("batch membership: Run freezes surviving targets, retains relative bas
 Deno.test("batch membership: history capture uses surviving subset and explicit bulk basis even at one", async () => {
   const r = rig(); r.enable(); r.editor.removeTarget("fake:0.png"); r.editor.removeTarget("fake:1.png");
   let captured;
-  const client = makeHistoryClient({ api: { historyBegin: body => { captured = body; }, historyPrepare: () => ({}) } });
+  const client = makeHistoryClient({ api: { historyBegin: body => { captured = body; }, historyPrepare: id => preparedRun(id, captured.targets.length, 1) } });
   await client.capture({ runId: crypto.randomUUID(), cohortMode: "bulk", targets: r.editor.targets(), snapshot: { numeric: {}, images: {}, enums: {}, texts: {}, candidates: {}, naming: {} } }, new Map(), () => {});
   assertEquals(captured.cohortMode, "bulk"); assertEquals(captured.targets.map(t => t.id), ["fake:2.png"]);
   await client.dispose(); r.editor.dispose();

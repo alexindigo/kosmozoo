@@ -86,18 +86,29 @@ Deno.test("store: judgment defaults stored absent, entry prunes when empty", asy
 
 // --- API surface ---------------------------------------------------------
 
-Deno.test("api: /api/collections probes online status; unknown routes 404", async () => {
+Deno.test("api: /api/collections reads cold state without a probe; unknown routes 404", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kz-api-"));
   const rig = await mkStateRig("core", { dir });
   const { settings, store } = rig;
-  const router = makeRouter(sourceContext({ hosts: { local: "127.0.0.1:1" }, store, settings, plugins: null }));
-  const res = await router.handle(new Request("http://x/api/collections"));
-  assertEquals(res.status, 200);
-  const body = await res.json();
-  assertEquals(body.local.online, false); // nothing on port 1
-  const nf = await router.handle(new Request("http://x/api/nope"));
-  assertEquals(nf.status, 404);
-  await rm(dir, { recursive: true });
+  const ctx = sourceContext({ hosts: { local: "127.0.0.1:1" }, store, settings, plugins: null });
+  const router = makeRouter(ctx);
+  const fetch = globalThis.fetch, probes = [];
+  globalThis.fetch = url => { probes.push(String(url)); return Promise.resolve(Response.json({})); };
+  try {
+    const res = await router.handle(new Request("http://x/api/collections"));
+    assertEquals(res.status, 200);
+    const { local } = await res.json();
+    assertEquals([local.online, local.capabilities, local.stale], [null, null, false]);
+    assertEquals(probes, []);
+    const nf = await router.handle(new Request("http://x/api/nope"));
+    assertEquals(nf.status, 404);
+  } finally {
+    globalThis.fetch = fetch;
+    ctx.sourceActivity.stop();
+    await ctx.jobs.stop();
+    await ctx.inventory.stop();
+    await rig.close();
+  }
 });
 
 Deno.test("api: settings namespace round-trip via HTTP", async () => {

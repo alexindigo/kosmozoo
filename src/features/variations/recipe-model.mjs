@@ -1,11 +1,27 @@
 // Environment-pure raw recipe declarations and resource identity. Mutable owners
 // stay in the dialog; native Files remain opaque identities at this boundary.
-import { resourceReference, resourceReferenceValue, resourceReferenceProblem, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
+import { parameterContract, parameterCurrent, resourceReference, resourceReferenceValue, resourceReferenceProblem, parseExactJson, stringifyExactJson } from "../../parameters.mjs";
 import { templateLabels } from "./shared.mjs";
 import { isEntryLeaf } from "../../entry-path.mjs";
 import { validOrigin, sameOrigin } from "../../source-origin.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
 const recipeError = (detail, path) => problemError(variationProblem("recipe-internal", { phase: "compile", path, detail }));
+
+export function choiceValues(parameter) {
+  const values = parameterContract(parameter).choices?.values;
+  return values?.length ? values : parameter.values?.length ? parameter.values : values ?? null;
+}
+
+export function editorDomain(parameter) {
+  if (parameter.kind === "image") return "images";
+  const value = parameterCurrent(parameter), options = choiceValues(parameter);
+  if (parameter.valueKind !== "connection" && options?.length) {
+    return options.every(value => typeof value === "string") && typeof value === "string" ? "enums" : "candidates";
+  }
+  if (typeof value === "number" || typeof value === "bigint") return "numeric";
+  if (typeof value === "string") return "texts";
+  return "candidates";
+}
 
 const nativeFile = value => typeof File !== "undefined" && value instanceof File;
 export function snapshotDraft(value) {
@@ -77,11 +93,17 @@ export const RECIPE_FIELDS = Object.freeze({
   candidates: Object.freeze({ enabled: field("boolean", "imageSelections", "enabled"), candidates: field("strings", "imageParams") }),
   texts: Object.freeze({ enabled: field("boolean", "imageSelections", "enabled"), text: field("string", "imageParams"), tpl: field("templates", "imageParams") }),
   naming: Object.freeze({ prefix: field("string", "naming"), suffix: field("string", "naming") }),
+  seed: Object.freeze({ mode: field("seed-mode", "seedMode") }),
 });
+export const SEED_MODES = Object.freeze({ keep: "Keep", "per-run": "Per run", "per-job": "Per job" });
+export const recipeSeedMode = snapshot => snapshot.seed?.root?.values.mode ?? "keep";
+export const hasSeedOverride = (snapshot, catalogue) => (catalogue.seedParameters ?? []).some(carrier =>
+  carrier.overrides.some(id => ["numeric", "images", "enums", "texts", "candidates"].some(domain => snapshot[domain]?.[id]?.values.enabled)));
 export const validRecipeValue = (type, value) => {
   if (["boolean", "string"].includes(type)) return typeof value === type;
   if (type === "number") return Number.isFinite(value);
   if (type === "numeric-mode") return value === "range" || value === "value";
+  if (type === "seed-mode") return typeof value === "string" && Object.hasOwn(SEED_MODES, value);
   if (type === "image-set") return validImageSet(value);
   if (type === "strings") return Array.isArray(value) && value.every(item => typeof item === "string");
   if (type === "templates") return value && typeof value === "object" && !Array.isArray(value) && Object.values(value).every(item => typeof item === "string");
@@ -113,7 +135,7 @@ export function recipeDispositions(snapshot, bindings) {
           const binding = active.get(key(path));
           active.delete(key(path));
           const numericActive = domain !== "numeric" || name === "mode" || (entry.values.mode === "value" ? name === "value" : name !== "value");
-          const required = domain === "naming" || name === "enabled" || entry.values.enabled && numericActive &&
+          const required = domain === "naming" || domain === "seed" || name === "enabled" || entry.values.enabled && numericActive &&
             (name !== "tpl" || path.length === 4 && templateLabels(entry.values.text).includes(path[3]));
           if (!binding && required) throw recipeError(`Unclassified active recipe value: ${key(path)}`, key(path));
           output.push({ path, disposition: binding ? "active" : "retained", ...(binding ? { operation: `${binding.channel}:${binding.id}` } : {}) });

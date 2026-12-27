@@ -40,7 +40,18 @@ function dataTree(value, seen = new Set(), path = "recipe") {
   }
   seen.delete(value);
 }
-export function encodeHistoryRecipe(snapshot, runId) {
+
+export function compactHistoryMetadata(domain, metadata) {
+  const compact = cloneJsonValue(metadata);
+  if (compact && typeof compact === "object" && (domain === "images" || Array.isArray(compact.files))) {
+    delete compact.files;
+    delete compact.schema?.options;
+    delete compact.contract?.choices?.values;
+  }
+  return compact;
+}
+
+export function encodeHistoryRecipe(snapshot, runId, referenceOrigin = null) {
   if (!historyId(runId)) throw problemError(variationProblem("history-id", { runId, operation: "encode" }));
   dataTree(snapshot);
   ownRecord(snapshot, Object.keys(RECIPE_FIELDS));
@@ -51,9 +62,10 @@ export function encodeHistoryRecipe(snapshot, runId) {
       ownRecord(item, ["kind", "name", "file", "path", "value", "runId", "resourceId", "hash", "sourceKind", "root", "leaseId", "source", "origin", "service", "photo", "url"]);
       if (item.kind === "target") return { kind: "target" };
       const id = `image-${resources.length}`, reference = item.kind === "input" ? resourceReference(item.name) : item.kind === "reference" ? resourceReference(item.value) : null;
+      const origin = item.origin ?? referenceOrigin;
       const descriptor = { id, kind: item.kind, name: reference?.name ?? item.name,
          ...(reference ? { root: reference.root, value: item.kind === "input" ? item.name : item.value } : {}),
-         ...(reference && item.origin ? { source: item.source, origin: cloneJsonValue(item.origin) } : {}),
+         ...(reference && origin ? { source: origin.source, origin: cloneJsonValue(origin) } : {}),
          ...(item.kind === "pexels" ? { service: item.service, photo: item.photo, url: item.url } : {}),
         ...(item.kind === "server-path" ? { path: item.path } : {}),
         ...(item.kind === "archive" ? { runId: item.runId, resourceId: item.resourceId, leaseId: item.leaseId ?? null, hash: item.hash ?? null, sourceKind: item.sourceKind } : {}) };
@@ -63,6 +75,7 @@ export function encodeHistoryRecipe(snapshot, runId) {
     });
   };
   const recipe = Object.fromEntries(Object.entries(RECIPE_FIELDS).map(([domain, fields]) => {
+    if (domain === "seed" && !Object.hasOwn(snapshot, domain)) return [domain, {}];
     const rows = ownRecord(snapshot[domain], null, domain);
     return [domain, Object.fromEntries(Object.entries(rows).map(([id, entry]) => {
       ownRecord(entry, ["metadata", "values", "baseline", "touched"], `${domain}.${id}`);
@@ -75,7 +88,7 @@ export function encodeHistoryRecipe(snapshot, runId) {
           return [name, definition.type === "image-set" ? imageSet(value, path) : cloneJsonValue(value)];
         }));
       };
-      return [id, { metadata: cloneJsonValue(entry.metadata), values: project(entry.values, "values"), baseline: project(entry.baseline, "baseline"), touched: cloneJsonValue(entry.touched) }];
+      return [id, { metadata: compactHistoryMetadata(domain, entry.metadata), values: project(entry.values, "values"), baseline: project(entry.baseline, "baseline"), touched: cloneJsonValue(entry.touched) }];
     }))];
   }));
   return { format: HISTORY_FORMAT, recipe: freezeRecipe(recipe), resources: freezeRecipe(resources), files };
@@ -86,6 +99,7 @@ export function decodeHistoryRecipe(document) {
   if (data.format !== HISTORY_FORMAT) throw invalid("format", `format ${HISTORY_FORMAT}`, `Unsupported variation history format ${data.format}`);
   ownRecord(data.recipe, Object.keys(RECIPE_FIELDS));
   for (const [domain, fields] of Object.entries(RECIPE_FIELDS)) {
+    if (domain === "seed" && !Object.hasOwn(data.recipe, domain)) continue; // Format 1 before Seed mode.
     for (const [id, entry] of Object.entries(ownRecord(data.recipe[domain], null, domain))) {
       ownRecord(entry, ["metadata", "values", "baseline", "touched"], `${domain}.${id}`);
       for (const section of ["values", "baseline"]) {
@@ -104,7 +118,10 @@ export function decodeHistoryRecipe(document) {
 // active contributors enter the patch, leaving dormant destination buffers alone.
 export function planHistoryOverlay(saved, destination, catalogues, cohortMode) {
   const source = decodeHistoryRecipe(saved), patch = [], warnings = [];
-  const active = Object.values(source).flatMap(rows => Object.values(rows)).filter(entry => entry.values.enabled).length + ["prefix", "suffix"].filter(key => !sameDraft(source.naming.root.values[key], source.naming.root.baseline[key])).length;
+  const seed = source.seed?.root;
+  const restoreSeed = seed && destination.seed?.root && !sameDraft(seed.values.mode, seed.baseline.mode);
+  if (restoreSeed) patch.push({ domain: "seed", id: "root", name: "mode", value: seed.values.mode });
+  const active = Number(!!restoreSeed) + Object.values(source).flatMap(rows => Object.values(rows)).filter(entry => entry.values.enabled).length + ["prefix", "suffix"].filter(key => !sameDraft(source.naming.root.values[key], source.naming.root.baseline[key])).length;
   const parameters = catalogues.map(c => new Map((c.parameters ?? catalogueParams(c)).map(p => [p.id, p])));
   for (const [domain, rows] of Object.entries(source)) for (const [id, entry] of Object.entries(rows)) {
     if (domain === "naming" || !entry.values.enabled) continue;

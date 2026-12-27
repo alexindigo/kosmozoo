@@ -10,7 +10,7 @@ module.exports = async ({ cdp, check }) => {
       host.style.cssText='position:fixed;inset:0 auto auto 0;margin:0;padding:0;border:0;width:100px;height:40px';
       host.innerHTML='<div class="vz-input-list" style="position:relative;width:100px;height:40px;overflow:hidden"><div class="vz-input-window" style="position:relative;height:400px;width:100px"></div></div>';
       const window=host.querySelector('.vz-input-window');
-      for(let i=0;i<17;i++){
+      for(let i=0;i<20;i++){
         const row=document.createElement('div');row.className='vz-input-row';
         row.style.cssText='position:absolute;top:0;left:0;width:100px;height:20px;transform:translateY('+i*20+'px)';
         const button=document.createElement('button');button.className='vz-input-option';button.dataset.inputName='fixture-'+i;

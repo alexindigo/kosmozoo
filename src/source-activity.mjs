@@ -1,6 +1,7 @@
 // One committed registry and cached source projection, independent of browser count.
 import { isFolderHost } from "./backings/index.mjs";
 import { sourceAttributes } from "./collections.mjs";
+import { SourceRegistry } from "./source-registry.mjs";
 
 export const SOURCE_STREAM_CHUNK_BYTES = 16 * 1024;
 // Demand-only delivery keeps the JS byte queue empty, stricter than the64KiB cap.
@@ -16,13 +17,19 @@ export class SourceActivity {
   #stopped = false;
   #finalSnapshot = null;
   #arrivalWires = new WeakMap();
+  #registry;
   constructor({ store, hosts, inventory, jobs, arrivals = store.arrivals, onMembership = () => {}, epoch = crypto.randomUUID(),
+    registry,
     setHeartbeat = setInterval, clearHeartbeat = clearInterval, report = error => console.error("Source stream delivery failed:", error) }) {
     Object.assign(this, { store, hosts, inventory, jobs, arrivals, onMembership, epoch, setHeartbeat, clearHeartbeat, report });
     this.revision = 0;
     // Explicitly injected host maps are valid fixtures, even with an empty Store.
     for (const [id, address] of Object.entries(hosts)) this.#rows.set(id,
       { pinned: 0, auto_refresh: 0, ...store.collectionGet(id), id, address, kind: isFolderHost(address) ? "folder" : "comfy" });
+    if (registry) {
+      this.#registry = new SourceRegistry({ ...registry, publish: () => this.#publish() });
+      for (const id of this.#rows.keys()) this.#registry.reconcile(id, inventory.capture(id));
+    }
     this.#unsubscribeStore = store.subscribeCollections(event => this.#committed(event));
     this.#unsubscribeJobs = jobs.subscribe(() => this.#publish());
     this.#unsubscribeArrivals = arrivals.subscribe(() => this.#publish());
@@ -43,6 +50,7 @@ export class SourceActivity {
     }
     // This synchronous boundary cannot coalesce away a remove/re-add lifetime.
     this.inventory.reconcile();
+    if (this.#registry?.reconcile(id, row ? this.inventory.capture(id) : null)) this.refresh(id);
     this.jobs.reconcile();
     this.onMembership();
     this.#publish();
@@ -57,7 +65,8 @@ export class SourceActivity {
     if (items && arrivals) this.#arrivalWires.set(arrivals, this.arrivals.wire(id));
     return { address: row.address, kind: row.kind, incarnation, ...sourceAttributes(row),
       sourceVersion: { epoch: this.epoch, incarnation, attributesRevision: this.store.collectionRevision(id) },
-      activity: this.jobs.snapshot(id), arrivals };
+      activity: this.jobs.snapshot(id), arrivals,
+      ...(this.#registry?.state(id) ?? { online: null, capabilities: null, stale: false }) };
   }
 
   snapshot(items = false) {
@@ -66,8 +75,16 @@ export class SourceActivity {
       sources: Object.fromEntries([...this.#rows.keys()].map(id => [id, this.source(id, items)])) };
   }
 
+  readCollections() {
+    const snapshot = this.snapshot();
+    this.#registry?.revalidate();
+    return snapshot.sources;
+  }
+
   cursor() { return { epoch: this.epoch, revision: this.revision }; }
   acceptingChanges() { return !this.#stopped; }
+  refresh(id) { this.#registry?.refresh(id); }
+  policyChanged() { this.#registry?.policyChanged(); }
 
   #publish() {
     if (this.#stopped) return;
@@ -148,6 +165,7 @@ export class SourceActivity {
     if (this.#stopped) return;
     this.#finalSnapshot = this.snapshot();
     this.#stopped = true;
+    this.#registry?.stop();
     this.#unsubscribeStore(); this.#unsubscribeJobs(); this.#unsubscribeArrivals();
     for (const subscriber of [...this.#subscribers]) subscriber.retire(true);
   }

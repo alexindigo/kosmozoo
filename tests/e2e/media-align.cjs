@@ -68,7 +68,9 @@ const out = workPath('artifacts', process.env.ALIGN_EVIDENCE || 'media-align');
     assert.deepEqual(errors, [], 'no page errors');
     assert.deepEqual(failures, [], 'media alignment contract');
   } catch (e) {
+    await require('./failure-report.cjs').reportFailure(e, [async () => {
     console.error('diagnostic', await page.evaluate(`(async()=>({current:${KZ}.state.current(),workspace:document.querySelector('#workspace')?.innerHTML,cards:[...document.querySelectorAll('.card')].map(c=>({name:c.dataset.name,classes:c.className,media:c.querySelector('.media-box')?.className}))}))()`));
+    }]);
     throw e;
   } finally { await page.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

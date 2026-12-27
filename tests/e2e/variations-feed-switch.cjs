@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { canonicalEntryUrl, recordEntryRead, assertExactEntryReads, waitForEntryReads } = require('./entry-read-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, OTHER = process.env.E2E_FAKE2;
 const E = process.env.E2E_EVIDENCE, KZ = `(await import('/store/instance.js')).appStore`;
 const NAME = 'feeds-same.png', TARGET = 'feeds-target.png';
@@ -14,6 +15,12 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   assert(ENGINE && FAKE && OTHER && E, 'Explicit owned stack and evidence required');
   const page = await CDP.launch(9396, { windowSize: '1400,1000' });
   const errors = await collectPageErrors(page), requests = [];
+  const entryReads = new Map();
+  let entryPhase;
+  const record = event => {
+    const { method, params } = JSON.parse(event.data);
+    recordEntryRead(entryReads, method, params, entryPhase);
+  };
   page.ws.addEventListener('message', event => { const message = JSON.parse(event.data); if (message.method === 'Network.requestWillBeSent') requests.push({ ...message.params.request, resourceType: message.params.type }); });
   await page.send('Network.enable');
   const evaluate = text => page.evaluate(`(async()=>(${text}))()`);
@@ -37,12 +44,13 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     await page.keyTrusted(name, { vk });
     await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
   };
-  const browserByteReads = start => requests.slice(start).filter(row => {
-    const url = new URL(row.url);
-    // Native Image requests are the unchanged display/lookahead lane, not
-    // browser acquisition of a File for the selected reference.
-    return ['Fetch', 'XHR'].includes(row.resourceType) && /\/entries\/.*\/bytes$/.test(url.pathname) && !url.searchParams.has('intent');
-  });
+  const expectSelectionRead = async (src, phase) => {
+    entryReads.clear();
+    entryPhase = phase;
+    const url = canonicalEntryUrl(src), response = await fetch(url, { method: 'HEAD' });
+    assert.equal(response.status, 200);
+    return [{ phase, url, bytes: Number(response.headers.get('content-length')), caller: 'readBurnItem' }];
+  };
   const archivedImage = async name => {
     const listing = await (await fetch(ENGINE + '/api/features/variations/history')).json();
     const saved = listing.items[0];
@@ -67,18 +75,18 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   const geometryProbe = `(()=>{
     const popup=document.querySelector('.vz-input-popover'),foot=popup.querySelector('.vz-input-summary'),count=foot.querySelector('[role=status]'),group=foot.querySelector('.tabs');
     const source=popup.querySelector('.vz-input-tabs .tabs-tab'),button=group.querySelector('.tabs-tab');
-    const a=count.getBoundingClientRect(),b=group.getBoundingClientRect(),s=getComputedStyle(source),t=getComputedStyle(button),f=foot.getBoundingClientRect(),p=getComputedStyle(popup);
-    const chrome=['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth'].reduce((sum,k)=>sum+parseFloat(p[k]),0);
-    const floor=a.width+b.width+parseFloat(getComputedStyle(foot).columnGap)+chrome;
+    const a=count.getBoundingClientRect(),b=group.getBoundingClientRect(),s=getComputedStyle(source),t=getComputedStyle(button),f=foot.getBoundingClientRect(),p=popup.getBoundingClientRect();
+    const box=el=>{const {x,y,width,height}=el.getBoundingClientRect();return [x,y,width,height]};
     return{center:Math.abs((a.top+a.bottom-b.top-b.bottom)/2),overlap:a.right>b.left,
-      contained:foot.scrollWidth<=foot.clientWidth+1||getComputedStyle(foot).overflowX==='auto',
-      popupWidth:popup.getBoundingClientRect().width,floor,minimum:Math.min(floor,innerWidth-8),
-      height:[source.offsetHeight,button.offsetHeight],tokens:['paddingTop','paddingBottom','paddingLeft','paddingRight','borderWidth','borderRadius','fontSize','lineHeight'].map(k=>[s[k],t[k]]),width:f.width};
+      contained:p.left>=0&&p.right<=innerWidth+1&&p.top>=0&&p.bottom<=innerHeight+1&&a.width>0&&a.left>=f.left&&b.right<=f.right+1,
+      hits:[...group.querySelectorAll('[role=tab]')].map(tab=>{const r=tab.getBoundingClientRect();return document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2)?.closest('[role=tab]')===tab}),
+      slots:[popup,foot,count,group,foot.querySelector('.vz-input-status')].map(box),
+      height:[source.offsetHeight,button.offsetHeight],tokens:['paddingTop','paddingBottom','paddingLeft','paddingRight','borderWidth','borderRadius','fontSize','lineHeight'].map(k=>[s[k],t[k]])};
   })()`;
   const checkGeometry = async () => {
-    await page.poll(`(()=>{const data=${geometryProbe};return data.popupWidth+1>=data.minimum})()`);
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
     const data=await evaluate(geometryProbe); assert(data.center < 1); assert(!data.overlap); assert(data.contained);
-    assert(data.popupWidth+1>=data.minimum); assert.equal(data.height[0],data.height[1]);
+    assert.deepEqual(data.hits,[true,true]); assert.equal(data.height[0],data.height[1]);
     for(const [a,b] of data.tokens)assert.equal(a,b); return data;
   };
   try {
@@ -132,30 +140,37 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     assert.equal(await evaluate(`document.querySelector('.vz-input-search').value`), 'feeds-');
     assert(await evaluate(`location.href===window.feedBefore.url&&${KZ}.state.host()===window.feedBefore.host&&${KZ}.state.currentEntry()?.id===window.feedBefore.current`));
     assert.equal(await settledCount(page), countBefore, 'feed switching keeps the settled count');
-    const sameSelectionStart = requests.length;
+    const sameReads = await expectSelectionRead(output.src, 'same-source output');
+    page.ws.addEventListener('message', record);
     await page.clickAt(option(NAME));
     await settledCount(page, undefined, { and: `document.querySelectorAll('.vz-image-tile').length===2` });
-    assert.deepEqual(browserByteReads(sameSelectionStart), [], 'same-source selection captures a reference, not browser bytes');
+    await waitForEntryReads(entryReads, sameReads);
     await feed('input'); await waitName(NAME); assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option(NAME))}).getAttribute('aria-selected')`), 'true');
     await feed('output'); await waitName(NAME); assert.equal(await evaluate(`document.querySelector(${JSON.stringify(option(NAME))}).getAttribute('aria-selected')`), 'true');
-    // Narrow geometry uses the real intrinsic footer, plus presentation-only large-count probes.
-    const countText = await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent`);
+    // Narrow geometry retains the feed's hit targets; only the count may ellipsize.
+    const countSelector = '.vz-input-summary .vz-input-count';
+    const countText = await evaluate(`document.querySelector('${countSelector}').textContent`);
     await page.send('Emulation.setDeviceMetricsOverride', { width: 270, height: 1000, deviceScaleFactor: 1, mobile: false });
     await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().right<=innerWidth+1`);
     geometryResults.push({ viewport: 270, actualCount: true, ...await checkGeometry() });
-    for (const count of [1, 80, 999]) for (const width of [380, 270, 250, 210]) {
-      // Typography/allocation probe only: selection behavior is exercised separately.
-      await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent=${JSON.stringify(count + ' selected')}`);
+    for (const width of [380, 270, 250, 210]) {
       await page.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false });
       await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().right<=innerWidth+1`);
-      geometryResults.push({ count, viewport: width, ...await checkGeometry() });
-      if (count === 1 && width === 250) await shot('feeds-narrow');
+      const allocated = await checkGeometry();
+      for (const count of ['', '1 selected', '80 selected', '999 selected', `${'9'.repeat(40)} selected in listing; ${'9'.repeat(40)} in image set.`]) {
+        // Typography/allocation only; the real selection path is covered separately.
+        await evaluate(`document.querySelector('${countSelector}').textContent=${JSON.stringify(count)}`);
+        const data = await checkGeometry();
+        assert.deepEqual(data.slots, allocated.slots, `count text must not allocate layout at ${width}px`);
+        geometryResults.push({ count, viewport: width, ...data });
+      }
+      await evaluate(`document.querySelector('${countSelector}').textContent=${JSON.stringify(countText)}`);
+      if (width === 250) await shot('feeds-narrow');
     }
-    await evaluate(`document.querySelector('.vz-input-summary [role=status]').textContent=${JSON.stringify(countText)}`);
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 1000, deviceScaleFactor: 1, mobile: false });
     await page.poll(`document.querySelector('.vz-input-popover').getBoundingClientRect().width>300`);
     const restoredGeometry = await checkGeometry();
-    assert.equal(restoredGeometry.popupWidth, geometryResults[0].popupWidth, 'intrinsic footer sizing does not retain a previous viewport allocation');
+    assert.equal(restoredGeometry.slots[0][2], geometryResults[0].slots[0][2], 'restored viewport does not retain a narrow allocation');
     geometryResults.push({ viewport: 1400, restored: true, ...restoredGeometry });
     // Discard suspension retains this exact root/search/DOM and resumes focus/caret.
     await page.clickAt('.vz-input-search'); await evaluate(`(()=>{const s=document.querySelector('.vz-input-search');s.setSelectionRange(2,4);return true})()`);
@@ -172,6 +187,8 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     assert.equal(requests.filter(row => row.method === 'POST' && /\/entries(?:\?|$)/.test(new URL(row.url).pathname)).length, 0);
     assert.equal(fs.readdirSync(E).filter(name => /^upload-\d+\.json$/.test(name)).length, 0, 'same-source output makes no backend upload');
     await page.poll(`!document.querySelector('.vz-panel')`, 8000);
+    fs.writeFileSync(E + '/same-source-entry-reads.json', JSON.stringify(assertExactEntryReads(entryReads, sameReads), null, 2));
+    page.ws.removeEventListener('message', record);
     // Foreign generated selection captures its root without reading bytes in the
     // browser. Run acquires, archives and uploads that reference in the engine.
     await invoke('variations.open', { id: 'fake:' + TARGET }); await addParameter(page, '11.image'); await removeRecordedImage(page, '11.image');
@@ -180,10 +197,11 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     const foreignSrc = await evaluate(`document.querySelector(${JSON.stringify(option('feeds-foreign.png') + ' img')}).src`);
     const expected = hash(Buffer.from(await (await fetch(OTHER + '/api/view?' + new URLSearchParams({ filename: 'feeds-foreign.png', type: 'output' }))).arrayBuffer()));
     assert.equal(new URL(foreignSrc).searchParams.get('kind') ?? 'output', 'output');
-    const foreignSelectionStart = requests.length;
+    const foreignReads = await expectSelectionRead(foreignSrc, 'foreign output');
+    page.ws.addEventListener('message', record);
     await page.clickAt(option('feeds-foreign.png'));
     await settledCount(page, '1', { and: `document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')` });
-    assert.deepEqual(browserByteReads(foreignSelectionStart), [], 'foreign selection captures a reference, not browser bytes');
+    await waitForEntryReads(entryReads, foreignReads);
     await feed('input');
     await settledCount(page, '1', { and: `document.querySelectorAll('.vz-image-tile').length===1&&!document.querySelector('.vz-image-check')` });
     fs.writeFileSync(E + '/foreign-before-run.json', JSON.stringify(await evaluate(`({summary:document.querySelector('.vz-right').textContent,images:[...document.querySelectorAll('.vz-image-tile')].map(el=>({name:el.dataset.imageName,kind:el.dataset.imageKind,text:el.textContent}))})`), null, 2));
@@ -191,7 +209,8 @@ const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
     await key('Escape', 27); await page.poll(`!document.querySelector('.vz-input-popover')`);
     await settledCount(page, undefined, { and: `!document.querySelector('.vz-run').disabled` }); await page.clickAt('.vz-run');
     jobs = await waitJobs(2);
-    assert.deepEqual(browserByteReads(foreignSelectionStart), [], 'Run acquires the reference in the engine, not the browser');
+    fs.writeFileSync(E + '/foreign-entry-reads.json', JSON.stringify(assertExactEntryReads(entryReads, foreignReads), null, 2));
+    page.ws.removeEventListener('message', record);
     const uploaded = jobs[1].prompt['11'].inputs.image;
     assert.equal(hash(Buffer.from(await (await fetch(FAKE + '/api/view?' + new URLSearchParams({ filename: uploaded.replace(/ \[input\]$/, ''), type: 'input' }))).arrayBuffer())), expected);
     assert.equal(fs.readdirSync(E).filter(name => /^upload-\d+\.json$/.test(name)).length, 1, 'foreign output materializes one actual backend upload');

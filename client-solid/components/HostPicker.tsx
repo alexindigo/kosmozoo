@@ -4,8 +4,7 @@
 // an add row. Data/actions come from the global store; this declares the DOM
 // and forwards intents.
 
-import { createSignal, createEffect, onCleanup } from "solid-js";
-import { For } from "solid-js";
+import { createSignal, createEffect, onCleanup, For, Show } from "solid-js";
 import { iconSvg } from "/js/icons.mjs";
 import { useAppStore } from "../store/app-store.js";
 import { useClickOutside } from "../lib/click-outside.js";
@@ -14,8 +13,18 @@ import { TextField } from "./TextField.js";
 import { FeedbackLink } from "./FeedbackLink.js";
 import { sourceNewContent } from "../lib/source-new-content.js";
 
+/** @param {{ online?: boolean | null, stale?: boolean } | undefined} host */
+function hostStatus(host) {
+  const offline = host?.online === false;
+  const unknown = host != null && host.online == null;
+  const stale = host?.stale === true;
+  const state = offline ? "Offline" : unknown ? "Unknown" : "";
+  return { classes: { off: offline, unknown, stale }, label: [state, stale && "Stale"].filter(Boolean).join(" / ") };
+}
+
 export function HostPicker() {
   const store = useAppStore();
+  const selectedStatus = () => hostStatus(store.state.hosts[store.state.host()]);
   let rootRef;
   const [name, setName] = createSignal("");
   const [addr, setAddr] = createSignal("");
@@ -29,7 +38,7 @@ export function HostPicker() {
 
   const submitAdd = async () => {
     const r = await store.handles.invoke("source.add", { name: name(), address: addr() });
-    if (r.ok) {
+    if (r.ok && !r.stale) {
       setName("");
       setAddr("");
     }
@@ -39,31 +48,33 @@ export function HostPicker() {
     <div id="hostPicker" ref={rootRef}>
       <button
         id="hostBtn"
-        title="choose host"
+        title={selectedStatus().label ? `Choose host (${selectedStatus().label})` : "Choose host"}
         aria-expanded={store.state.hostMenuOpen()} aria-controls="hostDrop"
         onClick={() => store.handles.invoke("source.menu.toggle")}
       >
-        <span class={"hdot" + (store.state.hosts[store.state.host()]?.online ? "" : " off")} />
+        <Show when={store.state.host()}><span class="hdot" classList={selectedStatus().classes} /></Show>
         <span>{store.state.host() ?? "no hosts"}</span>
-        <span class="chev">▾</span>
+        <span class="chev" aria-hidden="true" innerHTML={iconSvg("chevron-down", 14)} />
       </button>
       <div id="hostDrop" hidden={!store.state.hostMenuOpen()} ref={element => onCleanup(store.actions.feed.occluder(element))}>
         <div id="hostList">
           <For each={Object.keys(store.state.hosts)}>
             {(n) => {
               const h = () => store.state.hosts[n];
-              const label = () => `Select ${n}. ${sourceNewContent(store.state.sourceHasNew(n))}${h().address}${h().online ? "" : " (offline)"}`;
+              const status = () => hostStatus(h());
+              const label = () => `Select ${n}. ${sourceNewContent(store.state.sourceHasNew(n))}${h().address}${status().label ? ` (${status().label})` : ""}`;
               return (
                 <div
                   class="hostpick"
-                  classList={{ current: n === store.state.host(), off: !h().online, "has-new": store.state.sourceHasNew(n) }}
+                  classList={{ current: n === store.state.host(), ...status().classes, "has-new": store.state.sourceHasNew(n) }}
                   data-source={n}
                   title={label()} aria-label={label()}
                   onClick={() => store.handles.invoke("source.select", { id: n })}
                 >
-                  <span class={"hdot" + (h().online ? "" : " off")} />
+                  <span class="hdot" classList={status().classes} />
                   <span class="hname">{n}</span>
-                  <span class="haddr">{h().address + (h().online ? "" : " · offline")}</span>
+                  <span class="haddr">{h().address}</span>
+                  <Show when={status().label}><span class="hstatus">{status().label}</span></Show>
                   <IconButton chrome variant="pin" active={h().pinned} disabled={!!store.state.sourceSaving[n]}
                     title={`${h().pinned ? "Unpin" : "Pin"} source ${n}`} icon={iconSvg("pin", 14)}
                     onAction={() => store.handles.invoke("source.attributes", { id: n, toggle: "pinned" })} />

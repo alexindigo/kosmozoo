@@ -49,7 +49,7 @@ const known = 'Kosmozoo v0.4.0 (0123456)';
       };
     })()` });
     await page.goto(ENGINE + '/#fake#flux-basic.png');
-    await page.poll(`!!document.querySelector('#chrome h1') && window.__identityCalls===1`);
+    await page.poll(`!!document.querySelector('#chrome h1') && window.__identityCalls===1`, 10000, 50, { firstLoad: "counts" });
     await page.clickAt('#menuBtn');
     await page.poll(`!!document.querySelector('#menu')`);
     await checkIdentity('Kosmozoo', 'pending fallback via real Options button');
@@ -62,7 +62,7 @@ const known = 'Kosmozoo v0.4.0 (0123456)';
     await page.keyTrusted('Backspace', { vk: 8 });
     await page.clickAt('#menuBtn');
     // A pending identity must not hold inventory/settings boot hostage.
-    try { await page.poll(`!!document.querySelector('.card textarea.pos')`, 4000); }
+    try { await page.poll(`!!document.querySelector('.card textarea.pos')`, 4000, 50, { firstLoad: "counts" }); }
     catch { failures.push('pending identity blocked feed boot'); }
     await page.evaluate(`window.__identityMode='failed';window.__identityRelease()`);
     await page.poll(`!!document.querySelector('.card[data-name="flux-basic.png"] textarea.pos')`, 15000);

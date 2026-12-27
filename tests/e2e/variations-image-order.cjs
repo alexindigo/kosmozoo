@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { pickInput, openImageAdd, waitForSelectedPreviews } = require('./image-picker-helpers.cjs');
 const { freshRecipe } = require('./recipe-helpers.cjs');
-const { addParameter, removeRecordedImage } = require('./variation-add-helpers.cjs');
+const { addParameter, removeRecordedImage, releaseImageDrag } = require('./variation-add-helpers.cjs');
 
 module.exports = async ({ cdp, check, FAKE, KZ }) => {
   const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
@@ -82,6 +82,8 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     await cdp.poll("!!document.querySelector('.vz-image-dragging')");
     assert(await cdp.evaluate("[...document.querySelectorAll('.vz-image-tile')].every(el=>el.getAnimations().length===0)"));
     await cdp.mouse('mouseReleased',reducedTo.x,reducedTo.y,{buttons:0});
+    const reducedOrder = [moved[2], moved[0], moved[1], ...moved.slice(3)];
+    await cdp.poll(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName).join('|')===${JSON.stringify(reducedOrder.join('|'))}`);
     await cdp.send('Emulation.setEmulatedMedia',{features:[]});
     check('image grid: dragged tile lifts with shadow, other tiles FLIP for 150ms; reduced motion disables FLIP',true);
     // Touch uses the same Pointer Events path. Cancel must roll back its preview.
@@ -99,14 +101,16 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     await cdp.poll(`[...document.querySelectorAll('.vz-image-tile')].map(el=>el.dataset.imageName).join('|')!==${JSON.stringify(retained.join('|'))}`);
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled:false });
     check('image order: trusted touch drag commits, touch cancellation restores the recipe order',true);
-    // Long sheet: edge scrolling runs on animation frames, even if the pointer stops.
+    // The image grid owns its bounded scrolling surface. Edge scrolling runs on
+    // animation frames even if the pointer stops; the outer sheet need not move.
     await cdp.send('Emulation.setDeviceMetricsOverride',{width:600,height:600,deviceScaleFactor:1,mobile:false});
-    await cdp.evaluate("document.querySelector('.vz-sliders').scrollTop=0");
-    const from=await box(0),edge=await cdp.evaluate("(()=>{const r=document.querySelector('.vz-sliders').getBoundingClientRect();return{x:r.x+r.width/2,y:r.bottom-8}})()");
+    await cdp.evaluate("document.querySelector('.vz-image-picked').scrollTop=0");
+    assert(await cdp.evaluate("document.querySelector('.vz-image-picked').scrollHeight-document.querySelector('.vz-image-picked').clientHeight>50"), 'fixture has enough grid overflow to prove edge scrolling');
+    const from=await box(0),edge=await cdp.evaluate("(()=>{const r=document.querySelector('.vz-image-picked').getBoundingClientRect();return{x:r.x+r.width/2,y:r.bottom-8}})()");
     await cdp.mouse('mousePressed',from.x,from.y,{buttons:1});await cdp.mouse('mouseMoved',edge.x,edge.y,{buttons:1});
-    await cdp.poll("document.querySelector('.vz-sliders').scrollTop>50");
-    await cdp.mouse('mouseReleased',edge.x,edge.y,{buttons:0});
-    check('image order: dragging near the parameter-list edge auto-scrolls a long sheet',true);
+    await cdp.poll("document.querySelector('.vz-image-picked').scrollTop>50");
+    await releaseImageDrag(cdp, edge);
+    check('image order: dragging near the image-grid edge auto-scrolls its bounded surface',true);
     await cdp.send('Emulation.setDeviceMetricsOverride',{width:1600,height:1000,deviceScaleFactor:1,mobile:false});
     for(const key of ['Delete','Backspace']){
       const length=(await order()).length;await cdp.evaluate("document.querySelector('.vz-image-tile').focus()");
@@ -114,7 +118,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     }
     check('image grid: Delete and Backspace each remove the focused tile',true);
     const finalOrder = await order(), count=(await jobs()).length, result=await invoke('variations.run');
-    assert.equal(result.status,'submitted'); assert.equal(result.adopted,true);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, result); assert.equal(result.adopted,true);
     const submitted=(await jobs()).slice(count).map(job=>job.prompt['43'].inputs.image);
     assert.deepEqual(submitted,finalOrder.filter(name=>name!=='canny.png'));
     check('image order: actual captured fake enqueues follow the final dragged/deleted order exactly (unchanged current excluded)', true);

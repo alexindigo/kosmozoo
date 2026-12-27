@@ -9,20 +9,27 @@ import { makeVariationSession } from "./session.js";
 import { variationCommands } from "./commands.js";
 import { sourceOrigin, validOrigin, sameOrigin } from "/shared/source-origin.mjs";
 import { judgmentVisible } from "/js/image-visibility-model.mjs";
-import { createRoot, createSignal } from "solid-js";
+import { createRoot, createSignal, onCleanup } from "solid-js";
 import { makeHistoryClient } from "./history-client.js";
 import { HistoryPanel } from "./HistoryPanel.js";
 import { makePexelsServices } from "./pexels-services.js";
 import { rotateImageFile } from "./image-rotate.js";
 import { PexelsSettings } from "./PexelsSettings.js";
 import { problemText } from "/shared/features/variations/problems.mjs";
+import { makeByteCounts } from "./byte-counts.js";
 
 // Assembly injects modal services and registers owner-safe command definitions.
 export function install(store) {
   return createRoot(disposeRoot => {
   const [historyRevision, setHistoryRevision] = createSignal(0);
-   const report = problem => store.reportError(problemText(problem));
-   const history = makeHistoryClient({ api, changed: () => setHistoryRevision(n => n + 1), notifyProblem: report });
+  const report = problem => store.reportError(problemText(problem));
+  let clearCleanup;
+  const history = makeHistoryClient({ api, changed: () => setHistoryRevision(n => n + 1), notifyProblem: report,
+    notifyCleanup(problem) {
+      if (problem) clearCleanup = store.reportWarning(problemText(problem));
+      else { clearCleanup?.(); clearCleanup = undefined; }
+    } });
+  onCleanup(() => clearCleanup?.());
   const historyState = () => { historyRevision(); return history.state(); };
   const activate = () => history.activate();
   window.addEventListener("focus", activate); window.addEventListener("pageshow", activate);
@@ -31,6 +38,14 @@ export function install(store) {
   const pexelsState = () => { pexelsRevision(); return pexels.state(); };
    const broker = makeVariationSession({ read: () => store.state.variations, report,
     write: (opening) => store.setSt("variations", store.reconcile(opening)) });
+  function readByteCount(address, options) {
+    return store.surfaceControl(() => api.headBytes(address, options), options);
+  }
+  function createSessionByteCounts() {
+    const owner = makeByteCounts({ head: readByteCount });
+    onCleanup(owner.dispose);
+    return owner;
+  }
   const services = {
     // modal I/O — the feature's api.js owns the transport; the modal keeps
     // session-scoped results (probe params, file lists) in local signals
@@ -48,12 +63,14 @@ export function install(store) {
       // A foreign catalogue retains its own judgments, never a name/hash alias.
       const local = sameOrigin(origin, sourceOrigin(origin.source, store.state.hosts[origin.source]))
         ? store.state.entryFor({ remote: origin.source, image: record.name })?.entry : null;
-      const judgment = local?.filename === record.name && local.host === origin.source ? local.judgment : record.judgment;
-      return { judgment, visible: judgmentVisible(judgment, store.state.judgmentPrefs) };
+      const current = local?.filename === record.name && local.host === origin.source &&
+        (local.outputRevision ?? 0) >= (record.outputRevision ?? 0) ? local : record;
+      return { judgment: current.judgment, visible: judgmentVisible(current.judgment, store.state.judgmentPrefs), model: current === local ? local.meta?.model : record.model };
     },
     uploadInput(hostName, form, origin) { return api.uploadInput(hostName, form, origin); },
     inspectImage: api.inspectImage,
     inputThumbnail: api.inputThumbnail,
+    createSessionByteCounts,
     readInput: api.readInput,
     readPath: api.readPath,
     readArchive: api.readArchive,
@@ -98,11 +115,15 @@ export function install(store) {
         async execute({ id }) {
           const opening = broker.captureOpening();
           const record = await history.open(id);
-          let result;
-          try { result = await broker.openHistory(record, opening); }
-          catch (error) { try { await history.release(record); } catch { /* retained by history owner */ } throw error; }
-          if (result.status !== "applied") await history.release(record);
-          return result;
+          let transferred = false;
+          try {
+            const result = await broker.openHistory(record, opening);
+            transferred = result.status === "applied";
+            return result;
+          } finally {
+            // The history owner retains cleanup failures; they are not recall results.
+            if (!transferred) await history.release(record).catch(() => {});
+          }
         } }],
     ports: {
       services,

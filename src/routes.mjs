@@ -6,7 +6,8 @@
 // reassigns or guards it (E1).
 
 import { backingFor as defaultBackingFor, EXT_MIME, validEntryName } from "./backings/index.mjs";
-import { capabilities, normalizeAddress, validateCollection, validateAttributes, sourceAttributes } from "./collections.mjs";
+import { compareInventory } from "./backings/inventory.mjs";
+import { normalizeAddress, validateCollection, validateAttributes, sourceAttributes } from "./collections.mjs";
 import { sniffMime } from "./extractor.mjs";
 import { sourceOrigin, sameOrigin, expectedOrigin } from "./source-origin.mjs";
 import { waitFor } from "./lifetime.mjs";
@@ -111,20 +112,25 @@ export function makeRouter(ctx) {
     return null;
   };
 
-  const useAssetsPlus = () => ctx.settings.get("core.delete", "useAssetsPlus", true);
   const byteOriginError = (req, id) => {
     let expected;
     try { expected = expectedOrigin(req); } catch (error) { return Response.json({ error: error.message }, { status: 400 }); }
     if (expected && !sameOrigin(expected, sourceOrigin(id, ctx.sourceActivity.source(id)))) return Response.json({ error: "Source origin changed" }, { status: 412 });
     return null;
   };
+  const parseOutputRevision = url => {
+    const raw = url.searchParams.get("outputRevision");
+    if (raw === null) return 0; // legacy writers cannot authorize a remap
+    return /^(0|[1-9]\d*)$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+  };
 
   // One joined row (entry ⟕ content, judgment columns included) → the wire
   // shape. No further queries: the listing maps rows from ONE statement, and
   // a name with no row is a fresh entry (state 'seen').
-  const entryShape = (collection, name, size, row = null,
-    modified = ctx.inventory.peek?.(collection)?.items.find((item) => item.name === name)?.modified ?? null) => {
+  const entryShape = (name, row = null, observation = null, skinny = false) => {
     const r = row;
+    // Unverified source facts may not describe the old hash/feedback pair.
+    const matched = !r?.hash || !observation?.stamp || observation.stamp === r.stamp;
     let meta = null;
     if (r?.meta) { try { meta = JSON.parse(r.meta); } catch { /* corrupt */ } }
     let judgment = null;
@@ -138,43 +144,41 @@ export function makeRouter(ctx) {
     }
     return {
       name,
-      size: size ?? r?.bytes ?? null,
+      size: (matched ? observation?.size : null) ?? r?.bytes ?? null,
       hash: r?.hash ?? null,
+      outputRevision: r?.output_revision ?? 0,
       state: r?.state ?? "seen",
       meta,
+      ...(skinny ? { hasMeta: !!r?.has_meta } : {}),
       extracted: r?.hash != null,
       judgment,
       // dims: content (ingested) wins; the entry's own columns carry the
       // dims pass's head-read result before the hash exists
       width: r?.width ?? null,
       height: r?.height ?? null,
-      modified,
+      modified: matched ? observation?.modified ?? null : null,
     };
   };
+
+  function entryMetadataShape(id, name, record, generationTimeMs) {
+    const { hash, outputRevision, meta, width, height } = entryShape(name, record);
+    const extracted = ctx.ingest.metadataFresh(id, name);
+    // Failed re-extraction does not erase the entry's last stored fields.
+    return { name, hash, outputRevision, extracted, meta, width, height, generationTimeMs };
+  }
 
   // --- collections -----------------------------------------------------------
 
   add("GET", "/api/events", req => ctx.sourceActivity.open(req));
 
-  add("GET", "/api/collections", async () => {
-    const out = [];
-    // Capture identity and committed attributes before any asynchronous probe.
-    for (const [id, source] of Object.entries(ctx.sourceActivity.snapshot().sources)) {
-      const { address, kind, pinned, autoRefresh, incarnation, sourceVersion } = source;
-      const c = { address, kind };
-      const comfy = ctx.inventory.binding(address);
-      const online = await backingFor(address).probe(address);
-      out.push([id, {
-        address, kind, pinned, autoRefresh, incarnation, sourceVersion,
-        online,
-        capabilities: await capabilities(c, {
-          online,
-          useAssetsPlus: useAssetsPlus(),
-          comfy,
-        }),
-      }]);
-    }
-    return Response.json(Object.fromEntries(out));
+  add("GET", "/api/collections", () => Response.json(Object.fromEntries(
+    Object.entries(ctx.sourceActivity.readCollections()).map(([id, { activity: _activity, arrivals: _arrivals, ...source }]) => [id, source]),
+  )));
+
+  add("POST", "/api/collections/refresh", () => {
+    if (!ctx.sourceActivity.acceptingChanges()) return Response.json({ error: "sources are stopping" }, { status: 503 });
+    ctx.sourceActivity.refresh();
+    return Response.json({ accepted: true }, { status: 202 });
   });
 
   // Collections are user-managed at runtime (source-backed only in this plan).
@@ -209,7 +213,6 @@ export function makeRouter(ctx) {
       name,
       ...source,
       sourceCursor,
-      online: await backingFor(address).probe(address),
     });
   });
 
@@ -306,19 +309,25 @@ export function makeRouter(ctx) {
     // The rows below reflect every metadata write up to this version: a reader
     // that accepted this listing continues the delta stream from it.
     const metaVersion = ctx.store.metaVersion;
-    const rows = new Map(ctx.store.entriesForCollection(id).map((r) => [r.name, r]));
+    const skinny = url.searchParams.get("inventory") === "1";
+    const recorded = skinny ? ctx.store.entriesForListing(id) : ctx.store.entriesForCollection(id);
+    const rows = new Map(recorded.map((r) => [r.name, r]));
     const visible = list.filter((f) => {
       const r = rows.get(f.name);
       return !r || (r.state !== "gone" && r.hidden !== 1);
     });
-    const entries = visible.map((f) => entryShape(id, f.name, f.size, rows.get(f.name), f.modified));
+    const entries = visible.map((f) => entryShape(f.name, rows.get(f.name), f, skinny));
+    // Do not let the candidate's timestamp change the old bytes' feed rank.
+    const incompleteChronology = visible.some((f, i) => f.modified && !entries[i].modified);
+    if (incompleteChronology) entries.sort(compareInventory);
     if (catalogue) return Response.json({ files: images(entries), origin: catalogueOrigin, root: kind });
     const arrivals = ctx.store.arrivals.inventory(id);
     for (const entry of entries) entry.arrivalSeq = arrivals?.sequences[entry.name] ?? null;
     const items = url.searchParams.get('arrivals') === 'items-v1';
-    return Response.json(url.searchParams.get("inventory") === "1"
+    return Response.json(skinny
       ? { revision: inventory.revision, generation: inventory.generation, coverage: inventory.coverage, subfolders: inventory.subfolders,
-          folders: inventory.folders, unavailable: inventory.unavailable, skipped: inventory.skipped, chronology: inventory.chronology, metaVersion,
+          folders: inventory.folders, unavailable: inventory.unavailable, skipped: inventory.skipped,
+          chronology: incompleteChronology ? { ...inventory.chronology, complete: false } : inventory.chronology, metaVersion,
           ...(items ? { origin: sourceOrigin(id, ctx.sourceActivity.source(id)) } : {}),
           arrivals: arrivals ? { sequence: arrivals.sequence, latestVisibleSeq: arrivals.latestVisibleSeq,
             ...(items ? { revision: arrivals.revision, visibleRanges: arrivals.visibleRanges,
@@ -327,7 +336,8 @@ export function makeRouter(ctx) {
 
   add("GET", "/api/collections/<id>/entries/<name>", async (_req, { id, name }) => {
     if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
-    return Response.json(entryShape(id, name, null, ctx.store.entryJoined(id, name)));
+    const observation = ctx.inventory.lastAccepted?.(id)?.items.find(item => item.name === name);
+    return Response.json(entryShape(name, ctx.store.entryJoined(id, name), observation));
   });
 
   // Upload one image into a comfy collection's input dir (multipart field
@@ -377,8 +387,10 @@ export function makeRouter(ctx) {
       return Response.json({ error: "JSON body: {preview: true} or {names: [...]}" }, { status: 400 });
     }
     if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 ||
-      !(body.preview === true || Array.isArray(body.names) && body.names.every(name => validEntryName(address, name)))) {
-      return Response.json({ error: "Expected {preview: true} or {names: [valid entry names]}" }, { status: 400 });
+      !(body.preview === true || Array.isArray(body.names) && body.names.every(name => validEntryName(address, name)) ||
+        Array.isArray(body.targets) && body.targets.every(target => target && Object.keys(target).length === 2 &&
+          validEntryName(address, target.name) && Number.isSafeInteger(target.outputRevision) && target.outputRevision >= 0))) {
+      return Response.json({ error: "Expected {preview: true} or {targets: [{name, outputRevision}]}" }, { status: 400 });
     }
     const originError = byteOriginError(req, id);
     if (originError) return originError;
@@ -386,8 +398,15 @@ export function makeRouter(ctx) {
     return Response.json(result.body, { status: result.status });
   });
 
-  add("DELETE", "/api/collections/<id>/entries/<name>", async (_req, { id, name }) => {
-    const result = await deleteEntry(ctx, id, name);
+  add("DELETE", "/api/collections/<id>/entries/<name>", async (req, { id, name }, url) => {
+    if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
+    const originError = byteOriginError(req, id);
+    if (originError) return originError;
+    const expectedRevision = parseOutputRevision(url);
+    if (expectedRevision == null) return Response.json({ error: "Invalid output revision" }, { status: 400 });
+    const token = ctx.inventory?.capture?.(id);
+    const ownsSource = () => (!token || ctx.inventory.isCurrent(token)) && ctx.sourceActivity?.acceptingChanges?.() !== false;
+    const result = await deleteEntry(ctx, id, name, { expectedRevision, ownsSource });
     return Response.json(result.body, { status: result.status });
   });
 
@@ -462,22 +481,35 @@ export function makeRouter(ctx) {
       } finally { done.abort(); }
       if (token && !ctx.inventory.isCurrent(token)) return Response.json({ error: "Source incarnation changed" }, { status: 409 });
     }
-    const { name: entry, hash, extracted, meta, width, height } = entryShape(id, name, null, ctx.store.entryJoined(id, name), null);
+    const { hash, outputRevision } = entryShape(name, ctx.store.entryJoined(id, name));
     const generationTimeMs = await ctx.comfy?.(id)?.generationTime?.(name) ?? null;
     const finalOriginError = byteOriginError(req, id);
     if (finalOriginError) return finalOriginError;
     if (token && !ctx.inventory.isCurrent(token)) return Response.json({ error: "Source incarnation changed" }, { status: 409 });
-    if (hash !== (ctx.store.entryJoined(id, name)?.hash ?? null)) return Response.json({ error: "Entry content changed" }, { status: 409 });
-    return Response.json({ name: entry, hash, extracted, meta, width, height, generationTimeMs });
+    const latest = ctx.store.entryJoined(id, name);
+    if (hash !== (latest?.hash ?? null) || outputRevision !== (latest?.output_revision ?? 0)) {
+      return Response.json({ error: "Entry content changed" }, { status: 409 });
+    }
+    return Response.json(entryMetadataShape(id, name, latest, generationTimeMs));
   });
 
   // --- judgments (entry columns) ------------------------------------------------
 
-  add("PATCH", "/api/collections/<id>/entries/<name>/judgment", async (req, { id, name }) => {
+  add("PATCH", "/api/collections/<id>/entries/<name>/judgment", async (req, { id, name }, url) => {
     if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
+    const expectedRevision = parseOutputRevision(url);
+    if (expectedRevision == null) return Response.json({ error: "Invalid output revision" }, { status: 400 });
+    const token = ctx.inventory?.capture?.(id);
+    const admissionError = byteOriginError(req, id);
+    if (admissionError) return admissionError;
     const body = await readJson(req);
-    const r = ctx.store.judgmentPatch(id, name, body);
-    if (!r.ok) return Response.json({ error: r.error }, { status: 400 });
+    const commitError = byteOriginError(req, id);
+    if (commitError) return commitError;
+    if (token && !ctx.inventory.isCurrent(token) || ctx.sourceActivity?.acceptingChanges?.() === false) {
+      return Response.json({ error: "Source changed before saving feedback" }, { status: 412 });
+    }
+    const r = ctx.store.judgmentPatch(id, name, body, { expectedRevision });
+    if (!r.ok) return Response.json({ error: r.error }, { status: r.stale ? 409 : 400 });
     return Response.json(r.judgment ?? {});
   });
 
@@ -508,6 +540,7 @@ export function makeRouter(ctx) {
     catch { return Response.json({ error: "Settings patch must be a JSON object" }, { status: 400 }); }
     if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "Settings patch must be a JSON object" }, { status: 400 });
     await ctx.settings.patch(ns, body);
+    if (ns === "core.delete") ctx.sourceActivity?.policyChanged();
     return Response.json(ctx.settings.getNs(ns));
   });
 
@@ -563,20 +596,40 @@ export function makeRouter(ctx) {
 
   // --- metadata channel -------------------------------------------------------------
 
+  add("GET", "/api/collections/<id>/parameter-matches", function parameterMatches(_req, { id }, url) {
+    if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
+    return Response.json(ctx.store.parameterMatches(id, {
+      parameter: url.searchParams.get("parameter") ?? "",
+      parameterMode: url.searchParams.get("mode") ?? "present",
+      parameterValue: url.searchParams.get("value") ?? "",
+    }));
+  });
+
+  const versionedMetadata = (url, id, result) => {
+    if (url.searchParams.get("outputVersions") !== "1") return result;
+    const names = new Set([...Object.keys(result.items ?? {}), ...Object.keys(result.dims ?? {})]);
+    return { ...result,
+      outputVersions: Object.fromEntries([...names].map(name => [name, ctx.store.outputVersion(id, name).revision])),
+      // Graph maps also contain stored output from older extractors. Publish
+      // the same freshness fact as direct records, rather than implying fresh.
+      extracted: Object.fromEntries(Object.keys(result.items ?? {}).map(name => [name, ctx.ingest.metadataFresh(id, name)])),
+    };
+  };
+
   // Versioned poll: `since` replaces the client's version compare — the
   // answer says whether anything moved; items ship only when it did.
   add("GET", "/api/collections/<id>/meta", async (_req, { id }, url) => {
     if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
     const since = url.searchParams.get("since");
     return Response.json({
-      ...ctx.store.metadataSince(id, since),
+      ...versionedMetadata(url, id, ctx.store.metadataSince(id, since)),
       pending: ctx.prefetch.pending(id) + ctx.prefetch.dimsPending(id),
     });
   });
 
   // Scroll-driven extraction: the client reports rendered-but-meta-less
   // names; they jump the queue (the prio lane drains first).
-  add("POST", "/api/collections/<id>/want", async (req, { id }) => {
+  add("POST", "/api/collections/<id>/want", async (req, { id }, url) => {
     if (!addressFor(id)) return Response.json({ error: "unknown collection" }, { status: 404 });
     let body;
     try { body = await readJson(req); }
@@ -596,7 +649,7 @@ export function makeRouter(ctx) {
     // keep polling even when it has no ingestion obligation. The reply also
     // acknowledges with the demanded names' already-known state.
     return Response.json({ pending: interest === "dimensions" ? ctx.prefetch.dimsPending(id) : ctx.prefetch.pending(id),
-      ...ctx.store.metadataFor(id, files, { meta: interest === "full" }) });
+      ...versionedMetadata(url, id, ctx.store.metadataFor(id, files, { meta: interest === "full" })) });
   });
 
   return {

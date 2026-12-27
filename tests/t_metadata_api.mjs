@@ -8,6 +8,7 @@ import { Settings } from "../src/settings.mjs";
 import { Store } from "../src/store.mjs";
 import { Prefetch } from "../src/prefetch.mjs";
 import { Ingest } from "../src/ingest.mjs";
+import { EXTRACTOR_VERSION } from "../src/extractor.mjs";
 import { Cache } from "../src/cache.mjs";
 import { mkStateRig, makeTestInventory } from "./helpers/rig.mjs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
@@ -22,6 +23,33 @@ async function ctx(dir) {
   const router = makeRouter({ hosts, inventory: makeTestInventory(hosts), store: rig.store, settings: rig.settings, plugins: null, cache: rig.cache, ingest, prefetch: scraper });
   return { settings: rig.settings, store: rig.store, router, scraper };
 }
+
+Deno.test("versioned metadata: delta and want graphs carry actual extractor freshness", async () => {
+  const rig = await mkStateRig("metadata-freshness");
+  const hosts = { local: "fake:8188" };
+  const router = makeRouter({ hosts, inventory: makeTestInventory(hosts), store: rig.store,
+    settings: rig.settings, cache: rig.cache, ingest: rig.ingest, plugins: null,
+    prefetch: { pending: () => 0, dimsPending: () => 0, feed() {} } });
+  try {
+    await rig.store.ingestFile("local", "old.png", "aa".repeat(32), 10);
+    await rig.store.ingestFile("local", "new.png", "bb".repeat(32), 10);
+    const since = rig.store.metaVersion;
+    await rig.store.metaPut("local", "old.png", { seed: 1 }, { ext: EXTRACTOR_VERSION - 1 });
+    await rig.store.metaPut("local", "new.png", { seed: 2 }, { ext: EXTRACTOR_VERSION });
+    for (const request of [
+      new Request("http://x/api/collections/local/meta?outputVersions=1"),
+      new Request(`http://x/api/collections/local/meta?outputVersions=1&since=${since}`),
+      new Request("http://x/api/collections/local/want?outputVersions=1", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: ["old.png", "new.png"] }),
+      }),
+    ]) {
+      const reply = await (await router.handle(request)).json();
+      assertEquals(reply.items, { "old.png": { seed: 1 }, "new.png": { seed: 2 } });
+      assertEquals(reply.extracted, { "old.png": false, "new.png": true });
+    }
+  } finally { await rig.close(); }
+});
 
 Deno.test("entry meta: generation timing is additive, path-specific and source/content fenced", async () => {
   const rig = await mkStateRig("generation-record");
@@ -213,9 +241,10 @@ Deno.test("metaState: pending vs extracted vs none", async () => {
 
 Deno.test("listing: one statement per listing — no per-entry queries at 3000 files", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kz-list1-"));
+  const stamp = '"listing-fixture"';
   const names = Array.from({ length: 3000 }, (_, i) => `img-${String(i).padStart(4, "0")}.png`);
   const server = Deno.serve({ port: 0, hostname: "127.0.0.1" }, (req) => {
-    if (req.method === "HEAD") return new Response(null, { headers: { "Last-Modified": "Thu, 01 Jan 1970 00:00:00 GMT" } });
+    if (req.method === "HEAD") return new Response(null, { headers: { ETag: stamp, "Last-Modified": "Thu, 01 Jan 1970 00:00:00 GMT" } });
     if (new URL(req.url).pathname === "/internal/files/output") return Response.json(names);
     return new Response("nf", { status: 404 });
   });
@@ -227,7 +256,7 @@ Deno.test("listing: one statement per listing — no per-entry queries at 3000 f
     const ingest = new Ingest(store, hosts, { cache });
     const router = makeRouter({ hosts, store, settings, plugins: null, cache, ingest, inventory: makeTestInventory(hosts) });
     // a few rows so the join carries judgment + dims
-    await store.ingestFile("local", names[0], "aa".repeat(32), 100);
+    await store.ingestFile("local", names[0], "aa".repeat(32), 100, { stamp });
     await store.judgmentPatch("local", names[0], { vote: "up" });
     await store.entryDimsPut("local", names[1], { width: 64, height: 32 });
 
@@ -362,7 +391,10 @@ Deno.test("listing envelope: its metadata version continues the delta stream wit
     await rig.store.metaPut("local", "a.png", { seed: 1 }, { ext: 1 });
     const listing = await get("/api/collections/local/entries?inventory=1");
     assertEquals(listing.metaVersion, rig.store.metaVersion);
-    assertEquals(listing.entries.find(entry => entry.name === "a.png").meta, { seed: 1 });
+    const listed = listing.entries.find(entry => entry.name === "a.png");
+    assertEquals([listed.meta, listed.hasMeta], [null, true], "pre-listing graphs are omitted from inventory");
+    const legacy = await get("/api/collections/local/entries");
+    assertEquals(legacy.find(entry => entry.name === "a.png").meta, { seed: 1 });
     assertEquals(await get(`/api/collections/local/meta?since=${listing.metaVersion}`), { v: listing.metaVersion, changed: false, pending: 0 });
     await rig.store.ingestFile("local", "b.png", "bb".repeat(32), 1);
     await rig.store.metaPut("local", "b.png", { seed: 2 }, { ext: 1 });

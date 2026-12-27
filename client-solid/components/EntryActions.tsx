@@ -1,4 +1,4 @@
-// The single ordered action row for entries, selection, and measured card chrome.
+// The single ordered action row for entries, selection, viewer, and measured card chrome.
 // Target and judgment semantics are inputs; the Store remains the only writer.
 import { For } from "solid-js";
 import { iconSvg } from "/js/icons.mjs";
@@ -28,18 +28,21 @@ export function EntryActions(props) {
     ...store.state.featureEntryActions(props.target),
     ...actions.filter(action => !action.deletion || props.deleteCapability).map(action => {
       const copy = action.deletion ? deleteCopy(props.deleteCapability) : null;
+      const title = copy ? (props.target.target === "selected" ? copy.bulkTitle : copy.cardTitle) : action.title(subject());
+      const disabled = !!(props.votingDisabled && action.field === "vote");
       return {
         variant: action.variant,
         icon: iconSvg(copy?.icon ?? action.icon, action.deletion ? 16 : 14),
-        title: copy ? (props.target.target === "selected" ? copy.bulkTitle : copy.cardTitle) : action.title(subject()),
+        title: disabled ? `${title} (unavailable for archives)` : title,
+        disabled,
         command: action.command,
         args: { ...props.target, ...(action.field ? { intent: intents[props.judgmentType](action) } : {}) },
       };
     }),
   ];
   return <For each={catalogue()}>{action =>
-    <IconButton icon={action.icon} variant={action.variant} title={action.title}
-      active={props.active?.[action.variant]}
+    <IconButton viewer={props.viewer} class="entry-action" icon={action.icon} variant={action.variant} title={action.title}
+      active={props.active?.[action.variant]} disabled={action.disabled}
       onAction={() => store.handles.invoke(action.command, action.args)} />
   }</For>;
 }

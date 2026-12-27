@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
+const { waitForBackgroundEntry } = require('./background-entry.cjs');
 const path = require('node:path');
 const { workPath, temporaryPath } = require('./paths.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18260';
@@ -71,6 +72,7 @@ const graph = (withImage, value = amount) => ({
     ] }) });
     assert(response.ok);
     await page.goto(ENGINE + '/#fake#info-filter/plain.png');
+    await page.readySource('fake');
     await page.poll(`(async()=>${KZ}.state.images.length>3000)()`, 60000);
     await invoke('source.refresh');
     // Keep the focused interaction on this scenario's named fixtures while the
@@ -97,6 +99,8 @@ const graph = (withImage, value = amount) => ({
     const centers = await page.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(rows)}),a=r.querySelector('button').getBoundingClientRect(),v=r.querySelector('.info-filter-content').getBoundingClientRect();return [a.y+a.height/2,v.y+v.height/2]})()`);
     assert(Math.abs(centers[0]-centers[1])<1, 'short row text and action share the structural centerline');
     await shot('hover'); await shot('hover-row-2x', rows);
+    await invoke('feed.filter.open');
+    await page.poll(`!document.querySelector('#filterMenu').hidden`);
     await page.mouse('mouseMoved', 5, 5);
     await page.evaluate(`window.__infoAction=document.querySelector(${JSON.stringify(first)});__infoAction.focus()`);
     const late = await fetch(FAKE + '/__test/activity', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ publish: [
@@ -104,7 +108,11 @@ const graph = (withImage, value = amount) => ({
     ] }) });
     assert(late.ok);
     await invoke('source.refresh');
+    const registryRecord = await waitForBackgroundEntry(ENGINE, 'fake', 'info-filter/registry.png');
+    assert(registryRecord.meta?.nodes.some(node => node.type === 'LateFilterFixture' && node.inputs.token === 'fixture-only'),
+      'background reading extracted the exact late fixture');
     await page.poll(`(async()=>${KZ}.state.fieldsList().some(([id])=>id==='LateFilterFixture.token'))()`, 30000);
+    await page.poll(`!document.querySelector('#filterMenu').hidden && !!document.querySelector('#filterMenu [aria-label="Parameter name"] option[value="LateFilterFixture.token"]')`);
     assert.equal(await page.evaluate(`__infoAction.isConnected && document.activeElement===__infoAction`), true, 'registry publication retains focused occurrence instead of remounting metadata');
     await page.keyTrusted('Tab', { code: 'Tab', vk: 9 });
     assert.equal(await page.evaluate(`document.activeElement===document.querySelector(${JSON.stringify(rows + ':nth-of-type(2) .info-filter-action button')})`), true, 'concealed actions remain in native Tab order');
@@ -223,8 +231,11 @@ const graph = (withImage, value = amount) => ({
     assert.deepEqual(errors, []);
     console.log('ok Info filter: exact occurrence, atomic replacement, feed/selection, both branches/layouts, literal CRLF, native edit, URL/Back, hover/focus/keyboard/touch geometry and reference/disclosure');
   } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
     console.error('fixture diagnostics', await state('({model:s.state.feedFilter(),current:s.state.current(),count:s.state.entriesWithKnownSize().length,late:(()=>{const e=s.state.images.find(e=>e.filename==="info-filter/registry.png");return e&&{name:e.filename,extracted:e.extracted,hasMeta:!!e.meta,hash:e.hash}})(),registry:!!s.state.nodesRegistry.LateFilterFixture})'), errors);
+    }, async () => {
     console.error('engine late registry', (await (await fetch(ENGINE+'/api/nodes')).json()).LateFilterFixture ?? null);
+    }]);
     throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

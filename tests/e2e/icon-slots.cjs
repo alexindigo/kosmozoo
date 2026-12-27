@@ -100,6 +100,7 @@ const KZ = '(await import("/store/instance.js")).appStore';
     await inspect('step', '.vz-row-inc button', 2);
     await removeRecordedImage(page, '43.image');
     await pickInput(page, 'canny.png');
+    await page.poll("!!document.querySelector('.vz-image-tile')");
     await page.evaluate("document.querySelector('.vz-image-tile').focus()");
     await inspect('image-remove', '.vz-image-remove button');
     await openImageFolder(page);

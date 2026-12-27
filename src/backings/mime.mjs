@@ -7,6 +7,7 @@ export const MEDIA = Object.freeze(Object.fromEntries(Object.entries({
   mp4: ["video/mp4", "video"], mov: ["video/quicktime", "video"], webm: ["video/webm", "video"],
   flac: ["audio/flac", "audio"], mp3: ["audio/mpeg", "audio"],
   opus: ["audio/ogg", "audio"], wav: ["audio/wav", "audio"],
+  zip: ["application/zip", "archive"],
 }).map(([ext, [mime, kind]]) => [ext, Object.freeze({ mime, kind })])));
 
 export const mediaExtension = name => String(name ?? "").split(".").pop().toLowerCase();

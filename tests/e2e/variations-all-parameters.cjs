@@ -2,11 +2,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 const { captureReviewRegions } = require('./variation-capture-helpers.cjs');
+const { observeVariationReplies } = require('./recipe-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 (async () => {
   const cdp = await CDP.launch(19454, { windowSize: '1600,1000' }), errors = await collectPageErrors(cdp);
+  const replies = await observeVariationReplies(cdp);
   const write = async (selector, text) => {
     await cdp.clickAt(selector); await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).select()`);
     await cdp.send('Input.insertText', { text });
@@ -36,6 +39,7 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     console.log('KEYBOARD_TRANSFER', await cdp.evaluate('({panels:document.querySelectorAll(".vz-parameter").length,active:document.activeElement.outerHTML})'));
     await cdp.poll('document.activeElement.matches(".vz-parameter-name")');
     await write(candidate('object') + ' textarea', '{ "unfinished":');
+    await settledCount(cdp);
     await cdp.clickAt('.vz-run');
     await cdp.poll('document.querySelector(".vz-messages").textContent.includes("complete JSON")&&document.querySelector(".vz-run").disabled');
     assert.equal((await (await fetch(FAKE + '/__test/enqueues')).json()).length, 0);
@@ -90,9 +94,7 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     const geometry = [];
     for (const [width, height] of [[1600,1000],[1024,768],[768,600],[500,700],[360,640],[1024,360]]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-      await cdp.evaluate('document.querySelector(".vz-suffix").focus()');
-      await cdp.keyTrusted('Tab', { vk: 9 });
-      assert(await cdp.evaluate('document.activeElement.matches(".vz-run")'));
+      await require('./recipe-helpers.cjs').tabFromSuffixToRun(cdp);
       const frame = await cdp.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
         const r=s=>document.querySelector(s).getBoundingClientRect(), viewport=r('.vz-body-scroll'), catalogue=r('.vz-catalogue'), center=r('.vz-left'), side=r('.vz-right'),run=r('.vz-run');
         const labels=[...document.querySelectorAll('.vz-panel label')].filter(el=>el.getClientRects().length);
@@ -114,21 +116,38 @@ const KZ = `(await import('/store/instance.js')).appStore`;
     await cdp.send('Emulation.setDeviceMetricsOverride', { width:1600,height:1000,deviceScaleFactor:1,mobile:false });
     await cdp.evaluate('document.querySelector(".vz-body-scroll").scrollLeft=0');
     // Capture the actual immutable request/result while using the normal Run path.
-    await cdp.evaluate(`(()=>{const original=window.fetch;window.__requests=[];window.__responses=[];window.fetch=async(url,options)=>{
-      if(String(url).includes('/features/variations/run'))window.__requests.push(options.body);
-      const response=await original(url,options);if(String(url).includes('/features/variations/run'))window.__responses.push(await response.clone().text());return response;};})()`);
+    const transport = await installRunTransport(cdp, ['capture', 'target', 'proof-header', 'proof-job'].map(kind => ({ id: kind, kind })));
+    try {
     await cdp.clickAt('.vz-run');
-    await cdp.poll('document.querySelector(".vz-queued")?.textContent==="2 confirmed, 0 partial, 0 unknown, 0 unsent; 2 sent."',20000);
-    const result = await cdp.evaluate('({requests:window.__requests,responses:window.__responses,text:document.querySelector(".vz-messages").textContent,suffix:document.querySelector(".vz-suffix").value})');
+    await cdp.poll('[...document.querySelectorAll(".vz-queued")].some(el=>el.textContent==="2 confirmed, 0 partial, 0 unknown, 0 unsent; 2 sent.")',20000);
+    const result = { ...await cdp.evaluate('({text:document.querySelector(".vz-messages").textContent,queued:[...document.querySelectorAll(".vz-queued")].map(el=>el.textContent),suffix:document.querySelector(".vz-suffix").value})'), transport: await transport.snapshot() };
+    assert.deepEqual(result.queued, ['Run accepted: 2 of 2 jobs sent', '2 confirmed, 0 partial, 0 unknown, 0 unsent; 2 sent.']);
     assert.equal(result.suffix, expectedSuffix); assert(!result.text.includes('kept'));
+    await shot('queued');
     fs.writeFileSync(`${E}/http-consumer.json`, JSON.stringify(result, null, 2));
-    fs.writeFileSync(`${E}/request.json`, result.requests[0]); fs.writeFileSync(`${E}/response.json`, result.responses[0]);
-    assert.deepEqual(JSON.parse(result.requests[0]).imageParams['92:105.connection'].values, [['92:106',0]]);
+    assert.deepEqual(result.transport.rules.map(rule => rule.matches), [1, 1, 1, 2]);
+    const capture = result.transport.events.find(event => event.kind === 'capture');
+    const target = result.transport.events.find(event => event.kind === 'target');
+    fs.writeFileSync(`${E}/request.json`, capture.requestText); fs.writeFileSync(`${E}/response.json`, target.responseText);
+    const recipe = JSON.parse(capture.requestText).recipe;
+    assert.deepEqual(recipe.candidates['92:105.connection'].values.candidates.map(raw => JSON.parse(raw)), [{ node: '92:106', slot: '0' }]);
+    assert.equal(recipe.numeric['92:105.seed'].values.value, '18446744073709551614');
+    assert(result.transport.events.every(event => event.runId === capture.runId));
+    assert.equal(JSON.parse(target.responseText).id, capture.runId);
+    assert.deepEqual(JSON.parse(target.responseText).effectCounts, { sent: 2, confirmed: 2, partial: 0, unknown: 0, unsent: 0 });
     const enqueues=await(await fetch(FAKE+'/__test/enqueues')).json();
     assert.equal(enqueues.length,2);
     for (const entry of enqueues) assert.deepEqual(entry.prompt['92:105'].inputs.connection,['92:106',0]);
-    await shot('queued');
+    } finally {
+      console.log('ALL_PARAMETERS_RUN_RESULT', JSON.stringify({
+        visible: await cdp.evaluate('({panel:!!document.querySelector(".vz-panel"),queued:document.querySelector(".vz-queued")?.textContent,reason:document.querySelector(".vz-messages")?.textContent})'),
+        transport: await transport.snapshot(),
+      }));
+      await transport.restore();
+    }
+    await cdp.poll('!document.querySelector(".vz-panel")',8000);
     assert.deepEqual(errors, []);
     console.log('PASS complete empty catalogue, keyboard transfer, raw retention, all typed controls, manual naming, exact uint64, six layouts and actual Run 2/2');
-  } finally { if(errors.length)console.error(errors); await cdp.close(); }
+  } catch (error) { await replies.report(error); throw error; }
+  finally { replies.close(); if(errors.length)console.error(errors); await cdp.close(); }
 })().catch(error => { console.error(error); process.exitCode=1; });

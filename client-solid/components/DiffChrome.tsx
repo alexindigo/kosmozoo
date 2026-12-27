@@ -18,6 +18,7 @@ import { viewerSide } from "../features/diff/views.mjs";
 import { keyHint } from "../lib/key-hint.js";
 import { FeatureContributions } from "../features/index.js";
 import { Select } from "./Select.js";
+import { EntryActions } from "./EntryActions.js";
 
 function VSlider(props) {
   let trackEl;
@@ -65,7 +66,8 @@ export function DiffChrome(props) {
   const store = useAppStore();
   const d = () => store.state.diff;
   const presentation = () => store.state.diffPresentation();
-  const hasB = () => presentation().comparison;
+  const feedback = store.state.viewerFeedbackEntry;
+  const comparison = () => presentation().comparison;
   const alignments = createMemo(() => store.state.comparisonAlignments(), undefined,
     { equals: (a, b) => a?.length === b.length && a.every((option, i) => option.value === b[i].value && option.label === b[i].label) });
   const modes = () => store.state.diffViews().filter(({ mode }) => mode === "full" ||
@@ -97,24 +99,30 @@ export function DiffChrome(props) {
         onAction={() => store.handles.invoke("workbench.close")}
         icon={iconSvg("x", 16)}
       /></span>
-      {/* ONE bottom panel holding all the buttons: controls at the left,
- the 1–4 modes centered, the keys button at the right */}
+      {/* One bar: start controls, centered modes, end shortcut help. */}
       <FeatureContributions store={store} slot="workbenchControls" />
       <div id="diffBar">
         <div id="diffCtl">
-          <span class="viewer-control-slot viewer-side-slot"><Show when={hasB()}><span class="viewer-group"><button
+          <Show when={presentation().feedbackAvailable && feedback()}>{entry =>
+            <span class="viewer-group viewer-feedback" role="group" aria-label="Image feedback">
+              <EntryActions viewer target={{ id: entry().id }} judgmentType="toggle"
+                active={store.state.cardState(entry().id).active} word={props.mediaWord}
+                deleteCapability={store.state.hosts[entry().host]?.capabilities?.delete} />
+            </span>
+          }</Show>
+          <Show when={comparison()}><span class="viewer-control-slot viewer-side-slot"><span class="viewer-group"><button
             class="viewer-btn dz-sidebtn" title={keyHint(store.state.bindings(), "active side — primary in every view", "workbench.column")}
             onClick={() => store.handles.invoke("workbench.column", { toggle: true })}
-          >{viewerSide[d().subject].label}</button></span></Show></span>
-          <span class="viewer-control-slot viewer-alignment-slot"><Show when={hasB()}>
+          >{viewerSide[d().subject].label}</button></span></span></Show>
+          <Show when={comparison()}><span class="viewer-control-slot viewer-alignment-slot">
             <Select id="diffAlignment" size="viewer" aria-label="Comparison alignment"
               value={alignments().some(option => option.value === d().alignment) ? d().alignment : "independent"}
               title={keyHint(store.state.bindings(), "comparison alignment", "workbench.alignment.cycle") + "; " + keyHint(store.state.bindings(), "shared / independent", "workbench.lock")}
               onChange={e => store.handles.invoke("workbench.alignment", { mode: e.currentTarget.value })}>
               <For each={alignments()}>{option => <option value={option.value}>{option.label}</option>}</For>
             </Select>
-          </Show></span>
-          <span class="viewer-control-slot"><Show when={presentation().activeOpacity.available}>
+          </span></Show>
+          <Show when={presentation().activeOpacity.available}><span class="viewer-control-slot">
           <VSlider
             icon="opacity" title={`active ${props.mediaWord ?? "image"} opacity`} class="dz-active-op"
             value={() => d().activeOpacity}
@@ -122,14 +130,14 @@ export function DiffChrome(props) {
             onToggle={() => toggle("active")}
             onInput={(value) => store.handles.invoke("workbench.parameters", { parameter: "activeOpacity", value })}
           />
-          </Show></span>
-          <span class="viewer-control-slot viewer-side-slot"><Show when={hasB() && d().mode === "difference"}>
+          </span></Show>
+          <Show when={comparison() && d().mode === "difference"}><span class="viewer-control-slot viewer-side-slot">
             <span class="viewer-group"><button
               class="viewer-btn dz-sidebtn" title="absolute / proportional highlight"
               onClick={() => store.handles.invoke("workbench.parameters", { parameter: "absolute", toggle: true })}
             >{d().diffAbs ? "abs" : "prop"}</button></span>
-          </Show></span>
-          <span class="viewer-control-slot"><Show when={hasB() && d().mode === "difference"}>
+          </span></Show>
+          <Show when={comparison() && d().mode === "difference"}><span class="viewer-control-slot">
             <VSlider
               icon="filter" title="difference threshold — pixels within this delta count as matching" class="dz-threshold"
               value={() => d().diffThreshold / 64}
@@ -137,8 +145,8 @@ export function DiffChrome(props) {
               onToggle={() => toggle("threshold")}
               onInput={(v) => store.handles.invoke("workbench.parameters", { parameter: "threshold", value: Math.round(v * 64) })}
             />
-          </Show></span>
-          <span class="viewer-control-slot"><Show when={presentation().highlightOpacity.available}>
+          </span></Show>
+          <Show when={presentation().highlightOpacity.available}><span class="viewer-control-slot">
             <VSlider
               icon="contrast" title="highlight opacity" class="dz-mask-op"
               value={() => d().diffOpacity}
@@ -146,7 +154,7 @@ export function DiffChrome(props) {
               onToggle={() => toggle("mask")}
               onInput={(value) => store.handles.invoke("workbench.parameters", { parameter: "opacity", value })}
             />
-          </Show></span>
+          </span></Show>
         </div>
         <div class="viewer-modes-slot"><Show when={modes().length > 1}><ModeSwitch id="diffModes" label="Comparison view" value={d().mode}
           options={modes().map(({ mode, label, icon }) => ({

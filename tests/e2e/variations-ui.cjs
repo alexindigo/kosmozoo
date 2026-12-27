@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { pickInput } = require('./image-picker-helpers.cjs');
 const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
+const { installRunTransport } = require('./run-transport.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18460';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18461';
 const KZ = `(await import('/store/instance.js')).appStore`;
@@ -130,17 +131,17 @@ async function main() {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
       if (height === 461) {
         const suffix = await cdp.evaluate("document.querySelector('.vz-suffix').value");
-        await type('.vz-suffix', suffix + '{missing}'); await cdp.clickAt('.vz-run');
+        await type('.vz-suffix', suffix + '{missing}'); await settledCount(cdp); await cdp.clickAt('.vz-run');
         await cdp.poll("document.querySelector('.vz-messages').textContent.includes('token')&&document.querySelector('.vz-run').disabled");
         await type('.vz-suffix', suffix);
-        await cdp.evaluate(`(()=>{window.__sidebarFetch=window.fetch;window.fetch=(url,options)=>String(url).includes('/features/variations/run')
-          ?Promise.resolve(new Response(JSON.stringify({error:'A long engine explanation. '.repeat(100)}),{status:400}))
-          :window.__sidebarFetch(url,options)})()`);
+        const transport = await installRunTransport(cdp, [{ id: 'long-error', kind: 'target', action: 'fail', status: 400,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: 'A long engine explanation. '.repeat(100) }) }]);
         try {
           await settledCount(cdp, '11');
           await cdp.clickAt('.vz-run');
-          await cdp.poll("document.querySelector('.vz-error')?.textContent.length>2000");
-        } finally { await cdp.evaluate('window.fetch=window.__sidebarFetch'); }
+          await cdp.poll("[...document.querySelectorAll('.vz-message-content .vz-error')].some(el=>el.textContent.length>2000&&el.textContent.includes('A long engine explanation.'))");
+          assert.deepEqual((await transport.snapshot()).rules, [{ id: 'long-error', matches: 1 }]);
+        } finally { await transport.restore(); }
       }
       await cdp.evaluate('document.querySelector(".vz-run").blur();document.querySelector(".vz-run").focus()');
       const geometry = await cdp.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
@@ -150,6 +151,8 @@ async function main() {
         const body=document.querySelector('.vz-sidebar-body'),message=r('.vz-messages');
         resolve({width:${width},side:side.toJSON(),left:left.toJSON(),run:run.toJSON(),panel:panel.toJSON(),scroll:document.querySelector('.vz-sliders').scrollWidth-document.querySelector('.vz-sliders').clientWidth,
           body:body.getBoundingClientRect().toJSON(),bodyScroll:body.scrollHeight-body.clientHeight,message:message.toJSON(),
+          messageContent:r('.vz-message-content').toJSON(),runSlot:r('.vz-run-slot').toJSON(),
+          submission:r('.vz-submission-slot').toJSON(),action:r('.vz-run-action').toJSON(),
           messageScroll:document.querySelector('.vz-messages').scrollHeight-document.querySelector('.vz-messages').clientHeight,
           fields:inputs.every(a=>inputs.every(b=>a===b||a.right<=b.left+.5||b.right<=a.left+.5||a.bottom<=b.top+.5||b.bottom<=a.top+.5)),
           centers:[rail,...handles].map(r=>Math.abs((r.top+r.bottom-lane.top-lane.bottom)/2))});
@@ -157,16 +160,20 @@ async function main() {
       console.log('UI_GEOMETRY ' + JSON.stringify(geometry)); await shot(`width-${width}`);
       assert(geometry.side.left > geometry.left.right); assert(geometry.run.bottom <= geometry.panel.bottom);
       assert(Math.abs(geometry.run.bottom-geometry.side.bottom) < 1);
-      assert(geometry.message.bottom <= geometry.run.top);
-      assert(geometry.run.top-geometry.message.bottom <= 11, 'message is directly above Queue');
+      assert(geometry.message.bottom <= geometry.runSlot.top);
+      assert(geometry.runSlot.top-geometry.message.bottom <= 11, 'message is directly above the run controls');
+      assert(geometry.submission.bottom <= geometry.action.top, 'submission and action have independent slots');
+      assert(geometry.run.top >= geometry.action.top && geometry.run.bottom <= geometry.action.bottom);
       assert(geometry.body.top >= geometry.side.top && geometry.body.bottom <= geometry.message.top);
       if(height === 461) {
         assert(geometry.bodyScroll > 0, 'short-window sidebar owns a real body scroller');
         assert(geometry.message.height > 0, 'message remains above the pinned action');
-        assert(geometry.message.height <= 3*16+1, 'long result retains the fixed three-line slot');
+        assert(geometry.messageContent.height <= 3*16+1, 'long result retains the fixed three-line content slot');
         assert(await cdp.evaluate(`(()=>{const e=document.querySelector('.vz-message-content');return getComputedStyle(e).webkitLineClamp==='3'&&e.parentElement.title.length>2000&&e.textContent.length>2000&&e.scrollHeight>e.clientHeight})()`), 'clamped result retains its full text and title');
         assert(await cdp.evaluate(`(()=>{const body=document.querySelector('.vz-sidebar-body');body.scrollTop=0;const a=body.getBoundingClientRect(),b=body.querySelector('.vz-count').getBoundingClientRect();return b.top>=a.top&&b.bottom<=a.bottom})()`));
-        assert(await cdp.evaluate(`(()=>{const body=document.querySelector('.vz-sidebar-body');body.scrollTop=body.scrollHeight;const a=body.getBoundingClientRect(),b=body.querySelector('.vz-suffix').getBoundingClientRect();return b.top>=a.top&&b.bottom<=a.bottom})()`));
+        const suffixVisibility = await cdp.evaluate(`(()=>{const body=document.querySelector('.vz-sidebar-body'),suffix=body.querySelector('.vz-suffix');body.scrollTop=body.scrollHeight;suffix.scrollIntoView({block:'nearest'});const a=body.getBoundingClientRect(),b=suffix.getBoundingClientRect();return {visible:b.top>=a.top&&b.bottom<=a.bottom,body:a.toJSON(),suffix:b.toJSON(),scrollTop:body.scrollTop,scrollHeight:body.scrollHeight,clientHeight:body.clientHeight}})()`);
+        console.log('SUFFIX_VISIBILITY '+JSON.stringify(suffixVisibility));
+        assert(suffixVisibility.visible, JSON.stringify(suffixVisibility));
       }
       assert(geometry.fields); assert(geometry.centers.every(delta => delta < .5)); assert(geometry.scroll <= 1);
       const before = geometry.run.top;
@@ -179,7 +186,7 @@ async function main() {
     const capture = await fetch(FAKE + '/__test/activity', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ captureEnqueue: true }) }); assert(capture.ok);
     await settledCount(cdp, '11');
     await cdp.clickAt('.vz-run');
-    await cdp.poll("document.querySelector('.vz-queued')?.textContent==='11 confirmed, 0 partial, 0 unknown, 0 unsent; 11 sent.'", 20000);
+    await cdp.poll("[...document.querySelectorAll('.vz-messages .vz-queued')].filter(el=>el.textContent==='11 confirmed, 0 partial, 0 unknown, 0 unsent; 11 sent.').length===1", 20000);
     const jobs = await (await fetch(FAKE + '/__test/enqueues')).json();
     assert.equal(jobs.length, 11);
     const tuples = jobs.map(job => [job.prompt['43'].inputs.image, job.prompt['9'].inputs.denoise]);
@@ -211,23 +218,29 @@ async function main() {
     console.log('PASS large count retains bounded presentation and the existing per-image Run limit');
 
     await cdp.goto(ENGINE + '/#fake#flux-controlnet.png');
-    await cdp.poll("!!document.querySelector('.boxcol textarea.neg')&&!!document.querySelector('.infogroup-head')", 20000);
-    assert.equal(await cdp.evaluate("document.querySelector('.card .boxcol textarea.neg').getAttribute('aria-label')"), 'Negative feedback');
-    assert.equal(await cdp.evaluate("document.querySelector('.card .boxcol textarea.pos').getAttribute('aria-label')"), 'Positive feedback');
+    await cdp.poll("!!document.querySelector('.card.current[data-name=\"flux-controlnet.png\"] .boxcol textarea.neg')&&!!document.querySelector('.infogroup-head')", 20000);
+    assert.equal(await cdp.evaluate("document.querySelector('.card.current .boxcol textarea.neg').getAttribute('aria-label')"), 'Negative feedback');
+    assert.equal(await cdp.evaluate("document.querySelector('.card.current .boxcol textarea.pos').getAttribute('aria-label')"), 'Positive feedback');
     await cdp.keyTrusted('Tab', { vk: 9 });
-    await cdp.evaluate("document.querySelector('.card .boxcol textarea.neg').focus()");
-    assert(await cdp.evaluate(`(()=>{const field=document.querySelector('.card .boxcol textarea.neg'),style=getComputedStyle(field);
+    await cdp.evaluate("document.querySelector('.card.current .boxcol textarea.neg').focus()");
+    assert(await cdp.evaluate(`(()=>{const field=document.querySelector('.card.current .boxcol textarea.neg'),style=getComputedStyle(field);
       const probe=document.createElement('span');probe.style.color=style.getPropertyValue('--negative');document.body.append(probe);
       const negative=getComputedStyle(probe).color;probe.remove();
       return document.activeElement===field&&style.outlineStyle==='none'&&style.borderColor===negative;})()`));
     await shot('feedback-focus');
+    assert.equal(await cdp.evaluate("document.querySelector('.card.current')?.dataset.name"), 'flux-controlnet.png',
+      'feedback focus stays on the entry whose metadata disclosure is tested');
     assert.equal(await cdp.evaluate("document.querySelector('#hostBtn').getAttribute('aria-controls')"), 'hostDrop');
     await cdp.clickAt('#hostBtn'); await cdp.poll("document.querySelector('#hostBtn').getAttribute('aria-expanded')==='true'");
     await cdp.clickAt('#hostBtn'); await cdp.poll("document.querySelector('#hostBtn').getAttribute('aria-expanded')==='false'");
     const expanded = await cdp.evaluate("document.querySelector('.infogroup-head').getAttribute('aria-expanded')");
-    await cdp.clickAt('.infogroup-head');
-    assert.notEqual(await cdp.evaluate("document.querySelector('.infogroup-head').getAttribute('aria-expanded')"), expanded);
-    assert(await cdp.evaluate("!!document.getElementById(document.querySelector('.infogroup-head').getAttribute('aria-controls'))"));
+    const disclosureBefore = await cdp.evaluate(`(async()=>{const el=document.querySelector('.infogroup-head'),r=el.getBoundingClientRect();return {rect:r.toJSON(),hit:document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.outerHTML.slice(0,600),controls:el.getAttribute('aria-controls'),current:${KZ}.state.current(),heads:document.querySelectorAll('.infogroup-head').length}})()`);
+    const disclosureSelector = `.infogroup-head[aria-controls=${JSON.stringify(disclosureBefore.controls)}]`;
+    await cdp.clickAt(disclosureSelector);
+    await cdp.poll(`document.querySelector(${JSON.stringify(disclosureSelector)})?.getAttribute('aria-expanded')===${JSON.stringify(expanded === 'true' ? 'false' : 'true')}`, 10000);
+    console.log('METADATA_DISCLOSURE', JSON.stringify({before:disclosureBefore,after:await cdp.evaluate(`(async()=>({current:${KZ}.state.current(),heads:document.querySelectorAll('.infogroup-head').length,active:document.activeElement?.outerHTML.slice(0,600),workspace:document.querySelector('#workspace')?.innerText.slice(0,400)}))()`)}));
+    assert.notEqual(await cdp.evaluate(`document.querySelector(${JSON.stringify(disclosureSelector)}).getAttribute('aria-expanded')`), expanded);
+    assert(await cdp.evaluate(`!!document.getElementById(${JSON.stringify(disclosureBefore.controls)})`));
     console.log('PASS feedback names/focus and source/metadata disclosure semantics');
 
     await cdp.goto(ENGINE + '/diff#fake#flux-controlnet.png:another#flux-basic.png');

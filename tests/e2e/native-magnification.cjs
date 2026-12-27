@@ -20,8 +20,8 @@ const out = workPath('artifacts', 'native-magnification');
     const value = await page.evaluate(`(() => {
       const el=document.querySelector(${JSON.stringify(warning)}), r=el?.getBoundingClientRect(), v=visualViewport;
       return {scale:v.scale, offset:[v.offsetLeft,v.offsetTop], viewport:[v.width,v.height],
-        frame:document.querySelector('#statusViewport').getBoundingClientRect().toJSON(),
-        corner:document.querySelector('#statusCol').getBoundingClientRect().toJSON(),
+        frame:document.querySelector('#statusViewport')?.getBoundingClientRect().toJSON(),
+        corner:document.querySelector('#statusCol')?.getBoundingClientRect().toJSON(),
         chips:[...document.querySelectorAll('#statusStack .statuschip')].map(chip=>({text:chip.textContent,rect:chip.getBoundingClientRect().toJSON()})),
         rect:r?.toJSON(), count:document.querySelectorAll(${JSON.stringify(warning)}).length,
         text:el?.textContent, cursor:el && getComputedStyle(el).cursor, title:el?.getAttribute('title'),
@@ -33,9 +33,9 @@ const out = workPath('artifacts', 'native-magnification');
     console.log(label, JSON.stringify(value));
     return value;
   };
-  const scale = async value => {
+  const scale = async (value, options) => {
     await page.send('Emulation.setPageScaleFactor', { pageScaleFactor: value });
-    await page.poll(`Math.abs(visualViewport.scale-${value})<.001`);
+    await page.poll(`Math.abs(visualViewport.scale-${value})<.001`, 10000, 50, options);
   };
   async function clickWarning() {
     const s = await sample('before trusted warning click');
@@ -64,7 +64,7 @@ const out = workPath('artifacts', 'native-magnification');
     await page.goto(ENGINE + '/#fake#flux-basic.png');
     for (let i = 0; !held && i < 100; i++) await sleep(20);
     assert(held, 'hold app load so native scale precedes observer registration');
-    await scale(1.25);
+    await scale(1.25, { firstLoad: 'counts' });
     await page.send('Fetch.continueRequest', { requestId: held });
     await page.send('Fetch.disable');
     await page.poll(`!!document.querySelector(${JSON.stringify(warning)}) && !document.querySelector('#bootSplash')`, 20000);
@@ -151,6 +151,9 @@ const out = workPath('artifacts', 'native-magnification');
     assert.deepEqual(errors, []);
     console.log('PASS native-magnification: initial/live native scale, visibility/pan, persistence/clicks, coexistence/workbench, clearing, focus/layout and zoom distinction');
   } catch (error) {
-    await sample('failure'); await shot('failure'); throw error;
+    await require('./failure-report.cjs').reportFailure(error, [
+      () => sample('failure'), () => shot('failure'),
+    ]);
+    throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -4,7 +4,7 @@ import { objectInfoView } from "../../src/backings/comfy.mjs";
 import { loadImage } from "./comfy-object-info.mjs";
 import { generatePermutations, permutationAxes, resolveRelativeRanges } from "../../src/features/variations/shared.mjs";
 
-export function editorRig(overrides = {}) {
+export function editorRig(overrides = {}, { changed } = {}) {
   let origin = { source: "fake", address: "fake:8188", kind: "comfy", incarnation: "test-incarnation" };
   const context = { origin: { ...origin }, graphHash: "a".repeat(64) };
   // Production-shaped probe: the same catalogue owner and normalized backend
@@ -43,7 +43,7 @@ export function editorRig(overrides = {}) {
     ...overrides,
   };
   const editor = makeVariationEditor({ targets: [{ id: "fake:image.png", host: "fake", filename: "image.png", origin: { ...origin } }], services,
-    currentOrigin: () => origin, close: () => closes++, setTimer: (callback, ms) => { const timer = { callback, ms, active: true }; timers.push(timer); return timer; },
+    currentOrigin: () => origin, changed, close: () => closes++, setTimer: (callback, ms) => { const timer = { callback, ms, active: true }; timers.push(timer); return timer; },
     clearTimer: timer => timer.active = false });
   editor.installCatalogue(catalogue); editor.installInputs({ origin, files: ["origin.png", "next.png"] });
   return { editor, catalogue, context, requests, uploads, timers, services,

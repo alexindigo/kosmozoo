@@ -86,10 +86,12 @@ body.resizing { cursor: col-resize; user-select: none; }
 /* host picker (dropdown panel) */
 #hostPicker { position: relative; }
 #hostBtn { display: flex; align-items: center; gap: 7px; }
-#hostBtn .chev { font-size: 14px; line-height: 1; color: var(--foreground-dim) }
+#hostBtn .chev { display: grid; place-items: center; color: var(--foreground-dim) }
 .hdot { width: 7px; height: 7px; border-radius: 50%; background: var(--secondary);
   flex: 0 0 auto; }
 .hdot.off { background: var(--foreground-dim); }
+.hdot.unknown { box-shadow: inset 0 0 0 1px var(--foreground-dim); background: transparent; }
+.hdot.stale { box-shadow: inset 0 0 0 1px var(--attention); background: transparent; }
 #hostDrop { position: absolute; top: calc(100% + var(--dropdown-gap)); left: 0; z-index: var(--z-dropdown);
   background: var(--focused-background); border: 1px solid var(--border); border-radius: 8px;
   padding: 8px; min-width: 280px; display: flex; flex-direction: column;
@@ -103,6 +105,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .hostpick .haddr { flex: 1; color: var(--foreground-dim); font-size: 11px;
   font-family: ui-monospace, monospace;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hostpick .hstatus { flex: 0 0 auto; font-size: 11px; white-space: nowrap; }
 .hostpick .rm { padding: 0 6px; font-size: 11px; color: var(--negative-dim); flex: 0 0 auto;
   background: none; border: none; cursor: pointer; }
 .hostpick .rm:hover { color: var(--negative); }
@@ -129,7 +132,11 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
  is a static flex child of <main> (declared in App.tsx) that pushes the
  feed column right, like the right rail pushes the workspace panels;
  FeedRail.tsx renders its ticks/labels as JSX. */
-#feedRail { position: relative; flex: 0 0 28px; align-self: stretch;
+.feed-rail-column { flex: 0 0 32px; display: flex; flex-direction: column; min-height: 0; }
+.feed-view-controls { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 3px; }
+.feed-tile-size { writing-mode: vertical-lr; direction: rtl; inline-size: 88px; block-size: 22px;
+  margin: 0; accent-color: var(--secondary); cursor: pointer; }
+#feedRail { position: relative; flex: 1; min-height: 0; align-self: stretch;
   /* rail geometry is owned HERE (js reads these custom properties — the
  rail's capacity/scrub math can never silently desync from the CSS):
  tick step = height + gap; the labels reserve top/bottom bands */
@@ -137,7 +144,9 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
   --fr-label-top: 14px; --fr-label-bottom: 28px;
   --fr-tick-inset: 8px;
   --fr-band-alt: color-mix(in srgb, var(--background) 94%, var(--foreground));
+  --fr-archive-notch: color-mix(in srgb, var(--foreground-dim) 70%, var(--background));
   cursor: pointer; user-select: none; touch-action: none; }
+#feedRail.fr-hidden { visibility: hidden; }
 #feedRail .fr-tape { position: absolute; inset-inline: 0; top: var(--fr-label-top); bottom: var(--fr-label-bottom); }
 #feedRail .fr-row { height: var(--fr-tick-step); padding-inline: var(--fr-tick-inset) 2px;
   display: flex; align-items: flex-start; background: var(--background); }
@@ -155,6 +164,12 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 #feedRail .fr-tick.unseen .fr-unseen { display: block; background: var(--warning); }
 #feedRail .fr-tick.unseen-only .fr-body { background: var(--warning); }
 #feedRail .fr-tick.hovered .fr-body { background: var(--foreground-bright); }
+#feedRail .fr-notch { display: none; }
+#feedRail .fr-tick.archive { background: transparent; grid-template-columns: 3px 1fr; }
+#feedRail .fr-tick.archive.unseen { grid-template-columns: 3px 2fr 1fr; }
+#feedRail .fr-tick.archive .fr-notch { display: block; grid-column: 1; background: var(--fr-archive-notch); }
+#feedRail .fr-tick.archive .fr-body { grid-column: 2; }
+#feedRail .fr-tick.archive.unseen .fr-unseen { grid-column: 3; }
 #feedRail .fr-num { position: absolute; left: var(--fr-tick-inset); font-size: 8px;
   color: var(--foreground-dim); font-family: ui-monospace, monospace; }
 #feedRail .fr-top { top: 2px; }
@@ -215,11 +230,11 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 /* workspace bar: one button per space, pinned to the window's right edge */
 #wsBar { flex: 0 0 32px; display: flex; flex-direction: column; align-items: center;
   gap: 6px; padding: 8px 6px 8px 0; }
-#wsBar button { width: 26px; height: 26px; display: grid; place-items: center;
+#wsBar button, .rail-view-button { width: 26px; height: 26px; display: grid; place-items: center;
   background: var(--focused-background); border: 1px solid var(--lifted); border-radius: 6px;
   color: var(--foreground-dim); cursor: pointer; padding: 0; }
-#wsBar button:hover { color: var(--foreground); border-color: var(--foreground-mid); }
-#wsBar button.on { color: var(--secondary); border-color: var(--secondary); }
+#wsBar button:hover, .rail-view-button:hover { color: var(--foreground); border-color: var(--foreground-mid); }
+#wsBar button.on, .rail-view-button.on { color: var(--secondary); border-color: var(--secondary); }
 
 /* details space: current image's full metadata */
 /* overflow-x hidden: an x-shift (e.g. scrollIntoView from a filename link)
@@ -339,6 +354,17 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 .media-box[data-kind="audio"] > .media-audio-face { position: static; grid-area: 1 / 1; min-height: 0; min-width: 0;
   display: flex; justify-content: center; align-items: center; gap: 12px; padding: 4px 12px; }
 .media-stage[data-kind="audio"] .media-audio-face { background: var(--background-stage); }
+.media-archive-face { grid-area: 1 / 1; align-self: stretch; justify-self: stretch; min-width: 0;
+  display: grid; place-items: center; border: 0; border-radius: inherit; padding: 2px 12px;
+  background: transparent; color: var(--foreground); font: inherit; }
+.media-archive-face:focus-visible { outline: 2px solid var(--secondary); outline-offset: -2px; }
+.archive-label { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.archive-label-icon { flex: none; }
+.archive-label-icon svg { display: block; }
+.archive-label-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: start; }
+.archive-label-name, .archive-label-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.archive-label-name { font-size: 13px; line-height: 1.1; font-weight: 600; }
+.archive-label-summary { font-size: 11px; line-height: 1.1; color: var(--foreground-mid); }
 /* the shared title row under the image: title left, actions right */
 .ctitle { display: flex; justify-content: space-between; align-items: flex-start;
   gap: 8px; margin: 8px 0 2px; font-weight: 600; color: var(--foreground-mid); }
@@ -375,20 +401,21 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
   border-radius: 4px; cursor: pointer; }
 .savebtn { padding: 2px 8px; }
 .votebtn:hover, .savebtn:hover { border-color: var(--foreground-dim); color: var(--foreground-mid); }
-/* one pattern for every action button under the image: the button
- contributes ONLY an accent token. Base color is the muted accent,
- the border is hover-only, and the active state is the icon itself —
- full color plus fill. No per-button rules beyond the token. */
-.votebtn { --btn-c: var(--foreground-mid);
-  color: color-mix(in srgb, var(--btn-c) 55%, transparent); }
-.votebtn.down { --btn-c: var(--negative); }
-.votebtn.up { --btn-c: var(--positive); }
-.votebtn.favorite { --btn-c: var(--attention); }
-.votebtn.bookmark { --btn-c: var(--primary); }
-.votebtn.delete { --btn-c: var(--negative); }
-.votebtn:hover { color: var(--btn-c); border-color: var(--btn-c); }
-.votebtn.on { color: var(--btn-c); }
-.votebtn.on svg path:not([stroke="none"]) { fill: currentColor; }
+/* Card and viewer entry actions share the muted idle accent and filled active
+   glyph. Each variant contributes only its accent token, independent of skin. */
+:is(.votebtn, .entry-action) { --btn-c: var(--foreground-mid);
+  --btn-idle: color-mix(in srgb, var(--btn-c) 55%, transparent); }
+:is(.votebtn, .entry-action):is(.down, .delete) { --btn-c: var(--negative); }
+:is(.votebtn, .entry-action).up { --btn-c: var(--positive); }
+:is(.votebtn, .entry-action).favorite { --btn-c: var(--attention); }
+:is(.votebtn, .entry-action).bookmark { --btn-c: var(--primary); }
+.votebtn { color: var(--btn-idle); }
+.votebtn:is(:hover, .on) { color: var(--btn-c); }
+.entry-action { --viewer-idle-ink: var(--btn-idle); --viewer-hover-ink: var(--btn-c);
+  --viewer-active-ink: var(--btn-c); --viewer-active-backdrop: transparent; }
+.votebtn:hover { border-color: var(--btn-c); }
+.votebtn.entry-action:disabled { color: var(--foreground-dim); border-color: var(--border); opacity: .5; cursor: default; }
+:is(.votebtn, .entry-action).on svg path:not([stroke="none"]) { fill: currentColor; }
 /* Shared playback variants: hierarchy belongs to the button library, not to
    any one player surface. Secondary media controls use the default variant. */
 .votebtn.play { --btn-c: var(--primary); color: var(--foreground-bright);
@@ -453,6 +480,8 @@ main { display: flex; flex: 1; min-height: 0; isolation: isolate; }
 #menuSearch { width: 100%; }
 #menuRows { display: flex; flex-direction: column; gap: 8px; }
 .menurow { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.menurow-select > label { flex: none; white-space: nowrap; }
+.menurow-select > .menurow-control { flex: 1; min-width: 0; }
 .menulabel { color: var(--foreground-dim); font-size: 11px; }
 .menuextra { color: var(--foreground-dim); font-size: 11px; margin-left: auto; }
 #menuIdentity { border-top: 1px solid var(--border); padding-top: 8px;
@@ -675,25 +704,28 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
  the 1–4 mode buttons centered, the keys button at the right — one shared
  translucent backdrop over the stage image */
 #diffBar { position: relative; flex: 0 0 auto; width: 100%;
-  display: flex; align-items: center; gap: 10px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 10px;
   background: color-mix(in srgb, var(--surface) 60%, transparent);
   backdrop-filter: blur(6px);
   border-top: 1px solid var(--border);
   padding: 6px 12px; z-index: var(--z-modal); }
-#diffBar #diffModes { position: absolute; left: 50%; transform: translateX(-50%); }
-#diffBar #diffCtl { display: flex; gap: 6px; align-items: center; }
-.viewer-keys { margin-left: auto; }
+#diffCtl { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+#diffCtl > * { flex: 0 0 auto; max-width: 100%; }
+.viewer-keys { justify-self: end; }
 /* One viewer surface and button contract, shared by toolbar and media dock.
    The mode switcher's capsule/segments are the reference for every control. */
 .viewer-group { display: flex; gap: 2px; align-items: center; padding: 3px;
   background: color-mix(in srgb, var(--surface) 75%, transparent);
   border: 1px solid var(--border); border-radius: 999px; }
+.viewer-feedback { flex-wrap: wrap; }
 .viewer-btn { border: none; border-radius: 999px;
-  background: transparent; color: var(--foreground-dim); cursor: pointer; }
+  background: transparent; color: var(--viewer-idle-ink, var(--foreground-dim)); cursor: pointer; }
 .viewer-btn:not(.icon-button) { display: grid; place-items: center; flex: 0 0 auto;
   width: 30px; height: var(--control-height-viewer); padding: 0; }
-.viewer-btn:where(:hover:not(:disabled)) { color: var(--foreground); }
-.viewer-btn.on, .viewer-btn[aria-pressed="true"] { background: var(--secondary); color: var(--black); }
+.viewer-btn:where(:hover:not(:disabled)) { color: var(--viewer-hover-ink, var(--foreground)); }
+.viewer-btn:is(.on, [aria-pressed="true"]) {
+  background: var(--viewer-active-backdrop, var(--secondary)); color: var(--viewer-active-ink, var(--black)); }
 .viewer-btn:disabled { opacity: 0.35; cursor: default; }
 .viewer-btn:focus-visible { outline: 2px solid var(--secondary); outline-offset: 2px; }
 .dz-sidebtn { font-size: 12px; font-weight: 700; }
@@ -859,6 +891,12 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .infogroup.collapsed .infogroup-body { display: none; }
 .infogroup-body .props div { padding: 1px 0; }
 .infogroup-body .infosec { margin-top: 8px; }
+.archive-contents { margin-bottom: 10px; padding: 6px 10px 8px; border: 1px solid var(--lifted); border-radius: 6px; }
+.archive-contents h3 { margin: 0 0 4px; font-size: inherit; }
+.archive-contents ul { list-style: none; padding: 0; margin: 0; }
+.archive-contents li { display: flex; justify-content: space-between; gap: 8px; padding-block: 2px; }
+.archive-contents li > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.archive-contents li > :last-child { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* details split: source images and node metadata arranged by the
  header's layout switcher (state.infoLayout). The separator lane (13px,
@@ -922,19 +960,21 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 /* vertical divider */
 .vz-divider { width: 1px; background: var(--foreground-dim); flex: 0 0 auto; }
 
-/* Text cannot resize these tracks. Only the body scrolls; the status and Run
-   allocations stay reserved even when empty or replaced by submission progress. */
-.vz-right { display: grid; grid-template-rows: minmax(0, 1fr) 3lh 38px;
-  gap: 10px; min-height: 0; line-height: 16px; }
-.vz-sidebar-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
+/* The body alone yields space to the fixed rows below it. */
+.vz-right { --vz-column-gap: 10px; display: flex; flex-direction: column;
+  gap: var(--vz-column-gap); min-height: 0; line-height: 16px; }
+.vz-right > * { flex: none; }
+.vz-sidebar-body { display: flex; flex: 1 1 0; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
 .vz-sidebar-body > * { flex: 0 0 auto; }
 .vz-count-group, .vz-naming-group { display: grid; gap: 4px; align-content: start; }
-.vz-messages { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px;
+.vz-messages { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 3lh auto; column-gap: 4px;
   min-height: 0; min-width: 0; font: 12px/16px system-ui; }
 .vz-message-content { min-width: 0; overflow: hidden; display: -webkit-box;
   -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .vz-messages .vz-message-content > p { margin: 0; font: inherit; overflow-wrap: anywhere; }
 .vz-messages > .vz-catalogue-retry { align-self: start; }
+.vz-status-group { display: grid; min-width: 0; gap: 4px; }
+.vz-auto-resolve { justify-self: start; max-width: 100%; min-width: 0; }
 .vz-rlabel { color: var(--foreground); font-size: 12px; font-weight: 400;
   margin-top: 10px; }
 .vz-rlabel:first-child { margin-top: 0; }
@@ -1050,6 +1090,13 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-image-tile:focus-visible { outline: 2px solid var(--secondary); }
 .vz-image-preview { position: absolute; inset: 0; background: var(--background-stage); border-radius: inherit; overflow: hidden; }
 .vz-image-tile > .vz-image-same { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 2px var(--attention); pointer-events: none; }
+.vz-image-burn { position: absolute; inset: 4px auto auto 4px; display: grid; place-items: center;
+  width: 16px; height: 16px; color: var(--warning); }
+.vz-image-burn.is-red { color: var(--negative); }
+.vz-image-burn svg { width: 13px; height: 13px; }
+.vz-image-burn-shape { fill: currentColor; stroke: var(--background-stage); stroke-width: 1px;
+  stroke-linejoin: round; paint-order: stroke; }
+.vz-image-burn-mark { fill: none; stroke: var(--background-stage); stroke-width: 1.25; stroke-linecap: round; }
 .vz-image-remove { position: absolute; top: 4px; right: 4px; opacity: 0; }
 .vz-image-rotate { position: absolute; inset: auto 4px 4px auto; opacity: 0; }
 .vz-image-tile:hover :is(.vz-image-remove, .vz-image-rotate), .vz-image-tile:focus-within :is(.vz-image-remove, .vz-image-rotate) { opacity: 1; }
@@ -1079,6 +1126,7 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-input-picker { position: relative; }
 .vz-input-popover { position: fixed; inset: auto; position-area: none;
   --vz-input-preferred-columns: 3;
+  --vz-input-chrome-width: 0px;
   --vz-input-preferred-width: calc(var(--vz-input-preferred-columns) * (var(--vz-input-tile-size) + var(--vz-input-gap)) - var(--vz-input-gap) + 34px);
   margin: 0; padding: 8px; width: var(--vz-input-preferred-width);
   background: var(--focused-background); color: var(--foreground);
@@ -1117,6 +1165,10 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-input-option:hover, .vz-image-tile:hover { outline: 2px solid var(--foreground); outline-offset: -2px; }
 .vz-input-list:focus-visible { outline: 2px solid var(--secondary); outline-offset: -2px; }
 .vz-input-option:focus-visible { outline-offset: -4px; }
+/* One layer owns every picker mark above the picture, including beside the
+   stable scrollbar gutter. Its grid preserves the original shared-cell layout. */
+.vz-input-overlay { position: absolute; inset: 0; display: grid; z-index: 1; transform: translateZ(0); pointer-events: none; }
+.vz-input-overlay .vz-size-badge { z-index: auto; transform: none; pointer-events: auto; }
 .vz-input-option .vz-image-same, .vz-input-selected { grid-area: 1 / 1; margin: 4px; padding: 1px 4px; border-radius: 3px; background: var(--backdrop); }
 .vz-input-option .vz-image-same { align-self: stretch; justify-self: stretch; margin: 0; padding: 0;
   background: transparent; border: 2px solid var(--attention); border-radius: inherit; pointer-events: none; }
@@ -1127,6 +1179,16 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-input-judgment.is-up { background: var(--positive); }
 .vz-input-judgment.is-favorite { background: var(--attention); }
 .vz-input-judgment.is-bookmark { background: var(--primary); }
+/* Every shape shares the bottom-left anchor. Give the badge its own layer above
+   the picture so Chromium paints it alongside the stable scrollbar gutter. */
+.vz-size-badge { position: absolute; inset: auto auto 0 0; width: 24px; height: 22px; display: flex; align-items: flex-end; padding: 0 0 4px 4px; z-index: 1; transform: translateZ(0); }
+.vz-size-badge > i { display: block; background: var(--secondary); border: 1px solid var(--background-stage); border-radius: 1.5px; }
+.vz-size-badge.is-small > i { width: 7px; height: 10px; }
+.vz-size-badge.is-square > i { width: 11px; height: 11px; background: var(--positive); }
+.vz-size-badge.is-large > i { width: 15px; height: 11px; }
+.vz-size-badge.is-mixed > i { width: 11px; height: 11px; border-radius: 50%; }
+.vz-size-badge.is-oversized > i { background: var(--negative); }
+.vz-size-badge:hover > i { box-shadow: 0 0 0 1px var(--foreground); }
 .vz-input-toolbar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .vz-input-toolbar > .text-field-control { flex: 1; min-width: 0; }
 .vz-input-filters { display: flex; align-items: center; flex: none; }
@@ -1142,6 +1204,15 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-thumbnail img { grid-area: 1 / 1; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .vz-input-tile { width: 100%; height: auto; aspect-ratio: 1; }
 .vz-input-tile .vz-input-option { grid-area: 1 / 1; }
+.feed-grid { position: relative; }
+.feed-grid-row { position: absolute; inset-inline: 0; display: grid; justify-content: center;
+  grid-template-columns: repeat(var(--feed-tile-columns), var(--feed-tile-size)); column-gap: var(--feed-tile-gap); }
+.feed-grid-tile { aspect-ratio: 1; height: auto; }
+.feed-grid-tile.on { border-color: var(--secondary); }
+.feed-grid-tile:focus-visible { outline: 2px solid var(--foreground); }
+.feed-grid-archive { place-items: center; padding: 4px; }
+.feed-grid-archive .archive-label { flex-direction: column; gap: 4px; }
+.feed-grid-archive .archive-label-name { font-size: 11px; }
 .vz-thumbnail-pending { grid-area: 1 / 1; align-self: center; justify-self: center;
   padding: 4px; text-align: center; font: 11px/14px system-ui; color: var(--foreground-mid); }
 .vz-thumbnail-pending:not(.vz-thumbnail-acquiring) { place-self: stretch; padding: 0; border-radius: inherit; }
@@ -1220,8 +1291,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-parameter:not(.on) { opacity: 0.55;
   background: color-mix(in srgb, var(--surface) 85%, transparent); }
 .vz-parameter-heading.vz-imgrow-head { display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content) auto;
   gap: 8px; align-items: center; cursor: default; }
+.vz-parameter-actions { display: flex; gap: 4px; align-items: center; }
 .vz-parameter.vz-off, .vz-parameter.vz-off .vz-parameter-heading { cursor: pointer; }
 .vz-parameter-name { min-width: 0; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
 .vz-parameter-name .vz-label { font: 400 13px/18px system-ui; }
@@ -1239,6 +1311,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vz-range-fields > .vz-range-field:last-child { margin-left: auto; }
 .vz-range-field .vz-row-inc { display: flex; gap: 4px; align-self: stretch; }
 .vz-field-help { margin: 0; color: var(--foreground-mid); font: 12px/16px system-ui; overflow-wrap: anywhere; }
+.vz-job-warnings { grid-column: 1 / -1; grid-row: 2; max-block-size: 6lh; overflow-y: auto; }
+.vz-burn-summary { margin: 4px 0 0; color: var(--warning); overflow-wrap: anywhere; }
+.vz-burn-summary.is-red { color: var(--negative); }
 .vz-parameter .vz-imgrow-body { padding-left: 0; }
 .vz-parameter .vz-rangewrap { margin-top: 0; }
 .vz-input-summary { margin: 0; color: var(--foreground); }
@@ -1299,6 +1374,9 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .vz-naming-feedback > p { margin: 0; font: inherit; }
 .vz-output-preview { grid-column: 1 / -1; display: grid; grid-template-rows: 1lh 1lh; gap: 4px; }
+.vz-seed-mode { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 8px; }
+.vz-seed-mode .mode-switch { justify-self: start; max-inline-size: 100%; }
+.vz-seed-hint { grid-column: 1 / -1; color: var(--foreground-mid); }
 .vz-output-empty { visibility: hidden; }
 .vz-output-example { color: var(--foreground); }
 .vz-queued { margin: 0 0 8px; font: 13px/18px system-ui; }
@@ -1317,18 +1395,22 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .confirm-actions { min-height: 28px; align-items: center; }
 .confirm-error { color: var(--negative); font-size: 12px; overflow-wrap: anywhere; }
 .delete-down-voted { min-width: 0; max-width: 100%; }
-.vz-run-slot { min-height: 0; min-width: 0; display: grid; grid-template-rows: minmax(0, 1fr); text-align: center; }
-.vz-run-slot > .vz-field-help { align-self: center; }
-.vz-submitting { display: flex; align-items: center; justify-content: center; gap: 8px; min-width: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.vz-run-slot, .vz-run-options { min-width: 0; display: flex; flex-direction: column; }
+.vz-run-slot { gap: var(--vz-column-gap); text-align: center; }
+.vz-run-options { gap: 4px; }
+.vz-submission-slot, .vz-run-action { display: flex; justify-content: center; min-width: 0; }
+.vz-submission-slot { min-height: var(--control-height-sm); }
+.vz-run-action { min-height: 38px; }
+.vz-input-scaling { display: grid; align-content: center; gap: 2px; text-align: start; }
+.vz-input-scaling label { display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding-inline: 4px; font: 12px/16px system-ui; cursor: pointer; }
+.vz-submitting { display: flex; align-items: center; justify-content: center; gap: 8px; min-width: 0; width: 100%; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.vz-cancel-run { align-self: center; padding: 4px 12px; white-space: nowrap; }
 .vz-submit-spinner { flex: none; }
 .vz-folder-controls > .vz-field-help { margin: 0; }
-#diffBar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
-#diffBar #diffModes { position: static; transform: none; }
-#diffCtl { justify-self: start; }
 .viewer-modes-slot, .viewer-control-slot { min-height: calc(var(--control-height-viewer) + 8px); display: grid; align-items: center; }
 .viewer-control-slot { width: calc(var(--control-height-viewer) + 8px); }
 .viewer-side-slot { width: 38px; }
-.viewer-keys { justify-self: end; margin-left: 0; }
 
 /* Shared native checkbox: the border and transparent gap never change state. */
 .checkbox { -webkit-appearance: none; appearance: none; box-sizing: border-box; position: relative;
@@ -1405,19 +1487,27 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .tabs-tab.is-active { background: var(--lifted); border-color: var(--secondary); }
 .tabs > .tabs-tab:focus-visible { outline: none; border-color: var(--secondary); box-shadow: inset 0 0 0 1px var(--secondary); }
 .vz-input-tabs { flex: 0 0 auto; min-width: 0; }
-.vz-input-summary { display: grid; grid-template-columns: max-content; align-items: center; gap: 12px;
-  flex: 0 0 auto; width: max-content; max-width: 100%; min-width: 0; overflow-x: auto; }
-.vz-input-summary:has(.vz-input-feeds) { grid-template-columns: max-content max-content; }
-.vz-input-summary > span:first-child { grid-area: 1 / 1; white-space: nowrap; }
-.vz-input-feeds { grid-area: 1 / 2; white-space: nowrap; }
-.vz-input-summary > [role="status"] { font: 12px/16px system-ui; }
-/* Loading text gets its own row, but cannot set the count/feed width floor. */
-.vz-input-activity { grid-column: 1 / -1; grid-row: 2; contain: inline-size; min-width: 0; color: var(--foreground-mid); }
-.vz-input-feeds .tabs { overflow: visible; }
+/* Reserve scrollbar height independently of the source labels' scroll extent. */
+.vz-input-tabs .tabs { overflow-x: scroll; }
+/* With feed controls, reserve a readable desktop measure for both columns.
+   The count can yield on narrower viewports without displacing either tab. */
+.vz-input-popover:has(.vz-input-feeds) { --vz-input-chrome-width: 372px; }
+.vz-input-summary { display: grid; grid-template-columns: minmax(0, 1fr);
+  align-items: center; column-gap: 8px; row-gap: 2px; flex: none; min-width: 0; }
+.vz-input-summary:has(.vz-input-feeds) { grid-template-columns: minmax(0, 1fr) fit-content(65%); }
+.vz-input-count, .vz-input-status { font: 12px/16px system-ui; }
+.vz-input-count { grid-area: 1 / 1; block-size: 1lh; font-variant-numeric: tabular-nums; }
+.vz-input-feeds { grid-area: 1 / 2; min-width: 0; }
+.vz-input-feeds .tabs { overflow: hidden; }
+.vz-input-feeds .tabs-tab { flex: 1 1 auto; }
+.vz-input-status { grid-area: 2 / 1 / 3 / -1; display: grid; align-items: center;
+  min-width: 0; block-size: var(--control-size); }
+.vz-input-status > * { grid-area: 1 / 1; min-width: 0; }
+.vz-input-activity { color: var(--foreground-mid); }
 .vz-input-source-panel { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
-.vz-input-status { margin: 6px 0; }
-.vz-input-failure { display: flex; align-items: center; gap: 6px; color: var(--error); }
-.vz-input-failure[hidden] { display: none; }
+.vz-input-failure { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center; gap: 6px; color: var(--error); }
+.vz-input-notices > [role="status"] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vz-thumbnail-acquiring { display: flex; align-items: center; justify-content: center; z-index: 1; background: var(--backdrop); pointer-events: none; }
 .vz-thumbnail-failed { min-width: 0; width: 100%; }
 .vz-thumbnail img { visibility: hidden; }
@@ -1641,10 +1731,15 @@ body:has(#diff:not([hidden])) #statusCol { bottom: 56px; }
 .vh-compact > .vz-thumbnail img { object-fit: cover; }
 .vh-option-text { display: grid; gap: 3px; min-width: 0; }
 .vh-option-head, .vh-option-detail { display: flex; gap: 12px; align-items: center; min-width: 0; }
-.vh-option-target { display: flex; gap: 5px; align-items: center; min-width: 0; flex: 1; font-size: 13px; }
-.vh-filename { display: flex; min-width: 0; white-space: nowrap; }
+.vh-option-target, .vh-option-filenames { display: flex; gap: 5px; align-items: center; min-width: 0; }
+.vh-option-target { flex: 1; font-size: 13px; }
+.vh-option-source { flex: 0 0 auto; max-inline-size: 45%; box-sizing: border-box; padding-inline: 6px;
+  border: 1px solid var(--border-strong); border-radius: 999px; background: var(--focused-background);
+  color: var(--foreground); font-size: 11px; }
+.vh-filename { display: flex; min-width: 0; overflow: hidden; white-space: nowrap; }
 .vh-filename > span:first-child { overflow: hidden; text-overflow: ellipsis; }
-.vh-filename > span:last-child { flex: 0 0 auto; }
+/* If even the filename tail is too wide, elide its start before its extension. */
+.vh-filename > span:last-child { flex: 0 0 auto; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .vh-target-count { flex: 0 0 auto; font-size: 12px; color: var(--foreground-mid); }
 .vh-option-head time { flex: 0 0 auto; color: var(--foreground-mid); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .vh-option-outcome { display: inline-flex; gap: 6px; flex: 0 0 auto; white-space: nowrap; color: var(--foreground-mid); }

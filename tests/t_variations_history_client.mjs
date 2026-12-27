@@ -1,10 +1,123 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
 import { editorRig } from "./helpers/variation-editor.mjs";
+import { preparedRun, singleJobHistory } from "./helpers/variation-history-stream.mjs";
 import { createRunId } from "../client-solid/features/variations/draft.js";
+import { makeVariationRecipe } from "../client-solid/features/variations/recipe.js";
 import { makeVariationSession } from "../client-solid/features/variations/session.js";
+import { problemText, variationProblem } from "../src/features/variations/problems.mjs";
 
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+
+Deno.test("history detail: independent owners reopen mutable receipts, partial errors and recovery", async () => {
+  const recipe = { exact: 9007199254740993n };
+  let current = { id: "a", recipe, effects: [{ state: "started" }] }, reads = 0;
+  const api = { historyDetail: async () => { reads++; return current; },
+    historyList: async () => ({ format: 1, items: [{ id: "a" }], nextCursor: null }),
+    historyFinish: async () => { current = { ...current, effects: [
+      { state: "confirmed", result: { promptId: "accepted-a" } },
+      { state: "partial", result: { promptId: "partial-b", nodeErrors: { n: "invalid" } } },
+    ] }; } };
+  const a = makeHistoryClient({ api }), b = makeHistoryClient({ api });
+  const uninterested = b.interest(); await b.refresh();
+  assertEquals((await b.detail("a")).effects, [{ state: "started" }]);
+  await a.finish("a"); await b.activate();
+  const row = b.state().items[0];
+  for (let i = 0; i < 3; i++) {
+    const result = await b.detail("a"); assertEquals(result, current); assert(result.recipe === recipe);
+  }
+  current = { ...current, effects: [{ state: "uncertain", reason: "interrupted at restart" }] };
+  await b.activate(); assert(b.state().items[0] === row);
+  assertEquals(await b.detail("a"), current); assertEquals(reads, 5);
+  uninterested(); await Promise.all([a.dispose(), b.dispose()]);
+});
+
+for (const rejectOld of [false, true]) for (const changedSummary of [false, true]) {
+  Deno.test(`history detail: obsolete ${rejectOld ? "error" : "success"} joins current flight (summary changed=${changedSummary})`, async () => {
+    const old = deferred(), fresh = deferred(), entered = deferred(); let reads = 0, revision = 0;
+    const owner = makeHistoryClient({ api: {
+      historyList: async () => ({ format: 1, items: [{ id: "a", revision }], nextCursor: null }),
+      historyDetail: () => { reads++; if (reads === 1) return old.promise; entered.resolve(); return fresh.promise; },
+    } });
+    await owner.refresh(); const row = owner.state().items[0];
+    const first = owner.detail("a"), joined = owner.detail("a"); await Promise.resolve(); assertEquals(reads, 1);
+    if (changedSummary) revision++;
+    await owner.refresh(); if (!changedSummary) assert(owner.state().items[0] === row);
+    const next = owner.detail("a"); await entered.promise;
+    if (rejectOld) old.reject(new Error("obsolete error")); else old.resolve({ id: "a", effects: ["started"] });
+    // Let obsolete acceptance redirect before another caller joins the held read.
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    const alsoNext = owner.detail("a"); assertEquals(reads, 2);
+    const current = { id: "a", effects: ["receipt", "node error"], exact: 9007199254740993n };
+    fresh.resolve(current);
+    for (const result of await Promise.all([first, joined, next, alsoNext])) assert(result === current);
+    await owner.detail("a"); assertEquals(reads, 3, "settled detail is never cached");
+    await owner.dispose();
+  });
+}
+
+Deno.test("history detail: stale waiter starts a fresh read after refresh without a second inspector", async () => {
+  const old = deferred(); let reads = 0;
+  const current = { id: "a", effects: ["unknown"] };
+  const owner = makeHistoryClient({ api: { historyDetail: () => ++reads === 1 ? old.promise : current,
+    historyList: async () => ({ format: 1, items: [{ id: "a" }], nextCursor: null }) } });
+  const pending = owner.detail("a"); await owner.refresh(); old.resolve({ id: "a", effects: ["started"] });
+  assertEquals(await pending, current); assertEquals(reads, 2); await owner.dispose();
+});
+
+for (const rejected of [false, true]) Deno.test(`history detail: obsolete reply after newer settlement reacquires (${rejected})`, async () => {
+  const old = deferred(); let reads = 0;
+  const current = { id: "a", effects: [{ state: "uncertain" }] };
+  const owner = makeHistoryClient({ api: { historyDetail: () => ++reads === 1 ? old.promise : current,
+    historyList: async () => ({ format: 1, items: [{ id: "a" }], nextCursor: null }) } });
+  const pending = owner.detail("a"); await owner.refresh();
+  assertEquals(await owner.detail("a"), current);
+  if (rejected) old.reject(new Error("old error")); else old.resolve({ id: "a", effects: ["started"] });
+  assertEquals(await pending, current); assertEquals(reads, 3); await owner.dispose();
+});
+
+Deno.test("history detail: rejected list observation leaves the current flight valid", async () => {
+  const gate = deferred(); let reads = 0;
+  const owner = makeHistoryClient({ api: { historyDetail: () => { reads++; return gate.promise; },
+    historyList: async () => ({ format: 2, items: [], nextCursor: null }) } });
+  const first = owner.detail("a"); await owner.refresh(); const second = owner.detail("a");
+  const current = { id: "a", effects: ["receipt"] }; gate.resolve(current);
+  assertEquals(await first, current); assertEquals(await second, current); assertEquals(reads, 1);
+  assert(owner.state().error.includes("Unsupported history response")); await owner.dispose();
+});
+
+for (const retire of ["remove", "dispose"]) for (const rejected of [false, true]) {
+  Deno.test(`history detail: ${retire} fences pending ${rejected ? "error" : "success"}`, async () => {
+    const gate = deferred(); let reads = 0;
+    const owner = makeHistoryClient({ api: { historyDetail: () => { reads++; return gate.promise; }, historyRemove: async () => {} } });
+    const pending = owner.detail("a"), observed = assertRejects(() => pending, Error, "History entry unavailable");
+    await owner[retire]("a");
+    if (rejected) gate.reject(new Error("obsolete transport")); else gate.resolve({ id: "a" });
+    await observed; await assertRejects(() => owner.detail("a"), Error, "History entry unavailable");
+    assertEquals(reads, 1); await owner.dispose();
+  });
+}
+
+Deno.test("history detail: own finish invalidates even if list refresh fails; pagination does not", async () => {
+  const gate = deferred(); let reads = 0, failList = false;
+  const owner = makeHistoryClient({ api: {
+    historyList: async before => { if (failList) throw new Error("offline"); return { format: 1, items: [{ id: before ? "b" : "a" }], nextCursor: before ? null : "next" }; },
+    historyDetail: () => ++reads === 1 ? gate.promise : { id: "a", effects: ["finished"] }, historyFinish: async () => ({}),
+  } });
+  await owner.refresh(); const first = owner.detail("a"); await owner.more(); const joined = owner.detail("a");
+  assertEquals(reads, 1); failList = true; await owner.finish("a"); gate.resolve({ id: "a", effects: ["started"] });
+  assertEquals(await first, { id: "a", effects: ["finished"] }); assertEquals(await joined, await first);
+  assertEquals(reads, 2); await owner.dispose();
+});
+
+Deno.test("history detail: current errors retain inspect context and the next read retries", async () => {
+  let reads = 0;
+  const owner = makeHistoryClient({ api: { historyDetail: () => { if (++reads === 1) throw new Error("offline"); return { id: "a" }; } } });
+  const error = await assertRejects(() => owner.detail("a"));
+  assertEquals(error.problem.code, "history-open"); assertEquals(error.problem.operation, "inspect");
+  assertEquals(await owner.detail("a"), { id: "a" }); assertEquals(reads, 2); await owner.dispose();
+});
+
 for (const permanent of [false, true]) Deno.test(`history disposal: admitted late opens drain bounded serial cleanup (${permanent})`, async () => {
   const gate = deferred(), entered = deferred(), finish = deferred(); let calls = 0, settled = false;
   const record = { id: "a", leaseId: "late" };
@@ -19,7 +132,7 @@ for (const permanent of [false, true]) Deno.test(`history disposal: admitted lat
   const results = await drain; await rejected;
   assertEquals(calls, 2); assertEquals(results.map(r => r.status), [permanent ? "rejected" : "fulfilled"]);
   assertEquals(!!owner.retained("a", "late"), permanent);
-  if (permanent) assert(owner.state().error.includes("still offline"));
+  if (permanent) assertEquals(owner.state().cleanupProblem?.code, "history-cleanup");
   else { await owner.release(record); assertEquals(calls, 2, "acknowledged lease cannot be re-enrolled"); }
 });
 Deno.test("history disposal: multiple acquisitions, POST rejection, joined release and a later retry pass", async () => {
@@ -82,6 +195,81 @@ Deno.test("history client: failed releases remain owned, coalesce and retry at d
   assert(owner.retained("a", "owned"), "failed release cannot forget the lease");
   fail = false; await owner.dispose();
   assertEquals(calls, 2); assertEquals(owner.retained("a", "owned"), null);
+});
+
+Deno.test("history cleanup: one warning from the first failure until the last affected lease is acknowledged", async () => {
+  const gates = [deferred(), deferred()], fail = new Set(["lease-a", "lease-b"]), attempts = [], transitions = [], otherNotices = [];
+  const cleanup = variationProblem("history-cleanup", { severity: "warning", phase: "cleanup" });
+  const owner = makeHistoryClient({ api: {
+    historyOpen: async id => ({ id, leaseId: `lease-${id}` }),
+    async historyRelease(_id, leaseId) {
+      attempts.push(leaseId);
+      if (attempts.length <= 2) await gates[attempts.length - 1].promise;
+      if (fail.has(leaseId)) throw new Error(`HTTP 503 ${leaseId}`);
+    },
+  }, notifyProblem: problem => otherNotices.push(problem), notifyCleanup: problem => transitions.push(problem) });
+  const [a, b, active] = await Promise.all([owner.open("a"), owner.open("b"), owner.open("active")]);
+  const releasing = [owner.release(a), owner.release(b)].map(p => assertRejects(() => p, Error, "HTTP 503"));
+  assertEquals(owner.state().cleanupProblem, null, "in-flight first attempts do not warn");
+  assertEquals(transitions, []);
+  gates[0].resolve(); await releasing[0];
+  assertEquals(problemText(owner.state().cleanupProblem), "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.");
+  assertEquals(transitions, [cleanup]);
+  gates[1].resolve(); await releasing[1];
+  const unrelated = variationProblem("run-retired"); owner.notice("other", unrelated);
+  assertEquals(owner.state().problems, [unrelated]); assertEquals(otherNotices, [unrelated]);
+  fail.delete("lease-a"); await owner.activate();
+  assertEquals(owner.retained(a.id, a.leaseId), null);
+  assertEquals(owner.state().cleanupProblem, cleanup); assertEquals(transitions, [cleanup]);
+  fail.clear(); await owner.retryCleanup();
+  assertEquals(owner.state().cleanupProblem, null); assertEquals(transitions, [cleanup, null]);
+  assertEquals(attempts, [a.leaseId, b.leaseId, a.leaseId, b.leaseId, b.leaseId]);
+  assertEquals(owner.state().problems, [unrelated]); assertEquals(owner.retained(active.id, active.leaseId), active);
+  await owner.dispose();
+});
+
+Deno.test("history cleanup: each Run captures once without waiting for a failed or held retry", async () => {
+  const failed = deferred(), failureSettled = deferred(), confirmed = deferred();
+  const leases = [], begun = [], prepared = [], notices = [];
+  let observingFailure = false;
+  const owner = makeHistoryClient({ api: {
+    historyOpen: id => ({ id, leaseId: `lease-${id}` }),
+    historyRelease(_id, leaseId) {
+      leases.push(leaseId);
+      if (leases.length === 1) throw new Error("offline");
+      return leases.length === 2 ? failed.promise : confirmed.promise;
+    },
+    historyBegin: ({ runId }) => { begun.push(runId); },
+    historyPrepare: runId => { prepared.push(runId); return preparedRun(runId, 1, 1); },
+  }, changed() { if (observingFailure) failureSettled.resolve(); }, notifyCleanup(problem) { notices.push(problem?.code ?? null); } });
+  const pending = await owner.open("pending"), active = await owner.open("active");
+  await assertRejects(() => owner.release(pending), Error, "offline");
+  const snapshot = makeVariationRecipe().capture(), targets = [{ id: "fake:image.png", host: "fake", filename: "image.png" }];
+  const capture = () => {
+    const runId = createRunId();
+    return [runId, owner.capture({ runId, snapshot, targets }, new Map(), () => {})];
+  };
+  const [firstId, first] = capture();
+  await Promise.resolve();
+  assertEquals(leases, [pending.leaseId, pending.leaseId], "capture starts the background retry");
+  assertEquals(await first, preparedRun(firstId, 1, 1), "capture finishes while cleanup is still held");
+  observingFailure = true;
+  failed.reject(new Error("still offline"));
+  await failureSettled.promise;
+  assertEquals(notices, ["history-cleanup"], "failed retry keeps the same warning");
+
+  const [nextId, next] = capture();
+  assertEquals(await next, preparedRun(nextId, 1, 1));
+  assertEquals(leases, Array(3).fill(pending.leaseId), "no duplicate retries or active lease release");
+  assertEquals(owner.state().cleanupProblem?.code, "history-cleanup");
+  const joined = owner.activate();
+  confirmed.resolve(); assertEquals((await joined).map(result => result.status), ["fulfilled"]);
+  assertEquals(leases, Array(3).fill(pending.leaseId), "focus joins the pending Run retry");
+  assertEquals(notices, ["history-cleanup", null]);
+  assertEquals(owner.retained(pending.id, pending.leaseId), null);
+  assertEquals(owner.retained(active.id, active.leaseId), active);
+  assertEquals(begun, [firstId, nextId]); assertEquals(prepared, begun);
+  await owner.dispose();
 });
 
 Deno.test("history opening: Store composition containers never alias the exact-JSON leased read model", async () => {
@@ -147,40 +335,27 @@ Deno.test("history client: pagination/error recovery and retired late-open lease
   const pending = owner.open("a"); owner.dispose(); resolveOpen({ id: "a", leaseId: "late" });
   await assertRejects(() => pending, Error, "unavailable"); assertEquals(released, [["a", "late"]]);
 });
-Deno.test("history plans: engine-correlated request proof is mandatory outside unchanged v2 acknowledgement", async () => {
-  const baseline = editorRig();
-  for (const echo of [true, false]) {
-    const history = { capture: () => ({}), plans(ticket) {
-      return [{ target: ticket.targets[0], request: { id: ticket.targets[0].id, host: "fake", filename: "image.png", ranges: { "n.denoise": { enabled: true, min: .9, max: .9, increment: .1 } }, imageParams: {}, prefix: "", suffix: "",
-        context: baseline.context, acknowledgement: { version: 2, runId: ticket.runId, requestId: createRunId() }, history: { id: ticket.runId, snapshotHash: "a".repeat(64), targetIndex: 0, planHash: "b".repeat(64) } }, expectedTotal: 1 }];
-    }, finish() {} };
-    const rig = editorRig({ history, run: async request => {
-      const response = await baseline.services.run(request);
-      return { ...response, data: { ...response.data, ...(echo ? { history: request.history } : {}) } };
-    } });
+Deno.test("history proof: the unchanged v2 acknowledgement is insufficient without the engine manifest binding", async () => {
+  for (const bound of [true, false]) {
+    const history = singleJobHistory({ proofHeader: header => bound ? header : { ...header, manifestDigest: undefined } });
+    const rig = editorRig({ history });
     rig.editor.setEnabled("n.denoise", true);
-    assertEquals((await rig.editor.run()).adopted, echo); assertEquals(rig.editor.dirty(), !echo);
-    rig.editor.dispose();
+    const result = await rig.editor.run();
+    assertEquals(result.submitted, 1, "the journal confirms effects regardless of proof verification");
+    assertEquals(result.adopted, bound); assertEquals(rig.editor.dirty(), !bound);
+    rig.editor.dispose(); await history.dispose();
   }
-  baseline.editor.dispose();
 });
 Deno.test("run end: the outcome appears together with the end of running, after the saved run is finished", async () => {
-  const baseline = editorRig();
   for (const failing of [false, true]) {
     const entered = deferred(), gate = deferred();
-    const history = { capture: () => ({}), plans(ticket) {
-      return [{ target: ticket.targets[0], request: { id: ticket.targets[0].id, host: "fake", filename: "image.png", ranges: { "n.denoise": { enabled: true, min: .9, max: .9, increment: .1 } }, imageParams: {}, prefix: "", suffix: "",
-        context: baseline.context, acknowledgement: { version: 2, runId: ticket.runId, requestId: createRunId() }, history: { id: ticket.runId, snapshotHash: "a".repeat(64), targetIndex: 0, planHash: "b".repeat(64) } }, expectedTotal: 1 }];
-    }, finish() { entered.resolve(); return gate.promise; } };
-    const rig = editorRig({ history, run: async request => {
-      const response = await baseline.services.run(request);
-      return { ...response, data: { ...response.data, history: request.history } };
-    } });
+    const history = singleJobHistory({ beforeFinish() { entered.resolve(); return gate.promise; } });
+    const rig = editorRig({ history });
     rig.editor.setEnabled("n.denoise", true);
     const running = rig.editor.run();
     await entered.promise;
     assertEquals([rig.editor.result(), rig.editor.running()], [null, true], "no outcome while the run is still finishing");
-    assertEquals(rig.timers.filter(timer => timer.active).length, 0, "no automatic close before the run has ended");
+    assertEquals(rig.timers.filter(timer => timer.active && timer.ms === 3000).length, 0, "no automatic close before the run has ended");
     if (failing) gate.reject(new Error("offline")); else gate.resolve();
     await running;
     assertEquals(rig.editor.running(), false);
@@ -189,29 +364,24 @@ Deno.test("run end: the outcome appears together with the end of running, after 
     // The result line shows `reason` when present; a history failure must be visible there too.
     assertEquals((rig.editor.result().reason || "").includes("Could not save the final history status"), failing);
     assertEquals(rig.timers.filter(timer => timer.active).length, failing ? 0 : 1, "the automatic close starts once the run has fully ended, never over a history error");
-    rig.editor.dispose();
+    rig.editor.dispose(); await history.dispose();
   }
-  baseline.editor.dispose();
 });
 Deno.test("run end: a run with failures never starts the automatic close, even with no edits since an accepted run", async () => {
-  const baseline = editorRig();
   let fail = false;
-  const history = { capture: () => ({}), plans(ticket) {
-    return [{ target: ticket.targets[0], request: { id: ticket.targets[0].id, host: "fake", filename: "image.png", ranges: { "n.denoise": { enabled: true, min: .9, max: .9, increment: .1 } }, imageParams: {}, prefix: "", suffix: "",
-      context: baseline.context, acknowledgement: { version: 2, runId: ticket.runId, requestId: createRunId() }, history: { id: ticket.runId, snapshotHash: "a".repeat(64), targetIndex: 0, planHash: "b".repeat(64) } }, expectedTotal: 1 }];
-  }, finish() {} };
-  const rig = editorRig({ history, run: async request => {
-    if (fail) return { ok: false, status: 502, data: { error: "ComfyUI 404: not found" } };
-    const response = await baseline.services.run(request);
-    return { ...response, data: { ...response.data, history: request.history } };
-  } });
+  const history = singleJobHistory({ beforeRun: () => fail ? variationProblem("enqueue-rejected", { detail: "ComfyUI 404: not found" }) : null });
+  const rig = editorRig({ history });
   rig.editor.setEnabled("n.denoise", true);
   assertEquals((await rig.editor.run()).adopted, true);
   assertEquals(rig.timers.filter(timer => timer.active).length, 1);
-  for (const timer of rig.timers) timer.active = false;
+  // An adopted saved Run removes its targets. An explicit Run-on choice
+  // restores that cohort without changing the accepted recipe revision.
+  assert(rig.editor.setDestination(rig.context.origin));
+  rig.editor.installCatalogue({ ...rig.catalogue, destination: { origin: rig.context.origin, missing: [], conflicts: {} } });
+  assertEquals(rig.editor.dirty(), false);
   fail = true;
   assertEquals((await rig.editor.run()).status, "failed");
   assert(rig.editor.result().text.includes("ComfyUI 404"), rig.editor.result().text);
   assertEquals(rig.timers.filter(timer => timer.active).length, 0, "the failure stays on screen");
-  rig.editor.dispose(); baseline.editor.dispose();
+  rig.editor.dispose(); await history.dispose();
 });

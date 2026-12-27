@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { CDP, collectPageErrors, sleep } = require('./cdp.cjs');
+const { withHeldDetectorReplies } = require('./resource-readiness.cjs');
 const ENGINE = process.env.E2E_ENGINE ?? 'http://127.0.0.1:18460';
 const DETECTOR = process.env.E2E_DETECTOR ?? 'http://127.0.0.1:18463';
 const FAKE = process.env.E2E_FAKE ?? 'http://127.0.0.1:18461';
@@ -210,20 +211,20 @@ const fixtures = { a: [[256, 256, 160], [75, 75, 32]], b: [[210, 210, 40], [360,
     await page.poll(`document.querySelector('.dz-a .face-selected.is-anchor')`);
     console.log('service failure retry reaches actual selected face');
     // Retire a pending image and configuration through production commands.
-    await config({ delay: 1200 });
-    const beforeNavigation=(await requests()).length;
-    await page.goto(ENGINE+'/diff#faces#multi-a.png:faces#multi-b.png');
-    await page.poll(`(async()=>${KZ}.state.diff.open)()`);
-    await invoke('workbench.mode',{mode:'two-up'});await invoke('workbench.alignment',{mode:'face'});
-    await page.clickAt('#faceDetection');
-    await page.poll(`document.querySelector('.face-status')?.dataset.phase==='pending'`);
-    await requestAfter(beforeNavigation);
-    await invoke('entry.select',{source:'faces',file:'single.png'});
-    await invoke('faces.settings.edit', { value: DETECTOR + '/v2' }); await invoke('faces.settings.save');
+    await withHeldDetectorReplies(page, async () => {
+      const beforeNavigation=(await requests()).length;
+      await page.goto(ENGINE+'/diff#faces#multi-a.png:faces#multi-b.png');
+      await page.poll(`(async()=>${KZ}.state.diff.open)()`);
+      await invoke('workbench.mode',{mode:'two-up'});await invoke('workbench.alignment',{mode:'face'});
+      await page.clickAt('#faceDetection');
+      await page.poll(`document.querySelector('.face-status')?.dataset.phase==='pending'`);
+      await requestAfter(beforeNavigation);
+      await invoke('entry.select',{source:'faces',file:'single.png'});
+      await invoke('faces.settings.edit', { value: DETECTOR + '/v2' }); await invoke('faces.settings.save');
+    });
     await page.poll(`document.querySelector('.dz-a .face-selected.is-anchor')`, 20000);
     assert.equal(await count('a'), 1, 'retired multi-face result cannot overlay current single-face pixels');
     assert.equal(await invoke('faces.use', retired), false);
-    await config({ delay: 0 });
     // Same-name input/output addressing uses different actual bytes.
     const input = Buffer.from(await (await fetch(DETECTOR + '/fixtures/multi-b.png')).arrayBuffer());
     const form = new FormData(); form.set('image', new Blob([input]), 'face-same.png');
@@ -316,14 +317,16 @@ const fixtures = { a: [[256, 256, 160], [75, 75, 32]], b: [[210, 210, 40], [360,
     } finally { await page.evaluate(`window.releaseContentInference?.();window.restoreContentFetch?.()`).catch(()=>{});fs.writeFileSync(mutableFile,original); }
     // Source removal retires in-flight work; re-adding the same name creates a
     // different source lifetime and cannot inherit the removed source's face IDs.
-    await config({delay:1000}); const beforeRemoval=(await requests()).length; await open();
-    await page.poll(`document.querySelector('.face-status')?.dataset.phase==='pending'`);
-    await requestAfter(beforeRemoval);
-    await invoke('source.remove',{id:'faces'});
-    await sleep(1200);
+    await withHeldDetectorReplies(page, async () => {
+      const beforeRemoval=(await requests()).length; await open();
+      await page.poll(`document.querySelector('.face-status')?.dataset.phase==='pending'`);
+      await requestAfter(beforeRemoval);
+      await invoke('source.remove',{id:'faces'});
+    });
+    await frames();
     assert.equal(await state(`Object.hasOwn(${KZ}.state.hosts,'faces')`),false);
     await invoke('source.add',{name:'faces',address:'folder:'+(process.env.FACE_FIXTURES??'/work/tests/.tmp-runtime/face-fixtures')});
-    await config({delay:0}); await open();
+    await open();
     await page.poll(`document.querySelectorAll('.dz-a .face-selected').length===2`,20000);
     assert.equal(await anchor('a'),null); assert.equal(await anchor('b'),null);
     assert.equal(await invoke('faces.use',retired),false);
@@ -349,11 +352,12 @@ const fixtures = { a: [[256, 256, 160], [75, 75, 32]], b: [[210, 210, 40], [360,
     fs.writeFileSync(path.join(E, 'consumer-proofs.json'), JSON.stringify({ proofs, requests:await requests(), errors }, null, 2));
     console.log('FACE ALIGNMENT CONSUMER: ALL PASS');
   } catch (error) {
-    await capture('failure').catch(()=>{});
+    await require('./failure-report.cjs').reportFailure(error, [() => capture('failure'), async () => {
     const consumer = await page.evaluate(`(async()=>({alignment:${KZ}.state.diff.alignment,selector:document.querySelector('#diffAlignment')?.value,
       status:document.querySelector('.face-status')?.textContent,pair:${KZ}.state.diffPair(),
       sources:Object.keys(${KZ}.state.hosts),images:[...document.querySelectorAll('#diffStage img')].map(i=>({src:i.src,w:i.naturalWidth,h:i.naturalHeight}))}))()`).catch(()=>null);
     fs.writeFileSync(path.join(E, 'failure.json'), JSON.stringify({ message:String(error.stack), errors, proofs,consumer }, null, 2));
+    }]);
     throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

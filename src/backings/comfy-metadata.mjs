@@ -13,7 +13,7 @@ export function interpretHeaders(response) {
   const rawSize = h.get("Content-Length"), lm = h.get("Last-Modified"), etag = h.get("ETag");
   const size = rawSize === null ? null : /^(0|[1-9]\d*)$/.test(rawSize) && Number.isSafeInteger(Number(rawSize)) ? Number(rawSize) : NaN;
   const atMs = parseHttpDate(lm);
-  return { stamp: etag ?? (lm || rawSize ? `${lm}|${rawSize}` : null), size,
+  return { stamp: etag || (atMs !== null && !Number.isNaN(size) ? `${lm}|${rawSize}` : null), size,
     modified: atMs === null ? null : { atMs, precisionMs: 1000, source: "http-last-modified" } };
 }
 
@@ -32,8 +32,8 @@ export function makeMetadataCollector({ urlFor, fetcher = fetch, signal: ownerSi
         if (stopped || job.signal?.aborted || ownerSignal?.aborted) throw cancelled();
         return fetcher(urlFor(job.name, job.kind), { method: "HEAD", headers: { "Accept-Encoding": "identity", "Cache-Control": "no-cache" },
           cache: "no-store", signal: job.controller.signal });
-      }).then((response) => {
-        response?.body?.cancel().catch(() => {});
+      }).then(async function settleHead(response) {
+        await response?.body?.cancel().catch(() => {});
         if (job.done) return;
         if (!response || !Number.isInteger(response.status)) throw fail("malformed-response", job.name, "Invalid HEAD response");
         if (response.status === 404) { job.finish(null, { kind: "not-found", name: job.name, status: 404, reason: "source-not-found" }); return; }

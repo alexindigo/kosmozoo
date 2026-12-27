@@ -19,7 +19,10 @@ module.exports = async ({ page, KZ, check, capture, control }) => {
       await page.mouse('mouseMoved', p.x, p.y);
       try { await page.poll(`window.__viewerButtons[${index}].matches(':hover')`); }
       catch (error) {
-        throw new Error(`hover ${index}: ${JSON.stringify(await page.evaluate(`(() => { const b = window.__viewerButtons[${index}], r = b.getBoundingClientRect(); return { button: b.outerHTML, connected: b.isConnected, rect: { x: r.x, y: r.y, w: r.width, h: r.height }, hit: document.elementFromPoint(${p.x}, ${p.y})?.outerHTML.slice(0, 300), viewport: [innerWidth, innerHeight] }; })()`))}`);
+        await require('./failure-report.cjs').reportFailure(error, [async () => {
+          console.error(`hover ${index}:`, await page.evaluate(`(() => { const b = window.__viewerButtons[${index}], r = b?.getBoundingClientRect(); return { button: b?.outerHTML, connected: b?.isConnected, rect: r?.toJSON(), hit: document.elementFromPoint(${p.x}, ${p.y})?.outerHTML.slice(0, 300), viewport: [innerWidth, innerHeight] }; })()`));
+        }]);
+        throw error;
       }
     };
     const reference = await page.evaluate(`window.__viewerButtons.findIndex(b => b.closest('#diffModes'))`);

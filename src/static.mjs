@@ -1,7 +1,7 @@
 // src/static.mjs — serve the client SPA and static assets.
 
 import { join, normalize, extname, relative } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const CLIENT_ROOT = fileURLToPath(new URL("../client", import.meta.url));
@@ -12,7 +12,7 @@ const SOLID_ROOT = fileURLToPath(new URL("../client-solid-dist", import.meta.url
 
 // /shared/<name> exposes SELECTED src modules to the browser — one
 // implementation, engine and client. Allow-listed, never the whole dir.
-const SHARED_ALLOW = new Set(["extractor.mjs", "backings/mime.mjs", "entry-path.mjs", "source-origin.mjs", "version.mjs", "detection-result.mjs", "content-hash.mjs", "parameters.mjs", "graph.mjs", "features/variations/shared.mjs", "features/variations/compile.mjs", "features/variations/recipe-model.mjs", "features/variations/recipe-compile.mjs", "features/variations/history-codec.mjs", "features/variations/problems.mjs", "features/variations/limits.mjs"]);
+const SHARED_ALLOW = new Set(["extractor.mjs", "backings/mime.mjs", "entry-path.mjs", "source-origin.mjs", "version.mjs", "detection-result.mjs", "content-hash.mjs", "parameters.mjs", "graph.mjs", "features/variations/shared.mjs", "features/variations/compile.mjs", "features/variations/recipe-model.mjs", "features/variations/recipe-compile.mjs", "features/variations/history-codec.mjs", "features/variations/problems.mjs", "features/variations/limits.mjs", "features/variations/burn-graph.mjs", "features/variations/model-identity.mjs", "features/variations/graph-compatibility.mjs"]);
 const SRC_ROOT = fileURLToPath(new URL("./", import.meta.url));
 
 const MIME = {
@@ -28,11 +28,13 @@ const MIME = {
 
 // one serve-from-root helper: containment by path computation, never prefix
 // strings; js/css/etc content types; no-cache for dev.
-async function serveFrom(root, name) {
+function serveFrom(root, name) {
   const full = normalize(join(root, name));
   if (relative(root, full).startsWith("..")) return new Response("forbidden", { status: 403 });
   try {
-    const body = await readFile(full);
+    // Static assets must remain available even when outbound DNS occupies the
+    // runtime's asynchronous filesystem worker pool.
+    const body = readFileSync(full);
     const headers = new Headers();
     const mime = MIME[extname(full)];
     if (mime) headers.set("Content-Type", mime);
@@ -56,7 +58,7 @@ export async function serveStatic(pathname) {
   // modules resolve from the dist tree too. Everything the dist doesn't
   // have falls through to the client tree (css, vendor, /js, logos).
   const p = (pathname === "/" || pathname === "/diff") ? "/index.html" : pathname;
-  const fromDist = await serveFrom(SOLID_ROOT, p);
+  const fromDist = serveFrom(SOLID_ROOT, p);
   if (fromDist.status !== 404) return fromDist;
   return serveFrom(CLIENT_ROOT, p);
 }

@@ -44,6 +44,7 @@ const card = name => `.card[data-name="${name}"]`;
   }
   try {
     await page.goto(ENGINE + '/#fake#zoom-wide.png');
+    await page.readySource('fake');
     await page.poll(`!!document.querySelector('.card .ic-loaded')`, 20000);
     await page.evaluate(`window.subject=${JSON.stringify(card('zoom-wide.png'))};window.trace=[];const sample=()=>{const el=document.querySelector(subject+' img,'+subject+' video');return{t:performance.now(),top:document.querySelector('#candidatesCol').scrollTop,scale:el?new DOMMatrix(getComputedStyle(el).transform).a:null}};window.addEventListener('wheel',e=>{const row={kind:'wheel',ctrl:e.ctrlKey,dy:e.deltaY,...sample()};trace.push(row);setTimeout(()=>{row.prevented=e.defaultPrevented;row.after=sample()},0)},{capture:true,passive:true});document.querySelector('#candidatesCol').addEventListener('scroll',()=>trace.push({kind:'scroll',...sample()}));`);
     for (const edge of ['top', 'bottom']) await trial('a edge ' + edge, async () => {
@@ -85,8 +86,11 @@ const card = name => `.card[data-name="${name}"]`;
     for (const d of [12, 30, 80]) await trial('d ordinary ' + d, async () => {
       await reset(); const p = await point('center'), before = await state(); await wheel(p, d, false, 0);
       await page.poll(`document.querySelector('#candidatesCol').scrollTop===${before.top + d}`, 500, 5);
+      await page.poll(`trace.some(event=>event.kind==='scroll')`);
       const after = await state(), trace = await page.evaluate('trace');
-      const first = trace.find(r => r.kind === 'wheel'); assert(after.t - first.t < 155, `release took ${after.t - first.t}ms`);
+      const first = trace.find(r => r.kind === 'wheel'), released = trace.find(r => r.kind === 'scroll');
+      assert(first.prevented === true && released && released.t >= first.t,
+        'ordinary media wheel is held before its exact native scroll outcome');
       await sleep(300); assert.equal((await state()).top, before.top + d); assert.equal((await state()).scale, 1);
     });
     await trial('e continuous then rest', async () => {

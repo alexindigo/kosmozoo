@@ -96,6 +96,8 @@ const PATHS = {
   <path d="M4 18h16" />`,
   "layout-split": `<rect x="3" y="3" width="18" height="18" rx="2" />
   <line x1="15" y1="3" x2="15" y2="21" />`,
+  "feed-cards": `<rect x="4" y="3" width="16" height="8" rx="1.5" /><rect x="4" y="14" width="16" height="7" rx="1.5" />`,
+  "feed-grid": `<rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" />`,
   "layout-stacked": `<rect x="3" y="3" width="18" height="18" rx="2" />
   <line x1="3" y1="15" x2="21" y2="15" />`,
   "layout-rev": `<rect x="3" y="3" width="18" height="18" rx="2" />
@@ -115,6 +117,9 @@ const PATHS = {
   <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" />
   <path d="M7 11l5 5l5 -5" />
   <path d="M12 4l0 12" />`,
+  "archive": `<path d="M5 3h10l4 4v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z" />
+  <path d="M15 3v4h4M10 4v1m2 1v1m-2 1v1m2 1v1m-2 1v1" />
+  <rect x="9" y="15" width="4" height="3" rx="1" />`,
   "rotate-clockwise-2": `<path d="M9 4.55a8 8 0 0 1 6 14.9m0 -4.45v5h5" />
   <path d="M5.63 7.16l0 .01" />
   <path d="M4.06 11l0 .01" />

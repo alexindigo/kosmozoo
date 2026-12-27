@@ -1,6 +1,7 @@
 // Sticky belongs to layout, including fitting cards entering from below.
 const fs = require('node:fs');
 const { workPath } = require('./paths.cjs');
+const { recordTallVideo } = require('./video-fixture.cjs');
 
 module.exports = async ({ page, KZ, check, capture, control }) => {
   const prefix = 'sticky-mixed-';
@@ -14,19 +15,7 @@ module.exports = async ({ page, KZ, check, capture, control }) => {
   const frame = `(async () => { await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); })()`;
   try {
     // Real tall video bytes, using the existing fake's mutable-byte seam.
-    const video = await page.evaluate(`(async () => {
-      const canvas = document.createElement('canvas'); canvas.width = 1080; canvas.height = 1920;
-      const ctx = canvas.getContext('2d'); ctx.fillStyle = '#285770'; ctx.fillRect(0, 0, 1080, 1920);
-      ctx.fillStyle = '#477b65'; ctx.fillRect(540, 0, 540, 1920);
-      const stream = canvas.captureStream(10), chunks = [];
-      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-      recorder.ondataavailable = e => chunks.push(e.data);
-      const stopped = new Promise(r => recorder.onstop = r); recorder.start();
-      await new Promise(r => setTimeout(r, 500)); recorder.stop(); await stopped;
-      stream.getTracks().forEach(track => track.stop());
-      let binary = ''; for (const byte of new Uint8Array(await new Blob(chunks).arrayBuffer())) binary += String.fromCharCode(byte);
-      return btoa(binary);
-    })()`);
+    const video = await page.evaluate(`(${recordTallVideo.toString()})()`);
     for (const i of [6, 18, 30]) {
       const name = `${prefix}${String(i).padStart(2, '0')}.webm`;
       const path = workPath('tests/.tmp-comfy', name);

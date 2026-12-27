@@ -37,7 +37,7 @@ const selector = `.card[data-name=${JSON.stringify(name)}] .copyable`;
 
     await page.goto(ENGINE + '/');
     await page.send('Browser.grantPermissions', { origin: ENGINE, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
-    await page.send('Page.bringToFront');
+    await page.focus();
     await page.evaluate(`navigator.clipboard.writeText('awaiting-copy')`);
 
     await openCard(INSECURE);
@@ -49,7 +49,7 @@ const selector = `.card[data-name=${JSON.stringify(name)}] .copyable`;
     assert.deepEqual(await copyErrors(), errorsBefore, 'no new copy error');
     // The card click itself put the reference on the clipboard.
     await page.goto(ENGINE + '/');
-    await page.send('Page.bringToFront');
+    await page.focus();
     await page.poll(`(async()=>await navigator.clipboard.readText()===${JSON.stringify(expected)})()`, 10000);
     await page.evaluate(`navigator.clipboard.writeText('awaiting-selection-copy')`);
     await openCard(INSECURE);
@@ -63,7 +63,7 @@ const selector = `.card[data-name=${JSON.stringify(name)}] .copyable`;
     assert.deepEqual(await page.evaluate(selection), before, 'selection anchor, focus and direction are restored');
 
     await page.goto(ENGINE + '/');
-    await page.send('Page.bringToFront');
+    await page.focus();
     await page.poll(`(async()=>await navigator.clipboard.readText()===${JSON.stringify(expected)})()`, 10000);
 
     // The secure origin keeps using the Clipboard API, not the fallback.

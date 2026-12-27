@@ -213,8 +213,9 @@ const KZ = "(await import('/store/instance.js')).appStore";
     fs.writeFileSync(path.join(E, 'toggle-proofs.json'), JSON.stringify({ initial, proofs, network, service: await operations(), errors }, null, 2));
     console.log('FACE DETECTION TOGGLE: ALL PASS', JSON.stringify(await counts()));
   } catch (error) {
-    await capture('failure').catch(() => {});
+    await require('./failure-report.cjs').reportFailure(error, [() => capture('failure'), async () => {
     fs.writeFileSync(path.join(E, 'failure.json'), JSON.stringify({ error: String(error.stack), proofs, network, service: await operations(), errors }, null, 2));
+    }]);
     throw error;
   } finally { await page.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

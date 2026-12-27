@@ -74,10 +74,11 @@ function compatibleTypes(source, destination) {
   return a.some(type => b.includes(type));
 }
 
-export function validateGraphLinks(graph, schema = {}) {
+export function validateGraphLinks(graph, schema = {}, include = () => true) {
   const issue = (message, context) => Object.assign(new Error(message), { issue: context });
   for (const [id, node] of Object.entries(graph)) {
     for (const [key, link] of linkInputs(node)) {
+      if (!include(id, key, link)) continue;
       if (!Object.hasOwn(graph, link[0])) throw issue(`Dangling ComfyUI link: ${id}.${key} references missing node ${link[0]}`, { id, key, node: link[0], slot: link[1] });
       const ports = schema.outputs?.get(String(graph[link[0]].class_type ?? ""));
       if (ports && link[1] >= ports.length) throw issue(`Invalid output slot: ${id}.${key} references ${link[0]} slot ${link[1]}`, { id, key, node: link[0], slot: link[1], numbers: { outputs: ports.length } });
@@ -92,7 +93,7 @@ export function validateGraphLinks(graph, schema = {}) {
   // not reclassify them as proven literals or change the retained edge predicate.
   for (const [id, node] of Object.entries(graph)) for (const [key, value] of Object.entries(node?.inputs ?? {})) {
     if (Array.isArray(value) && value.length === 2 && (typeof value[0] === "string" || Number.isSafeInteger(value[0])) &&
-        typeof value[1] === "number" && !isGraphLink(value)) {
+        typeof value[1] === "number" && !isGraphLink(value) && include(id, key, value)) {
       throw issue(`Unresolved ComfyUI array: ${id}.${key}; invalid numeric output slot`, { id, key, node: value[0], slot: value[1] });
     }
   }

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict'), fs = require('node:fs');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
 const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
 const { openImageAdd, openImageFolder, pickInput, waitForInputPicker } = require('./image-picker-helpers.cjs');
+const { engineFixturePath } = require('./paths.cjs');
 const B = process.env.E2E_ENGINE, F = process.env.E2E_FAKE, F2 = process.env.E2E_FAKE2, P = process.env.E2E_PEXELS, D = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const request = async (base, path, body) => {
@@ -26,11 +27,11 @@ const request = async (base, path, body) => {
   const c = await CDP.launch(19897, { windowSize: '1400,900' }), errors = await collectPageErrors(c);
   let limit;
   const observations = [];
-  const invoke = (id, args = {}) => c.evaluate(`(async()=>${KZ}.handles.invoke(${JSON.stringify(id)},${JSON.stringify(args)}))()`);
+  const invoke = require('./variation-add-helpers.cjs').variationInvoker(c, KZ);
   const field = (selector, value) => c.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
   const record = async name => {
     const count = await settledCount(c, undefined, { timeout: 5000 }).catch(() => c.evaluate(`document.querySelector('.vz-count')?.textContent`));
-    const state = await c.evaluate(`({count:${JSON.stringify(count)},status:document.querySelector('.vz-messages')?.textContent,title:document.querySelector('.vz-messages')?.title,overLimit:document.querySelector('.vz-count')?.classList.contains('vz-count-over-limit'),disabled:document.querySelector('.vz-run')?.disabled,strip:!!document.querySelector('.vz-batch-item'),plans:window.zeroPlans})`);
+    const state = await c.evaluate(`({count:${JSON.stringify(count)},status:document.querySelector('.vz-messages')?.textContent,folder:document.querySelector('.vz-folder')?.textContent,title:document.querySelector('.vz-messages')?.title,overLimit:document.querySelector('.vz-count')?.classList.contains('vz-count-over-limit'),disabled:document.querySelector('.vz-run')?.disabled,strip:!!document.querySelector('.vz-batch-item'),plans:window.zeroPlans})`);
     observations.push({ name, ...state }); fs.writeFileSync(D + '/observations.json', JSON.stringify(observations, null, 2)); return state;
   };
   const shot = async name => fs.writeFileSync(`${D}/${name}.png`, Buffer.from((await c.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
@@ -61,9 +62,10 @@ const request = async (base, path, body) => {
       if (kind === 'target') await c.clickAt('.vz-current-image');
       if (kind === 'browser-file') await files(0, 1);
       if (kind === 'server-path') {
-        const folder = D + '/folder'; fs.mkdirSync(folder, { recursive: true });
+        const folder = engineFixturePath('zero-silent'); fs.mkdirSync(folder, { recursive: true });
         const r = await fetch(F + '/api/view?type=input&filename=zero-0.png'); fs.writeFileSync(folder + '/from-folder.png', Buffer.from(await r.arrayBuffer()));
         await openImageFolder(c); await field('.vz-folder-path', folder); await c.clickAt('.vz-folder-add');
+        await c.poll(`document.querySelector('.vz-folder .vz-image-error')?.textContent.startsWith('Added 1 of 1 images')`);
       }
       if (kind === 'output' || kind === 'foreign-output') {
         await c.clickAt('.vz-input-trigger'); await waitForInputPicker(c);
@@ -105,6 +107,9 @@ const request = async (base, path, body) => {
     await settledCount(c, '0', { and: `document.querySelector('.vz-messages')?.textContent.includes('Original input is unavailable')`, timeout: 20000 });
     const forced = await record('forced problem without strip'); assert(!forced.strip); assert(forced.disabled); await shot('problem-single-target');
     assert.deepEqual(errors, []); console.log(JSON.stringify({ cases: observations.map(({name,count}) => ({name,count})), pageErrors: errors }));
-  } catch (error) { await record('failure'); await shot('failure'); throw error; }
+  } catch (error) {
+    await require('./failure-report.cjs').reportFailure(error, [() => record('failure'), () => shot('failure')]);
+    throw error;
+  }
   finally { await c.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

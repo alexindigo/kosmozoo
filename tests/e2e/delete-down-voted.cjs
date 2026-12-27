@@ -113,10 +113,18 @@ async function http(base, route, method = 'GET', body) {
     for (const name of race) await http(ENGINE, `/api/collections/${source}/entries/${name}/judgment`, 'PATCH', { vote: 'down' });
     await invoke('source.reload'); await openDialog();
     await http(ENGINE, `/api/collections/${source}/entries/${race[1]}/judgment`, 'PATCH', { bookmark: true });
+    const reviewed = await page.evaluate(`(async()=>${KZ}.state.images.filter(i=>${JSON.stringify(race)}.includes(i.filename)).map(i=>({name:i.filename,outputRevision:i.outputRevision})))()`);
     await page.evaluate(`(()=>{const original=window.fetch;window.__ddRestore=()=>window.fetch=original;
-      window.fetch=(url,options)=>String(url).includes('/delete-down-voted')&&JSON.parse(options.body).names
-        ?new Promise((resolve,reject)=>window.__ddRelease=()=>original(url,options).then(resolve,reject)):original(url,options)})()`);
+      window.fetch=(url,options)=>{
+        const path=new URL(typeof url==='string'?url:url.url,location.href).pathname;
+        const body=path==='/api/collections/${source}/delete-down-voted'&&options?.body?JSON.parse(options.body):null;
+        if(!body?.targets)return original(url,options);
+        window.__ddTargets=body.targets;
+        return new Promise((resolve,reject)=>window.__ddRelease=()=>original(url,options).then(resolve,reject));
+      }})()`);
     await page.clickAt('#confirmPanel .confirm-ok'); await page.poll('!!window.__ddRelease');
+    assert.deepEqual((await page.evaluate('__ddTargets')).sort((a,b)=>a.name.localeCompare(b.name)), reviewed.sort((a,b)=>a.name.localeCompare(b.name)));
+    assert(reviewed.every(target=>Number.isSafeInteger(target.outputRevision)&&target.outputRevision>=0));
     assert.equal(await page.evaluate('document.querySelectorAll("#confirmPanel button").length'), 0);
     await page.keyTrusted('Escape', { vk: 27 });
     assert(await page.evaluate('!!document.querySelector("#confirmPanel .confirm-actions [role=status]")'));

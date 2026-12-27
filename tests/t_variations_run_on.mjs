@@ -1,18 +1,20 @@
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { makeVariationEditor } from "../client-solid/features/variations/editor.js";
 import { makeHistoryClient } from "../client-solid/features/variations/history-client.js";
-import { cataloguePresentation } from "../client-solid/features/variations/field-filter.js";
+import { cataloguePresentation, conflictReason } from "../client-solid/features/variations/field-filter.js";
+import { runStatus } from "../client-solid/features/variations/run-status.js";
 import { permutationPlan, generatePermutations, automaticNaming, reproducesOriginal } from "../src/features/variations/shared.mjs";
 import { editorRig } from "./helpers/variation-editor.mjs";
+import { preparedRun, targetEffectCounts } from "./helpers/variation-history-stream.mjs";
 const conflictMessage = names => `image.png: ${names.length} destination conflicts block Run on other: ${names.join(", ")}. Choose available values below or another destination.`;
 const catalogueFailure = cause => `Could not read image.png's workflow for other: ${cause}. Your edits are kept. Retry the check or choose a reachable destination.`;
 
-function rig() {
+function rig(changed) {
   const base = editorRig(); base.editor.dispose();
   const origin = base.context.origin, other = { ...origin, source: "other", address: "other:8188", incarnation: "other-incarnation" };
   const current = { [origin.source]: origin, other };
   const editor = makeVariationEditor({ targets: [{ id: "fake:image.png", host: "fake", filename: "image.png", origin }], destination: other,
-    services: base.services, currentOrigin: host => current[host] });
+    services: base.services, currentOrigin: host => current[host], changed });
   const install = conflicts => editor.installCatalogue({ ...base.catalogue, destination: { origin: other, missing: [], conflicts } });
   return { ...base, editor, origin, other, current, install };
 }
@@ -53,16 +55,106 @@ Deno.test("run on: value conflicts are red until resolved; node conflicts block"
   r.editor.dispose();
 });
 
-Deno.test("run on: the issued ticket captures the destination and history binds uploads/plans to it", async () => {
+Deno.test("run on: Auto resolve applies the first suggestion for each eligible conflict in one edit", () => {
+  let publications = 0;
+  const pending = rig(() => publications++), manual = rig();
+  const install = r => r.editor.installCatalogue({ ...r.catalogue,
+    parameters: [...r.catalogue.parameters, { id: "typed.value", key: "value", type: "Typed", nodeIds: ["typed"],
+      valueKind: "boolean", currentValue: true, schema: { status: "known", type: "COMBO", options: [true, false] } }],
+    destination: { origin: r.other, missing: [], conflicts: {
+      "choice.value": { kind: "value", current: "first", choices: ["second", "third"], suggestions: ["third", "second"] },
+      "typed.value": { kind: "value", current: true, choices: [false], suggestions: [false] },
+      "submit.text": { kind: "value", current: "other", choices: ["unmatched"], suggestions: [] },
+      "text.text": { kind: "node", type: "Text" },
+    } } });
+  const e = pending.editor;
+  assertEquals(e.destinationConflictStatus().canAutoResolve, false);
+  install(pending); install(manual);
+  assert(e.destinationConflictStatus().canAutoResolve);
+  const before = e.destinationConflictStatus().message;
+  assertEquals(runStatus({ preview: e.preview(), destinationConflict: e.destinationConflictStatus() }).items
+    .filter(item => item.text === before).length, 1);
+  const revision = e.revision(), published = publications;
+  assert(e.autoResolveConflicts());
+  assertEquals(e.revision(), revision + 1);
+  assertEquals(publications, published + 1);
+  assertEquals(e.rows("enums")["choice.value"].picks, ["third"]);
+  assertEquals(e.rows("candidates")["typed.value"].candidates, ["false"]);
+  assert(manual.editor.resolveConflict("choice.value", "third"));
+  assert(manual.editor.resolveConflict("typed.value", false));
+  assertEquals(e.rows("enums"), manual.editor.rows("enums"));
+  assertEquals(e.rows("candidates"), manual.editor.rows("candidates"));
+  const remaining = conflictMessage(["Text #text \u00b7 text", "Text #submit \u00b7 text"]);
+  assertEquals(e.destinationConflictStatus(), { canAutoResolve: false, message: remaining });
+  assertEquals(e.preview().message, remaining);
+  assertEquals(runStatus({ preview: { status: "invalid", message: "Other recipe error" }, destinationConflict: e.destinationConflictStatus() })
+    .items.map(item => item.text), [remaining, "Other recipe error"]);
+  assertEquals(e.autoResolveConflicts(), false);
+  assertEquals(e.revision(), revision + 1);
+  assertEquals(publications, published + 1);
+  e.dispose(); manual.editor.dispose();
+});
+
+Deno.test("run on: Auto resolve skips models without counterparts and keeps their manual choices and Run gate", async () => {
+  const r = rig(), e = r.editor;
+  const former = "synthetic-model-fp8.ckpt", equivalent = "synthetic-model-bf16.ckpt", turbo = "synthetic-model-turbo.ckpt";
+  const model = (id, currentValue, options) => ({ id, key: "model", type: "Loader", nodeIds: [id.split(".")[0]],
+    valueKind: "string", currentValue, schema: { status: "known", type: "COMBO", options } });
+  const parameters = r.catalogue.parameters.map(parameter => parameter.id === "choice.value"
+    ? { ...parameter, schema: { status: "known", type: "COMBO", options: ["second", "third"] } } : parameter);
+  e.installCatalogue({ ...r.catalogue, parameters: [...parameters,
+    model("first.model", former, [equivalent, turbo]), model("second.model", former, [turbo])],
+    destination: { origin: r.other, missing: [], conflicts: {
+      "first.model": { kind: "value", model: true, current: former, choices: [turbo, equivalent],
+        suggestions: [{ value: equivalent, counterpart: true }, { value: turbo, counterpart: false }] },
+      "second.model": { kind: "value", model: true, current: former, choices: [turbo], suggestions: [{ value: turbo, counterpart: false }] },
+      "choice.value": { kind: "value", current: "first", choices: ["second", "third"], suggestions: ["third", "second"] },
+    } } });
+  assert(e.destinationConflictStatus().canAutoResolve);
+  const before = e.revision();
+  assert(e.autoResolveConflicts());
+  assertEquals(e.revision(), before + 1);
+  const rows = e.rows("enums");
+  assertEquals(rows["first.model"].picks, [equivalent]);
+  assertEquals(rows["first.model"].conflict, null);
+  assertEquals(rows["choice.value"].picks, ["third"]);
+  assertEquals(rows["second.model"].enabled, false);
+  assertEquals(rows["second.model"].picks, [former]);
+  const conflict = e.catalogue().find(row => row.id === "second.model").conflict;
+  const reason = conflictReason(conflict);
+  assertEquals(reason.text, "No equivalent model on other, choose one");
+  assertEquals(reason.hint, `image.png, Loader #second · model: value "${former}" is not available on other; 1 available values are declared there. Choose an available value, install the required resource, or select another destination.`);
+  assertEquals(conflict.suggestions, [{ value: turbo, counterpart: false }]);
+  const remaining = e.destinationConflictStatus();
+  assertEquals(remaining.canAutoResolve, false);
+  assert(remaining.message.includes("1 destination conflict"));
+  assertEquals(runStatus({ preview: e.preview(), destinationConflict: remaining }).items.map(item => item.text), [remaining.message]);
+  assertEquals(e.autoResolveConflicts(), false);
+  assertEquals((await e.run()).status, "invalid");
+  assertEquals(r.requests.length, 0);
+  assert(e.resolveConflict("second.model", turbo));
+  assertEquals(e.destinationConflictStatus().message, "");
+  assertEquals(e.preview().status, "ready", e.preview().message);
+  e.dispose();
+});
+
+Deno.test("run on: the issued ticket captures the destination and history binds preparation and dispatch to it", async () => {
   const r = rig(); r.install({});
-  let begun; const bindings = [];
-  const history = makeHistoryClient({ api: { historyBegin: body => { begun = body; }, historyPrepare: () => ({ snapshotHash: "a".repeat(64), targets: [{ graphResources: {} }], recipe: { images: {} }, admission: [{ index: 0, count: 1, problem: null }] }),
-    historyMaterialize: () => ({}), historyTarget: (_id, binding) => { bindings.push(binding); throw new Error("stop after binding"); } } });
+  let begun, prepareArgs; const bindings = [];
+  const history = makeHistoryClient({ api: { historyBegin: body => { begun = body; },
+    historyPrepare(...args) { prepareArgs = args; return preparedRun(args[0], 1, 1); },
+    historyRun(id, index, binding) {
+      bindings.push(binding);
+      return { id, targetIndex: index, manifestDigest: binding.manifestDigest, requestId: crypto.randomUUID(),
+        state: "rejected", planHash: null, effectCounts: targetEffectCounts(0, 1) };
+    } } });
   const ticket = { runId: crypto.randomUUID(), targets: [{ id: "fake:image.png", host: "fake", filename: "image.png", origin: r.origin }], snapshot: { numeric: {}, images: {}, enums: {}, texts: {}, candidates: {}, naming: {} }, destination: r.other };
   const prepared = await history.capture(ticket, new Map(), () => {});
   assertEquals(begun.destination, r.other);
-  await history.plans(ticket, prepared, () => {}).catch(() => {});
-  assertEquals(bindings[0].origin, r.other);
+  assertEquals(prepareArgs, [ticket.runId, r.origin.source, r.other.source]);
+  const result = await history.stream(ticket, prepared, new Map(), () => false, () => { throw new Error("unexpected early finish"); });
+  assertEquals(bindings, [{ destination: r.other, manifestDigest: prepared.manifestDigest }]);
+  assertEquals(result[0].data.state, "rejected");
   await history.dispose(); r.editor.dispose();
 });
 

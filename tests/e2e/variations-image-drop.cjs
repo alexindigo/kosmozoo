@@ -50,7 +50,8 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     await cdp.poll("!!document.querySelector('.vz-image-drop-gap')&&!!document.querySelector('.vz-image-dropping')");
     assert.deepEqual(await names(), original, 'hover must not edit recipe');
     const geometry = await cdp.evaluate("(()=>{const gap=document.querySelector('.vz-image-drop-gap').getBoundingClientRect(),tile=document.querySelector('.vz-image-tile').getBoundingClientRect(),card=document.querySelector('.vz-image-set'),token=document.createElement('span');token.style.color='var(--secondary)';document.body.append(token);const result={gap:[gap.width,gap.height],tile:[tile.width,tile.height],border:getComputedStyle(card).borderColor,blue:getComputedStyle(token).color};token.remove();return result})()");
-    assert.deepEqual(geometry.gap, geometry.tile); assert.equal(geometry.border, geometry.blue);
+    assert(geometry.gap.every((size, index) => Math.abs(size - geometry.tile[index]) <= 1 / 64), JSON.stringify(geometry));
+    assert.equal(geometry.border, geometry.blue);
     await cdp.poll("[...document.querySelectorAll('.vz-image-tile')].every(el=>el.getAnimations().every(a=>a.playState==='finished'))");
     if (process.env.E2E_DROP_SHOT) {
       const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
@@ -82,7 +83,7 @@ module.exports = async ({ cdp, check, FAKE, KZ }) => {
     check('image drop: files outside the target in the dialog and on the page retain URL and recipe', true);
     const count = (await (await fetch(FAKE + '/__test/enqueues')).json()).length;
     const result = await invoke('variations.run');
-    assert.equal(result.status, 'submitted', JSON.stringify({ result, message: await cdp.evaluate("document.querySelector('.vz-messages').innerText") })); assert.equal(result.adopted, true);
+    await require('./run-result.cjs').assertRunSubmitted(cdp, result); assert.equal(result.adopted, true);
     const submitted = (await (await fetch(FAKE + '/__test/enqueues')).json()).slice(count).map(job => job.prompt['43'].inputs.image);
     assert.deepEqual(submitted, ['drop-2.png', 'drop-3.png', 'last.png', 'mixed.png', 'append.png']);
     check('image drop: Run consumes inserted order through the existing byte-deduplication/upload lane', true);

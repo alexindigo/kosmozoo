@@ -27,8 +27,24 @@ export const historyOpen = id => req("POST", historyPath(id) + "/open", {}, { js
 export const historyRelease = (id, leaseId) => req("DELETE", historyPath(id) + `/leases/${encodeURIComponent(leaseId)}`, undefined, { json });
 export const historyRemove = id => req("DELETE", historyPath(id), undefined, { json });
 export const historyFinish = (id, error) => req("POST", historyPath(id) + "/finish", { error }, { json }).catch(error => { throw problemError(problemFrom(error, { code: "history-finish", phase: "history finish", runId: id })); });
-export const historyMaterialize = (id, binding) => req("POST", historyPath(id) + `/uploads/${binding.targetIndex}-${encodeURIComponent(binding.resourceId)}`, binding, { json });
-export const historyTarget = (id, binding) => req("POST", historyPath(id) + "/prepare-target", binding, { json });
+export const historyRun = (id, index, binding, host, signal) => req("POST", historyPath(id) + `/targets/${index}/run`, binding, { json, signal }, host);
+export const historyProgress = (id, signal) => req("GET", historyPath(id) + "/progress", undefined, { json, signal });
+export async function historyProof(id, index, { manifestDigest, handle }, job, signal) {
+  const query = new URLSearchParams({ manifestDigest, handle });
+  if (job !== undefined) query.set("job", job);
+  const decoder = new TextDecoder("utf-8", { fatal: true }), chunks = [], limit = 64 * 1024;
+  for (let offset = 0;;) {
+    query.set("offset", offset);
+    const response = await fetch(historyPath(id) + `/targets/${index}/proof?${query}`, { signal });
+    if (!response.ok) throw responseError(response, await response.json().catch(() => ({})), "Source", `Target proof unavailable (HTTP ${response.status})`);
+    const bytes = new Uint8Array(await response.arrayBuffer()), next = response.headers.get("X-Kosmozoo-Next-Offset");
+    if (!bytes.length || bytes.length > limit || next !== null &&
+      (bytes.length !== limit || !Number.isSafeInteger(offset + limit) || next !== String(offset + limit))) throw new Error("Invalid target proof page");
+    chunks.push(decoder.decode(bytes, { stream: next !== null }));
+    if (next === null) return parseExactJson(chunks.join(""));
+    offset += limit;
+  }
+}
 export const historyThumbnail = item => historyPath(item.runId) + `/resources/${encodeURIComponent(item.resourceId)}/bytes${item.leaseId ? `?lease=${encodeURIComponent(item.leaseId)}` : ""}`;
 export async function historyBytes(id, resourceId, file) {
   const response = await fetch(historyPath(id) + `/resources/${encodeURIComponent(resourceId)}`, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file });
@@ -89,6 +105,18 @@ export const readArchive = item => readImageBytes(historyThumbnail(item), item.n
 
 export const inputThumbnail = (collection, name, origin, kind = "input") =>
   entryBytesUrl(collection, name, { kind, origin });
+// Ask the engine for its current count without transferring the image or
+// reusing the browser's cached native GET/previous HEAD after Retry.
+export async function headBytes(url, { signal }, fetchHead = fetch) {
+  try {
+    const response = await fetchHead(url, { method: "HEAD", signal, cache: "no-store" });
+    const length = response.headers.get("content-length");
+    // Finish the empty HEAD stream rather than dropping it after headers.
+    await response.arrayBuffer();
+    const count = Number(length);
+    return response.ok && /^\d+$/.test(length) && Number.isSafeInteger(count) && count > 0 ? count : null;
+  } catch { return null; }
+}
 
 export const readInput = async (origin, name, root = "input") => {
   const response = await fetch(entryBytesUrl(origin.source, name, { kind: root, origin }));

@@ -12,27 +12,30 @@
 import {
   generatePermutations, permutationAxes, permutationPlan, resolveRelativeRanges,
   parameterIndex, parameterCurrent, catalogueParams, parameterAliases, validRunAcknowledgement, runOperationFields, targetRunPlan,
-  composeOutputName, variationOutputName, reproducesOriginal, MAX_JOBS_PER_IMAGE,
+  validateNamingBase, reproducesOriginal, MAX_JOBS_PER_IMAGE,
 } from "./shared.mjs";
 import { validEntryName, backingFor as defaultBackingFor } from "../../backings/index.mjs";
 import { sourceOrigin, sameOrigin, validOrigin, validContext, expectedOrigin } from "../../source-origin.mjs";
 import { dependencyClosure } from "../../graph.mjs";
 import { sha256 } from "../../cache.mjs";
 import { IMAGE_EXTENSIONS, mediaExtension } from "../../backings/mime.mjs";
-import { listImages, readImage, folderError } from "./folder-images.mjs";
+import { listImages, readImage, imageByteCount, folderError } from "./folder-images.mjs";
 import { inspectImage } from "./image-inspection.mjs";
+import { graphEditImpact } from "./graph-edits.mjs";
 import { readJson, mediaHeaders } from "../../routes.mjs";
 import { isResourceRoot, cloneJsonValue, sameJsonValue, parseExactJson, stringifyExactJson, paramId } from "../../parameters.mjs";
-import { compileValue, compileDiscreteAxes, validateFinalGraph } from "./compile.mjs";
-import { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets,
-  outputPath, stripExtension, inspectSource, projectInspection } from "./inspection.mjs";
-import { registerHistory, historyResponse } from "./history-routes.mjs";
+import { compileDiscreteAxes, validateFinalLinks } from "./compile.mjs";
+import { parameterCatalogue, outputNodeIndex, outputPath, resolveOutputPrefix, inspectSource, projectInspection } from "./inspection.mjs";
+import { compatibilityProblem, jobProjection, partitionCompatible } from "./job-projection.mjs";
+import { registerHistory } from "./history-routes.mjs";
 import { registerPexels } from "./pexels.mjs";
 import { inspectDestination } from "./destination.mjs";
 import { submitPrompt } from "../../backings/comfy-submission.mjs";
 import { problemRoutes } from "./problem-transport.mjs";
 import { variationProblem, problemFrom, problemError, backendProblem, effectCounts } from "./problems.mjs";
 export { parameterCatalogue, findProducingOutputNode, outputNodeIndex, outputNamingTargets } from "./inspection.mjs";
+export { mutateGraph } from "./graph-edits.mjs";
+export { narrowToOneOutputNode, wrapAllOutputPrefixes } from "./job-projection.mjs";
 
 const exactResponse = (value, init = {}) => new Response(stringifyExactJson(value), {
   ...init, headers: { "Content-Type": "application/json", ...init.headers },
@@ -48,54 +51,6 @@ export const textParams = (graph, enums, outputClasses) => parameterCatalogue(gr
 
 // --- graph mutation --------------------------------------------------------------
 
-export function mutateGraph(graph, permutation, params, dynamicCombos = null, { rangeIds = null } = {}) {
-  const clone = cloneJsonValue(graph);
-  const byId = parameterIndex(params ?? inspectGraph(clone));
-  // Prepare branch switches before explicit scalar writes, independent of axis
-  // order. An inactive child cannot be reintroduced by a later assignment.
-  for (const [nodeId, node] of Object.entries(clone)) {
-    const type = String(node.class_type ?? ""), inputs = node.inputs;
-    if (!inputs) continue;
-    const selections = new Map(Object.entries(permutation).flatMap(([id, value]) => {
-      const p = byId.get(id);
-      return p?.nodeIds.includes(nodeId) ? [[p.key, value]] : [];
-    }));
-    const prepare = combos => {
-      for (const [name, options] of combos ?? []) {
-        if (!name.startsWith(type + ".")) continue;
-        const key = name.slice(type.length + 1);
-        if (!Object.hasOwn(inputs, key)) continue;
-        const value = selections.has(key) ? selections.get(key) : inputs[key], branch = options.get(value);
-        if (selections.has(key) && !branch) throw problemError(variationProblem("dynamic-option", { phase: "mutation", parameter: { id: paramId(nodeId, key) }, node: nodeId, value }));
-        if (!branch) continue;
-        if (!Object.is(inputs[key], value)) {
-          for (const child of Object.keys(inputs)) if (child.startsWith(key + ".")) delete inputs[child];
-          for (const [child, value] of branch.defaults) {
-            if (value === undefined) throw problemError(variationProblem("dynamic-default", { phase: "mutation", parameter: { id: paramId(nodeId, key) }, child: `${nodeId}.${child.slice(type.length + 1)}`, value: selections.get(key) }));
-            inputs[child.slice(type.length + 1)] = cloneJsonValue(value);
-          }
-        }
-        prepare(branch.dynamicCombos);
-      }
-    };
-    prepare(dynamicCombos);
-  }
-  const applied = [], writes = [];
-  for (const [id, value] of Object.entries(permutation)) {
-    const p = byId.get(id);
-    if (!p) continue;
-    const v = compileValue(p, p.integer && typeof value === "number" && (rangeIds === null || rangeIds.has(id)) ? Math.round(value) : value);
-    for (const nodeId of p.nodeIds) {
-      const node = clone[nodeId];
-      if (!node?.inputs || !Object.hasOwn(node.inputs, p.key)) continue;
-      node.inputs[p.key] = cloneJsonValue(v);
-      writes.push({ id, nodeId, key: p.key, value: cloneJsonValue(v) });
-    }
-    if (writes.some(write => write.id === id)) applied.push(id);
-  }
-  return { graph: clone, applied, writes };
-}
-
 // Descriptor IDs are not proof. Every carrier must have received the assignment
 // and survived output narrowing/rewriting. Colliding descriptors stay uncertified.
 function survivingAxes(graph, writes, inspection, namingProofs = []) {
@@ -105,49 +60,34 @@ function survivingAxes(graph, writes, inspection, namingProofs = []) {
     const carriers = descriptors[0].nodeIds;
     return carriers.length > 0 && carriers.every(nodeId => writes.some(write => write.id === id && write.nodeId === nodeId &&
       Object.hasOwn(graph[nodeId]?.inputs ?? {}, write.key) && (sameJsonValue(graph[nodeId].inputs[write.key], write.value) ||
-        namingProofs.some(proof => proof.nodeId === nodeId && proof.parameterId === id && write.key === "filename_prefix" &&
+        namingProofs.some(proof => proof.nodeId === nodeId && proof.parameterId === id && write.key === proof.key &&
           sameJsonValue(proof.candidate, write.value) && sameJsonValue(graph[nodeId].inputs[write.key], proof.value)))));
   });
 }
 
+// Partition final-graph checks by whether mutation, branch selection or output
+// narrowing can change that fact. A link also depends on its destination node
+// surviving narrowing, even where the input holding it is itself unchanged.
+function jobLinkValidation(graph, parameters, schema, axes, producing, outputClasses, namingTargets) {
+  const { changed, dynamic, canChangeEdges } = graphEditImpact(graph, parameters, schema, axes);
+  const base = { ...graph }, maybeRemoved = new Set();
+  if (producing) {
+    const keep = canChangeEdges || dynamic.size ? null : dependencyClosure(graph, producing.id);
+    for (const id of outputNodeIndex(graph, outputClasses)) {
+      if (!keep && id !== producing.id) maybeRemoved.add(id);
+      else if (keep && !keep.has(id)) delete base[id];
+    }
+  }
+  const named = new Set(namingTargets.map(target => target.parameterId));
+  const input = (id, key) => dynamic.has(id) || changed.get(id)?.has(key) || named.has(paramId(id, key)) || maybeRemoved.has(id);
+  const link = (id, key, edge) => input(id, key) || maybeRemoved.has(String(edge[0]));
+  validateFinalLinks(base, schema, (...args) => !link(...args));
+  return final => validateFinalLinks(final, schema, link);
+}
+
 // --- output nodes ----------------------------------------------------------------
 
-function writeOutputNames(graph, targets, pfx, sfx, { values = {}, proofs = [] } = {}) {
-  const written = [];
-  for (const target of targets) {
-    const node = graph[target.nodeId];
-    if (!node?.inputs) throw problemError(variationProblem("producer-missing", { phase: "naming", node: target.nodeId }));
-    const result = composeOutputName(target, values, pfx, sfx);
-    node.inputs.filename_prefix = result.value;
-    if (result.selected) proofs.push({ ...result, nodeId: target.nodeId });
-    written.push(target.nodeId);
-  }
-  return written;
-}
-
 export { HEADROOM, OUTPUT_NAME_BUDGET as NAME_MAX_WITHOUT_COUNTER } from "./shared.mjs";
-
-// Wrap ONLY the producing node's filename_prefix. Other output nodes stay
-// only when the producer depends on them, including through lazy inputs.
-export function narrowToOneOutputNode(graph, producingId, basename, pfx, sfx, outputClasses, options = {}) {
-  const dependencies = dependencyClosure(graph, producingId);
-  let kept = 0, dropped = 0;
-  for (const nid of outputNodeIndex(graph, outputClasses)) {
-    if (dependencies.has(nid)) { kept++; continue; }
-    delete graph[nid];
-    dropped++;
-  }
-  const target = options.targets?.find(target => target.nodeId === producingId) ?? {
-    nodeId: producingId, directory: outputPath(graph[producingId].inputs.filename_prefix).directory, sourceStem: outputPath(basename).leaf };
-  return { kept, dropped, written: writeOutputNames(graph, [target], pfx, sfx, options) };
-}
-
-// Fallback: wrap every output node's own prefix with the user's pfx/sfx.
-// The same shared writer keeps affixes whole and folds only the source stem.
-export function wrapAllOutputPrefixes(graph, pfx, sfx, outputClasses, options = {}) {
-  const targets = options.targets ?? outputNamingTargets(graph, "", null, outputClasses);
-  return writeOutputNames(graph, targets, pfx, sfx, options);
-}
 
 // The lineage tag: ComfyUI writes every extra_pnginfo key as a JSON-encoded
 // PNG text chunk, so a variation's output PNG carries where it came from —
@@ -159,15 +99,22 @@ export function lineageTag(source, params) {
 
 // --- registration ----------------------------------------------------------------
 
+async function folderImageHead(req) {
+  try {
+    const count = await imageByteCount(new URL(req.url).searchParams.get("path"));
+    return new Response(null, { headers: { "content-length": String(count), "Cache-Control": "no-store" } });
+  } catch (error) { return new Response(null, { status: folderError(error).status }); }
+}
+
 // app: { store, cache, hosts, ingest, comfy, backings, paths } — the engine surface
 // for features.
-export function register(app) {
+export function register(app, historyOptions) {
   app = problemRoutes(app);
   const backingFor = app.backings?.backingFor ?? defaultBackingFor;
   const pexels = registerPexels(app);
-  const history = registerHistory(app, { pexels });
+  const history = registerHistory(app, { ...historyOptions, pexels, executeTarget });
   app.route("POST", "/plan", async req => {
-    try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }))); }
+    try { return exactResponse(await history.plan(await readJson(req, { parse: parseExactJson }), { signal: req.signal })); }
     catch (error) { return exactResponse({ error: error.message, ...(error.problem ? { problem: error.problem } : {}) }, { status: error.status ?? 400 }); }
   });
   app.route("GET", "/folder-chooser", async () => Response.json(await app.desktop.capability()));
@@ -193,6 +140,7 @@ export function register(app) {
       return new Response(bytes, { headers: mediaHeaders({ "Content-Type": mime, "Cache-Control": "no-store" }) });
     } catch (error) { return folderError(error); }
   });
+  app.route("HEAD", "/folder-image", folderImageHead);
   app.route("POST", "/inspect-path/<host>", async (req, { host }) => {
     try {
       const { origin, token } = source(req, host), body = await readJson(req), file = await readImage(body.path);
@@ -256,21 +204,18 @@ export function register(app) {
     return exactResponse(d);
   });
 
-  app.route("POST", "/run", async (req) => {
-    const invalidRequest = detail => Response.json({ error: detail, problem: variationProblem("run-request", { phase: "submission", detail }) }, { status: 400 });
-    let body;
-    try { body = await readJson(req, { parse: parseExactJson }); }
-    catch { return invalidRequest("JSON body required"); }
-
+  const invalidRequest = detail => Response.json({ error: detail, problem: variationProblem("run-request", { phase: "submission", detail }) }, { status: 400 });
+  async function executeTarget({ body, inspection, journal, provenance, baseWrites }) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalidRequest("JSON object required");
     const { id, host, filename, ranges, relative, imageParams, acknowledgement, context } = body;
     if (!id || !host || !filename || !ranges) {
       return invalidRequest(`missing required fields: ${["id", "host", "filename", "ranges"].filter(key => !body[key]).join(", ")}`);
     }
-    const sameHost = reproducesOriginal(host, context?.origin?.source);
+    const randomSeeds = journal?.randomSeeds;
+    const sameHost = !randomSeeds?.randomizesCurrent && reproducesOriginal(host, context?.origin?.source);
     // Saved-plan requests execute on their engine-bound destination; direct
     // requests stay bound to the target's own source.
-    if (!validContext(context) || !body.history && context.origin.source !== host) {
+    if (!validContext(context) || !journal && context.origin.source !== host) {
       return Response.json({ error: "Version2 requires the captured source/graph context", problem: variationProblem("plan-binding", { phase: "submission", detail: "Version2 requires the captured source/graph context" }) }, { status: 400 });
     }
     if (!validRunAcknowledgement(acknowledgement) || id !== `${host}:${filename}` ||
@@ -278,7 +223,7 @@ export function register(app) {
       return Response.json({ error: "invalid or ambiguous submission acknowledgement request", problem: variationProblem("plan-binding", { phase: "submission", detail: "invalid or ambiguous submission acknowledgement request" }) }, { status: 400 });
     }
 
-    const execute = async (r, journal = null) => {
+    const r = await inspection();
     if (r.error) return Response.json(r, { status: r.status });
     const { graph, outputClasses, token, backing } = r;
     if (!outputClasses) return Response.json({ error: `ComfyUI node information is unavailable: ${r.schemaError ?? "could not identify output nodes"}; no jobs were submitted`, problem: variationProblem(r.schemaIssue?.code ?? "declarations-unavailable", { phase: "destination", target: { name: filename, source: host }, destination: context.origin.source, detail: r.schemaError, ...r.schemaIssue }) }, { status: 502 });
@@ -286,7 +231,8 @@ export function register(app) {
     // Inspect once for current values + labels. Types come from the host's
     // object_info — the current value is not a reliable integer signal.
     const catalogue = parameterCatalogue(graph, r), fullInspection = catalogue.parameters;
-    const currentValues = Object.fromEntries([...parameterIndex(fullInspection).values()].map(p => [p.id, parameterCurrent(p)]));
+    const parametersById = parameterIndex(fullInspection);
+    const currentValues = Object.fromEntries([...parametersById.values()].map(p => [p.id, parameterCurrent(p)]));
     const legacy = catalogueParams(catalogue), legacyIds = new Set(legacy.map(p => p.id));
     const labelMap = parameterAliases([...legacy, ...fullInspection.filter(p => !legacyIds.has(p.id))]);
 
@@ -298,8 +244,8 @@ export function register(app) {
       effectivePlan = targetRunPlan({ ...body, imageParams: imageParams ?? {} }, catalogue);
       axes = permutationAxes(effectivePlan.payload.ranges, imageParams ?? {});
       const selectedRanges = Object.fromEntries(axes.enabled);
-      selectedValues = compileDiscreteAxes(Object.fromEntries(axes.imgEnabled), fullInspection);
-      resolvedRanges = relative ? resolveRelativeRanges(selectedRanges, currentValues) : selectedRanges;
+      selectedValues = compileDiscreteAxes(Object.fromEntries(axes.imgEnabled), fullInspection, null, { deferValidation: true });
+      resolvedRanges = relative ? resolveRelativeRanges(selectedRanges, currentValues, parametersById) : selectedRanges;
       if (Object.keys(selectedRanges).some(id => !Object.hasOwn(resolvedRanges, id))) throw new Error("Every applicable relative range needs clamp bounds");
       const count = permutationPlan(resolvedRanges, currentValues, selectedValues, { sameHost }).total;
       if (count > MAX_JOBS_PER_IMAGE) return Response.json({ error: `too many permutations (${count} > ${MAX_JOBS_PER_IMAGE})`, problem: variationProblem("too-many", { phase: "plan", numbers: { count } }) }, { status: 413 });
@@ -316,23 +262,19 @@ export function register(app) {
     console.log(`[variations] run ${host}:${filename} — ${permutations.length} permutations over ${axes.imgEnabled.length} enum/text axes`);
 
     // Output nodes by object_info's output_node flag, indexed once per run.
-    const producing = outputClasses?.size
-      ? findProducingOutputNode(graph, filename, outputClasses)
-      : null;
+    const namingRequest = { ...body, ranges: resolvedRanges, imageParams: selectedValues };
+    const projection = { graph, schema: r, filename, parameters: fullInspection, namingRequest, currentValues, labelMap, sameHost,
+      provenance: provenance ?? { recordedGraph: graph, origin: r.context.origin, destination: context.origin },
+      baseWrites, randomSeeds, inputScaling: journal?.inputScaling, runSeed: journal?.runSeed };
+    const { project, producing, namingTargets, firstNamingTarget } = jobProjection(projection);
     if (filename.includes("/") && !producing) {
       const directory = outputPath(filename).directory;
-      return Response.json({ error: "Cannot identify an unambiguous producing output directory for this image", problem: variationProblem("producer-ambiguous", { phase: "naming", target: { name: filename, source: host }, directory, numbers: { outputs: outputNodeIndex(graph, outputClasses).filter(id => outputPath(graph[id].inputs?.filename_prefix ?? "").directory === directory).length } }) }, { status: 400 });
+      return Response.json({ error: "Cannot identify an unambiguous producing output directory for this image", problem: variationProblem("producer-ambiguous", { phase: "naming", target: { name: filename, source: host }, directory, numbers: { outputs: outputNodeIndex(graph, outputClasses).filter(id => outputPath(resolveOutputPrefix(graph, id)?.value ?? "").directory === directory).length } }) }, { status: 400 });
     }
-
-    const namingTargets = outputNamingTargets(graph, filename, producing?.id, outputClasses ?? new Set());
-    const firstNamingTarget = namingTargets.find(target => target.nodeId === producing?.id) ?? namingTargets[0];
-    const namingRequest = { ...body, ranges: resolvedRanges, imageParams: selectedValues };
-    const originalBasename = stripExtension(outputPath(filename).leaf);
 
     const errors = [];
     const accepted = [];
     let submitted = 0, uncertain = false, retired = false;
-    const prepared = [];
     const rejectPlan = error => {
       const problem = problemFrom(error, { phase: "preflight", target: { id, name: filename, source: host }, destination: context.origin.source, numbers: { planned: permutations.length }, effects: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: permutations.length } });
       const message = typeof error === "string" ? error : error.message ?? problem.message;
@@ -340,81 +282,95 @@ export function register(app) {
         errors: permutations.map(permutation => ({ permutation, error: `Plan rejected: ${message}`, problem })),
         acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context, accepted: [] } }, { status: 400 });
     };
-    for (const [index, perm] of permutations.entries()) {
-      if (!app.backings.isCurrent(token)) {
-        return rejectPlan(problemError(variationProblem("dispatch-retired", { phase: "preflight", destination: context.origin.source, stage: "before", effects: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: permutations.length } })));
-      }
-      let mutation;
-      try { mutation = mutateGraph(graph, perm, fullInspection, r.dynamicCombos, { rangeIds: new Set(Object.keys(resolvedRanges)) }); }
-      catch (error) { return rejectPlan(error); }
-      const { graph: mutated, applied, writes } = mutation;
+    if (!app.backings.isCurrent(token)) return rejectPlan(problemError(variationProblem("dispatch-retired", { phase: "preflight", destination: context.origin.source, stage: "before", effects: { sent: 0, confirmed: 0, partial: 0, unknown: 0, unsent: permutations.length } })));
+    const rangeIds = new Set(Object.keys(resolvedRanges));
+    let validateJob;
+    try {
+      if (!firstNamingTarget) throw problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source }));
+      validateNamingBase(namingRequest, currentValues, labelMap, fullInspection);
+      validateJob = jobLinkValidation(graph, fullInspection, r, new Set([...rangeIds, ...Object.keys(selectedValues)]), producing,
+        outputClasses, producing ? [firstNamingTarget] : namingTargets);
+    } catch (error) { return rejectPlan(error); }
+
+    const compatibilityContext = { phase: "compile", target: { id, name: filename, source: host }, destination: context.origin.source };
+    const { accepted: admitted, exclusions } = partitionCompatible(permutations,
+      randomSeeds ? jobProjection({ ...projection, preview: true }).project : project, fullInspection, compatibilityContext);
+    permutations = admitted;
+    const exclusionEvidence = exclusions.length ? { exclusions } : {};
+    if (!permutations.length) {
+      const { problem } = exclusions[0];
+      return exactResponse({ error: problem.message, problem, outcome: "rejected", submitted: 0, total: 0,
+        errors: [], effectCounts: effectCounts([], 0), ...exclusionEvidence }, { status: 400 });
+    }
+
+    const prepareJob = perm => {
+      const { authored: mutated, final, applied, writes, namingProofs, namingWrites, namingError, seed, scaling, facts } = project(perm);
       // Only the kernel's empty identity tuple on another destination needs no
       // graph-axis writes. Naming/final graph/off-selection proofs still follow.
       if (applied.length === 0 && (sameHost || Object.keys(perm).length > 0)) {
-        return rejectPlan(problemError(variationProblem("mutation-empty", { phase: "mutation", names: Object.keys(perm), numbers: { planned: permutations.length } })));
+        throw problemError(variationProblem("mutation-empty", { phase: "mutation", names: Object.keys(perm), numbers: { planned: permutations.length } }));
       }
 
-      let namingWrites;
-      const namingProofs = [];
-      try {
-        if (!firstNamingTarget) return rejectPlan(problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source })));
-        // Validate every explicit output prefix, including retained dependencies,
-        // without giving those dependencies new sidebar-affix writes.
-        for (const target of namingTargets) if (Object.hasOwn(perm, target.parameterId)) {
-          composeOutputName(target, perm, "", "", { preliminary: !producing || target.nodeId === producing.id });
-        }
-        const naming = variationOutputName(firstNamingTarget, namingRequest, perm, currentValues, labelMap, fullInspection, { sameHost });
-        if (!naming.complete) return rejectPlan(problemError(naming.problems[0]));
-        const { prefix: pfx, suffix: sfx } = naming;
-        const options = { targets: namingTargets, values: perm, proofs: namingProofs };
-        if (producing) {
-          namingWrites = narrowToOneOutputNode(mutated, producing.id, originalBasename, pfx, sfx, outputClasses, options).written;
-        } else {
-          namingWrites = wrapAllOutputPrefixes(mutated, pfx, sfx, outputClasses ?? new Set(), options);
-          if (!namingWrites.length) {
-            return rejectPlan(problemError(variationProblem("output-missing", { phase: "naming", destination: context.origin.source })));
-          }
-        }
-      } catch (error) { return rejectPlan(error); }
-
-      try { validateFinalGraph(mutated, fullInspection, r); }
-      catch (e) {
-        return rejectPlan(e);
-      }
+      if (namingError) throw namingError;
+      validateJob(mutated);
+      const conflict = facts.find(fact => fact.status === "conflict");
+      if (conflict) throw problemError(compatibilityProblem(conflict, fullInspection, compatibilityContext));
 
       const surviving = survivingAxes(mutated, writes, fullInspection, namingProofs);
       // Only writer-owned targets certify naming. outputName guarantees whole
       // affixes by construction; retained dependency outputs are not targets.
       const naming = namingWrites.length ? ["prefix", "suffix"] : [];
       const missing = Object.keys(perm).filter(id => !surviving.includes(id));
-      if (missing.length) return rejectPlan(problemError(variationProblem("mutation-lost", { phase: "mutation", names: missing, numbers: { planned: permutations.length } })));
+      if (missing.length) throw problemError(variationProblem("mutation-lost", { phase: "mutation", names: missing, numbers: { planned: permutations.length } }));
       const appliedPlan = {
         ranges: surviving.filter(id => resolvedRanges[id]?.enabled && !imageParams?.[id]?.enabled),
         imageParams: surviving.filter(id => imageParams?.[id]?.enabled && !resolvedRanges[id]?.enabled),
       };
       const selections = Object.fromEntries(["ranges", "imageParams"].map(channel => [channel,
         [...appliedPlan[channel], ...axes.excluded[channel].filter(id => !Object.hasOwn(perm, id))]]));
-      prepared.push({ index, perm, mutated, applied: appliedPlan, selections, naming });
-    }
-    // All final prompts and their exact write coverage are prepared before the
-    // first irreversible enqueue. A failure in a later tuple cannot leak jobs.
-    const responses = [];
-    for (const { index, perm, mutated, applied, selections, naming } of prepared) {
-      if (!app.backings.isCurrent(token)) {
-        retired = true; errors.push({ permutation: perm, error: "source changed; remaining jobs were not submitted", problem: variationProblem("dispatch-retired", { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source, stage: "during" }) }); break;
-      }
-      const job = {
-        prompt: mutated,
-        extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) },
+      const outputNames = namingWrites.map(({ nodeId, writeNodeId, writeKey }) => ({ nodeId, value: mutated[writeNodeId].inputs[writeKey] }));
+      // The synthetic routing must not erase proof of an explicit connection
+      // write. Verify the composed graph above, then scale its surviving inputs.
+      const inputScaling = scaling && {
+        scaled: scaling.insertions.map(({ consumers, ...fact }) => fact),
+        skips: scaling.skips.map(({ image, ...skip }) => ({ ...skip, image: typeof image === "string" ? image : null })),
       };
-      const request = journal ? journal.submit(job, index) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
-      responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
-      await request.sent;
-    }
+      return { mutated: final, applied: appliedPlan, selections, naming, outputNames, inputScaling,
+        randomSeed: seed !== undefined && randomSeeds.mode === "per-job" ? String(seed) : undefined };
+    };
+    const responses = [];
+    let issueFailure;
+    try {
+      await journal?.beforeSends({ operations: effectivePlan.operations,
+        acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context }, total: permutations.length });
+      for (const [index, perm] of permutations.entries()) {
+        // A promise-only yield would starve timers and HTTP with an immediate backing.
+        if (index > 0) await new Promise(resolve => setTimeout(resolve, 0));
+        if (!app.backings.isCurrent(token) || journal && !journal.isCurrent()) {
+          retired = true; errors.push({ index, permutation: perm, error: "source changed; remaining jobs were not submitted", problem: variationProblem("dispatch-retired", { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source, stage: "during" }) }); break;
+        }
+        let prepared;
+        try {
+          prepared = prepareJob(perm);
+        }
+        catch (error) {
+          const problem = problemFrom(error, { phase: "preflight", target: { id, name: filename, source: host }, destination: context.origin.source, numbers: { index: index + 1, total: permutations.length } });
+          errors.push({ index, permutation: perm, error: error.message ?? problem.message, problem });
+          await journal?.skip({ index, perm, problem });
+          continue;
+        }
+        const { mutated, applied, selections, naming, outputNames, randomSeed, inputScaling } = prepared;
+        const job = { prompt: mutated, extra_data: { extra_pnginfo: lineageTag(`${host}:${filename}`, perm) } };
+        const request = journal ? journal.submit(job, { index, perm, applied, selections, naming, outputNames, randomSeed, inputScaling }) : submitPrompt(backing, job, { isCurrent: () => app.backings.isCurrent(token) });
+        responses.push(request.result.then(res => ({ res, index, perm, applied, selections, naming }), error => ({ error, index, perm })));
+        await request.sent;
+      }
+    } catch (error) { issueFailure = error; }
+    finally { journal?.sendsDone(); }
     const results = await Promise.all(responses);
     // Drain every admitted request before propagating an internal journal error.
     // A failed durable write must never become an ordinary upstream rejection.
-    const failure = results.find(result => result.error);
+    const failure = issueFailure ? { error: issueFailure } : results.find(result => result.error);
     const counts = effectCounts(results.map(({ res, error }) => ({ state: error ? "unknown" : res.acceptance === "confirmed" ? "confirmed" : res.acceptance === "partial" ? "partial" : res.acceptance === "uncertain" || res.failure?.kind === "transport" || res.status >= 500 ? "unknown" : "rejected", sent: res?.sent === true })), permutations.length);
     if (results.some(({ res }) => res?.sent === undefined)) counts.sent = null;
     if (failure) {
@@ -437,19 +393,22 @@ export function register(app) {
       }
     }
 
+    errors.sort((a, b) => a.index - b.index);
     if (errors.length) console.error(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}, ${errors.length} failed`);
     else console.log(`[variations] ${host}:${filename} → submitted ${submitted}/${permutations.length}`);
-    return exactResponse({ submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations,
+    const result = { submitted, total: permutations.length, errors, effectCounts: counts, operations: effectivePlan.operations, ...exclusionEvidence,
       outcome: retired ? "retired" : uncertain ? "uncertain-effects" : errors.length ? submitted ? "partial-effects" : "rejected" : "accepted-plan",
       acknowledgement: { ...acknowledgement, target: { id, host, filename }, context: r.context, accepted },
-    });
     };
-    if (body.history) {
-      try {
-        const result = await history.dispatch(body, execute);
-        return historyResponse(result.data, result.status);
-      } catch (error) { return historyResponse({ error: error.message, problem: problemFrom(error, { phase: "submission", target: { name: filename, source: host }, destination: context.origin.source }) }, error.status ?? 500); }
-    }
-    return execute(await inspect(host, filename, context));
+    if (journal) return result;
+    if (!retired && !responses.length && errors.length) return exactResponse({ ...result, error: errors[0].error, problem: errors[0].problem }, { status: 400 });
+    return exactResponse(result);
+  }
+  app.route("POST", "/run", async req => {
+    let body;
+    try { body = await readJson(req, { parse: parseExactJson }); }
+    catch { return invalidRequest("JSON body required"); }
+    if (body && Object.hasOwn(body, "history")) return invalidRequest("Saved Runs use the history target run endpoint");
+    return executeTarget({ body, inspection: () => inspect(body.host, body.filename, body.context) });
   });
 }

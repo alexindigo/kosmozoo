@@ -6,9 +6,11 @@
 import { createMemo, onCleanup, For, Show } from "solid-js";
 import { iconSvg } from "/js/icons.mjs";
 import { useAppStore } from "../store/app-store.js";
+import { requestConfirmedSetting } from "../store/settings-persistence.js";
 import { useClickOutside } from "../lib/click-outside.js";
 import { HostPicker } from "./HostPicker.js";
 import { IconButton } from "./IconButton.js";
+import { Select } from "./Select.js";
 import { FeedFilter } from "./FeedFilter.js";
 import { TextField } from "./TextField.js";
 import { SourceProgress } from "./SourceProgress.js";
@@ -124,12 +126,27 @@ function Menu() {
               </label>
             </div>
           </Show>
+          <Show when={matches("Next image Older Newer Auto")}>
+            <div class="menurow menurow-select">
+              <label for="nextImage">Next image</label>
+              <div class="menurow-control">
+                <Select id="nextImage" size="sm" value={store.state.nextImage}
+                  onChange={e => store.handles.invoke("preference.nextImage", { value: e.currentTarget.value })}>
+                  <option value="older">Older</option>
+                  <option value="newer">Newer</option>
+                  <option value="auto">Auto</option>
+                </Select>
+              </div>
+            </div>
+          </Show>
           <Show when={matches("trash-delete via assets_plus")}>
             <div class="menurow">
               <label class="switchwrap" title="delete from Comfy hosts through the assets_plus extension (recoverable trash); off falls back to hiding the image">
                 <input
                   type="checkbox" checked={store.state.deletePrefs.useAssetsPlus}
-                  onChange={(e) => store.handles.invoke("preference.deleteAssetsPlus", { value: e.target.checked })}
+                  onChange={(e) => requestConfirmedSetting(e.currentTarget.checked,
+                    () => { e.currentTarget.checked = store.state.deletePrefs.useAssetsPlus; },
+                    value => store.handles.invoke("preference.deleteAssetsPlus", { value }))}
                 />
                 <span class="track" />
                 trash-delete via assets_plus

@@ -1,4 +1,21 @@
 // Real feed geometry: one pinned foot owns playback, title and feedback.
+async function scrollTallCard(page, KZ, card) {
+  // Let the restore's native scroll notification reach the activity owner.
+  await page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  await page.poll(`(async () => ${KZ}.state.feedActivity() === 'settled')()`);
+  const point = await page.evaluate(`(async () => {
+    const s = ${KZ}, col = s.state.feedScrollEl(), card = document.querySelector(${JSON.stringify(card)});
+    const viewport = col.getBoundingClientRect(), rect = card.getBoundingClientRect();
+    return { x: viewport.left + 2, y: viewport.top + 20, delta: rect.top - viewport.top + 20 };
+  })()`);
+  await page.mouse('mouseWheel', point.x, point.y, { deltaY: point.delta, deltaX: 0 });
+  // Input dispatch completes before the compositor publishes its scroll.
+  await page.poll(`(async () => {
+    const s = ${KZ}, col = s.state.feedScrollEl(), card = document.querySelector(${JSON.stringify(card)});
+    return Math.abs(card.getBoundingClientRect().top - col.getBoundingClientRect().top + 20) <= 1;
+  })()`);
+}
+
 module.exports = async ({ page, KZ, check, capture, control }) => {
   const names = ['sticky-foot-image.png', 'sticky-foot-video.webm', 'sticky-foot-audio.wav'];
   try {
@@ -15,18 +32,18 @@ module.exports = async ({ page, KZ, check, capture, control }) => {
       const card = `.card[data-name="${name}"]`;
       await page.evaluate(`(async () => {
         const s = ${KZ}; s.actions.current.set('fake', ${JSON.stringify(name)});
-        s.actions.feed.restoreToIndex(s.state.currentEntry().index);
       })()`);
       await page.poll(`(() => {
         const media = document.querySelector('${card} ${i === 0 ? 'img' : i === 1 ? 'video' : 'audio'}');
         return media && ${i === 0 ? 'media.naturalWidth > 0' : 'media.readyState >= 2'};
       })()`, 20000);
-      const before = await page.evaluate(`document.querySelector('${card}').getBoundingClientRect().height`);
+      // Restore after the selected media/layout is ready, then let that landing
+      // settle before testing user travel. A DOM write races the landing owner.
       await page.evaluate(`(async () => {
-        const s = ${KZ}, col = s.state.feedScrollEl(), card = document.querySelector('${card}');
-        // Leave the card's end well below the viewport, with its top above it.
-        col.scrollTop += card.getBoundingClientRect().top - col.getBoundingClientRect().top + 20;
+        const s = ${KZ}; s.actions.feed.restoreToIndex(s.state.currentEntry().index);
       })()`);
+      const before = await page.evaluate(`document.querySelector('${card}').getBoundingClientRect().height`);
+      await scrollTallCard(page, KZ, card);
       await page.poll(`(async () => ${KZ}.state.feedActivity() === 'settled')()`);
       const result = await page.evaluate(`(async () => {
         const s = ${KZ}, col = s.state.feedScrollEl(), card = document.querySelector('${card}');
@@ -74,3 +91,4 @@ module.exports = async ({ page, KZ, check, capture, control }) => {
     await page.evaluate(`(async () => { const s = ${KZ}; s.actions.ui.setFilter(''); await s.actions.ui.refresh(); })()`);
   }
 };
+module.exports.scrollTallCard = scrollTallCard;

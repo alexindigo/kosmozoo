@@ -10,16 +10,15 @@
 // Wheel browses the tape independently; actual feed motion resumes following.
 //
 // The tape and ticks are JSX : the wave bounds derive EXACTLY from the
-// virtualizer's visible range — no hysteresis band ( existed only because
-// tops moved; exact sizes mean they don't) — the tape window is the pure
-// tapeWindow fold, and scroll reactivity is the store's scrollTop signal
-// (Grid's handler is its only writer). No innerHTML rebuilds, no querySelector
-// walks, no paint loop.
+// active view's visible range. The tape window is the pure tapeWindow fold.
 
 import { createSignal, createMemo, createEffect, createRenderEffect, untrack, onMount, onCleanup, For, Show } from "solid-js";
 import { useAppStore } from "../store/app-store.js";
 import { tapeWindow, scrollTapeOffset } from "/js/rail.mjs";
 import { RailPreview } from "./RailPreview.js";
+import { iconSvg } from "/js/icons.mjs";
+import { GRID_TILE_MIN, GRID_TILE_MAX } from "../store/candidates-view.js";
+import { entryKind } from "../store/media-geometry.js";
 
 const BAND_TICKS = 20;
 const HOVER_DELAY_MS = 120;
@@ -91,27 +90,9 @@ export function FeedRail() {
   // "measuring…" tail, not rows)
   const N = () => store.state.entriesWithKnownSize().length;
   // One read-only live target for the whole tape; cards keep committed current.
-  const markerId = createMemo(() => store.state.feedMarkerEntryId());
-
-  // viewport-visible cards → known-list positions, derived EXACTLY from the
-  // virtualizer's visible range (items outside the viewport are overscan —
-  // filtered by the intersection test). The scroll position is the store
-  // signal's VALUE (Grid's handler is its only writer) — no DOM read.
-  const waveBounds = createMemo(() => {
-    const top = store.state.feedScrollTop();
-    const n = N();
-    const vz = store.state.feedVirtualizer();
-    const col = store.state.feedScrollEl();
-    if (!vz || !col || n <= 1) return null;
-    const bottom = top + col.clientHeight;
-    let first = -1, last = -1;
-    for (const it of vz.getVirtualItems()) {
-      if (it.end <= top || it.start >= bottom) continue;
-      if (first < 0 || it.index < first) first = it.index;
-      if (it.index > last) last = it.index;
-    }
-    return first < 0 ? null : [first, last];
-  });
+  const gridOn = () => store.state.candidatesView() === "grid";
+  const markerId = createMemo(() => gridOn() ? store.state.currentEntry()?.entry.id : store.state.feedMarkerEntryId());
+  const waveBounds = createMemo(() => N() <= 1 ? null : store.state.candidatesRange());
 
   // the tape window: the pure tapeWindow fold over the wave — ONE memo
   // with prev (no reset-to-0 on count change: a new feed re-centers
@@ -127,8 +108,8 @@ export function FeedRail() {
   // offsets accumulate smooth trackpad motion; rendered/scrubbed rows are whole.
   const [browsedStart, setBrowsedStart] = createSignal(null);
   createEffect(() => {
-    store.state.feedMotionRevision();
-    store.state.feedScrollEl();
+    if (gridOn()) store.state.gridScrollTop();
+    else { store.state.feedMotionRevision(); store.state.feedScrollEl(); }
     untrack(() => { setBrowsedStart(null); hidePreview(); });
   });
   const tapeStart = createMemo(() => Math.floor(Math.max(0, Math.min(
@@ -162,8 +143,8 @@ export function FeedRail() {
     const r = tape.getBoundingClientRect();
     const k = Math.floor((e.clientY - r.top) / geom.tickPx);
     const pos = Math.max(0, Math.min(n - 1, tapeStart() + k));
-    const imgIdx = store.state.entriesWithKnownSize()[pos];
-    if (imgIdx != null) store.handles.invoke("feed.revealEntry", { id: store.state.images[imgIdx].id });
+    const entry = store.state.feedEntryAt(pos);
+    if (entry) store.handles.invoke("feed.revealEntry", { id: entry.id });
   };
   let dragging = false;
   const onDown = (e) => {
@@ -191,14 +172,29 @@ export function FeedRail() {
   });
 
   return (
+    <aside class="feed-rail-column" aria-label="Candidates view and position">
+    <div class="feed-view-controls" role="group" aria-label="Candidates view">
+      <For each={[{ mode: "feed", label: "Feed", icon: "feed-cards" }, { mode: "grid", label: "Grid", icon: "feed-grid" }]}>{view => {
+        const on = () => store.state.candidatesView() === view.mode;
+        return <button type="button" class="rail-view-button" classList={{ on: on() }} title={view.label}
+          aria-label={view.label} aria-pressed={on()} data-candidates-view={view.mode}
+          onClick={() => store.handles.invoke("feed.swapView", { mode: view.mode })} innerHTML={iconSvg(view.icon, 16)} />;
+      }}</For>
+      <Show when={gridOn()}>
+        <input class="feed-tile-size" type="range" min={GRID_TILE_MIN} max={GRID_TILE_MAX} step="1" orient="vertical"
+          aria-label="Grid tile size" aria-valuetext={`${store.state.gridTileSize()} pixels`} title={`${store.state.gridTileSize()} px`}
+          value={store.state.gridTileSize()} onInput={e => store.handles.invoke("feed.resizeTiles", { size: e.currentTarget.valueAsNumber })} />
+      </Show>
+    </div>
     <div
       id="feedRail"
       aria-label="feed position — scroll to browse; click or drag to jump"
       ref={(el) => { rail = el; }}
-      style={{ visibility: N() <= 1 ? "hidden" : "" }}
+      classList={{ "fr-hidden": N() <= 1 }}
       onPointerDown={onDown}
       onPointerMove={onMove}
       onPointerUp={onUp}
+      onPointerCancel={onUp}
     >
       <div class="fr-tape" ref={(el) => { tape = el; }}>
         <For each={ticks()}>
@@ -230,12 +226,13 @@ export function FeedRail() {
               <div class="fr-tick"
               ref={el}
               classList={{ wave: inWave(idx), current: state().current, hovered: preview()?.idx === idx, unseen: state().unseen,
-                'unseen-only': state().unseen && state().treatment==='none' }}
+                archive: state().archive, 'unseen-only': state().unseen && state().treatment==='none' }}
               style={state().style}
               aria-label={state().unseen ? 'New image' : undefined}
               data-entry-id={entry()?.id}
+              data-kind={entryKind(entry())}
               data-treatment={state().treatment}
-              ><span class="fr-body" data-entry-id={entry()?.id} ref={body}/><span class="fr-unseen"/></div>
+              ><span class="fr-notch"/><span class="fr-body" data-entry-id={entry()?.id} ref={body}/><span class="fr-unseen"/></div>
             </div>;
           }}
         </For>
@@ -247,5 +244,6 @@ export function FeedRail() {
         anchor={target.anchor} registerDisplay={store.actions.images.surface}
         registerOccluder={store.actions.feed.occluder} onExposureChange={store.actions.feed.invalidateExposure} />}</Show>
     </div>
+    </aside>
   );
 }

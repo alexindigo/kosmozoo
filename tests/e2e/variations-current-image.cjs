@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { openImageAdd, pickInput, waitForSelectedPreviews } = require('./image-picker-helpers.cjs');
 const { workPath } = require('./paths.cjs');
-const { addParameter } = require('./variation-add-helpers.cjs');
+const { addParameter, settledCount } = require('./variation-add-helpers.cjs');
 module.exports = async ({ cdp, KZ, FAKE, check }) => {
   const invoke = require('./variation-add-helpers.cjs').variationInvoker(cdp,KZ);
   const jobs = async () => (await fetch(FAKE+'/__test/enqueues')).json();
@@ -28,6 +28,7 @@ module.exports = async ({ cdp, KZ, FAKE, check }) => {
       assert(labels.at(-1).startsWith('Current image'),JSON.stringify(labels));
       const buttonWidth = await cdp.evaluate("document.querySelector('.vz-current-image').getBoundingClientRect().width");
       await cdp.clickAt('.vz-current-image');
+      await cdp.poll("document.querySelector('.vz-current-image').getAttribute('aria-pressed')==='true'");
       assert.equal(await cdp.evaluate("document.querySelector('.vz-current-image').getAttribute('aria-pressed')"),'true');
       assert.equal(await cdp.evaluate("document.querySelector('.vz-current-image').textContent.trim()"),'Current image');
       assert(await cdp.evaluate("document.querySelector('.vz-current-image').classList.contains('is-on')"));
@@ -58,9 +59,11 @@ module.exports = async ({ cdp, KZ, FAKE, check }) => {
         fs.writeFileSync(workPath('artifacts','current-image-row-2x.png'),Buffer.from(crop.data,'base64'));
       }
       if(!bulk) { await pickInput(cdp,'canny.png'); await openImageAdd(cdp); }
+      await cdp.poll("document.querySelectorAll('.vz-image-tile').length===2&&!!document.querySelector('.vz-image-tile[data-image-kind=\"target\"]')&&!!document.querySelector('.vz-image-tile[data-image-name=\"ref.png\"]')");
+      await settledCount(cdp, names.length * 2, { and: "document.querySelector('.vz-run')?.disabled===false" });
       const before = (await jobs()).length;
       const result = await invoke('variations.run');
-      assert.equal(result.status,'submitted',JSON.stringify(result)+' '+await cdp.evaluate("document.querySelector('.vz-error')?.textContent"));assert.equal(result.submitted,names.length*2);
+      await require('./run-result.cjs').assertRunSubmitted(cdp, result);assert.equal(result.submitted,names.length*2);
       const prompts = (await jobs()).slice(before);
       assert.deepEqual(prompts.map(p=>p.prompt['43'].inputs.image).sort(),names.flatMap(name=>[name+' [output]','ref.png']).sort());
       for(const name of names) {

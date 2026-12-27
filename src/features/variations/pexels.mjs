@@ -10,6 +10,7 @@ import { SerializedWriter } from "../../writer.mjs";
 import { sniffMime } from "../../extractor.mjs";
 import { readJson, mediaHeaders } from "../../routes.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
+import { cancelResponseBody } from "../../lifetime.mjs";
 
 export const PEXELS_PAGE_SIZE = 40;
 export const MAX_PEXELS_SERVICES = 32;
@@ -216,7 +217,7 @@ const watchdog = timeoutMs => {
 async function readBody(response, { limit, dog, signal, service, what, timeoutMs }) {
   const tooLarge = (bytes, declared) => problem("pexels-size", { source: service.name, what, declared, numbers: { bytes, limit } });
   const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > limit) { await response.body?.cancel(); throw tooLarge(declared, true); }
+  if (Number.isFinite(declared) && declared > limit) { await cancelResponseBody(response); throw tooLarge(declared, true); }
   const chunks = [], reader = response.body?.getReader();
   let size = 0;
   dog.arm();
@@ -264,7 +265,7 @@ export function makePexelsClient({ fetch = globalThis.fetch, timeoutMs = UPSTREA
       }
       const location = response.headers.get("location");
       if (response.status >= 300 && response.status < 400 && location) {
-        await response.body?.cancel();
+        await cancelResponseBody(response);
         let next;
         try { next = new URL(location, target); }
         catch { throw problem("pexels-redirect", { source: service.name, what, detail: "the redirect location is not a valid address" }); }
@@ -282,7 +283,7 @@ export function makePexelsClient({ fetch = globalThis.fetch, timeoutMs = UPSTREA
     const dog = watchdog(timeoutMs);
     try {
       const response = await request(service, url.href, signal, "application/json", dog, what);
-      if (!response.ok) { await response.body?.cancel(); return { status: response.status, retryAfter: response.headers.get("retry-after") }; }
+      if (!response.ok) { await cancelResponseBody(response); return { status: response.status, retryAfter: response.headers.get("retry-after") }; }
       const bytes = await readBody(response, { limit: maxJsonBytes, dog, signal, service, what: `the reply for ${what}`, timeoutMs });
       try { return { status: response.status, data: JSON.parse(new TextDecoder().decode(bytes)) }; }
       catch { throw problem("pexels-reply", { source: service.name, what, detail: "the reply is not valid JSON" }); }
@@ -355,7 +356,7 @@ export function makePexelsClient({ fetch = globalThis.fetch, timeoutMs = UPSTREA
       try {
         const what = `photo ${id}`;
         const response = await request(service, pickSize(photo.src, kind), signal, "image/*", dog, what);
-        if (!response.ok) { await response.body?.cancel(); throw upstreamError(service, response.status, what, { photo: id, retryAfter: response.headers.get("retry-after") }); }
+        if (!response.ok) { await cancelResponseBody(response); throw upstreamError(service, response.status, what, { photo: id, retryAfter: response.headers.get("retry-after") }); }
         bytes = await readBody(response, { limit: MAX_PEXELS_IMAGE_BYTES, dog, signal, service, what, timeoutMs });
       } finally { dog.stop(); }
       const mime = sniffMime(bytes);

@@ -165,7 +165,10 @@ Deno.test("probe + run routes: enumParams from the host's options, picks enqueue
   const server = Deno.serve({ port: 0, hostname: "127.0.0.1" }, async (req) => {
     const p = new URL(req.url).pathname;
     if (p === "/api/prompt") { enqueued.push(await req.json()); return Response.json({ ok: true }); }
-    if (p === "/api/object_info") return Response.json(OBJECT_INFO);
+    if (p === "/api/object_info") return Response.json({ ...OBJECT_INFO,
+      BasicGuider: {}, CLIPLoader: {}, CLIPTextEncode: {}, EmptyLatentImage: {}, FluxGuidance: {},
+      RandomNoise: {}, SamplerCustomAdvanced: {}, UNETLoader: {}, VAEDecode: {}, VAELoader: {},
+    });
     if (p === "/api/view") {
       return new Response(Deno.readFileSync(join(FIXTURES, "flux-lora.png")), { headers: { ETag: '"e1"' } });
     }

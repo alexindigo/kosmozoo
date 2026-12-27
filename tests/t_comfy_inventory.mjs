@@ -107,7 +107,7 @@ Deno.test("inventory: combined complete request includes roots and >200/deep/bac
     assertEquals(u.searchParams.get("recursive"), "1");
     assertEquals(u.searchParams.get("scan_depth"), "-1");
     assertEquals(u.searchParams.get("limit"), "0");
-    assertEquals(u.searchParams.get("extensions"), "png,jpg,jpeg,webp,gif,svg,avif,bmp,mp4,mov,webm,flac,mp3,opus,wav");
+    assertEquals(u.searchParams.get("extensions"), "png,jpg,jpeg,webp,gif,svg,avif,bmp,mp4,mov,webm,flac,mp3,opus,wav,zip");
     assertEquals(u.searchParams.get("query"), "/");
     for (const key of ["cursor", "since", "q"]) assertEquals(u.searchParams.has(key), false);
     calls++;
@@ -199,7 +199,7 @@ Deno.test("inventory: absence alone allows stock root; known recursive failure c
   try {
     const flat = await client.inventory();
     assertEquals(flat.coverage, "root-only"); assertEquals(flat.folders, [""]);
-    assertEquals(flat.items, [{ name: "root.png", size: 123, modified: { atMs: 1000, precisionMs: 1000, source: "http-last-modified" } }]);
+    assertEquals(flat.items, [{ name: "root.png", size: 123, modified: { atMs: 1000, precisionMs: 1000, source: "http-last-modified" }, stamp: '"opaque"' }]);
     assertEquals(flat.subfolders.supported, false);
     mode = "recursive"; clock = 60_001;
     const good = await client.inventory();
@@ -264,7 +264,8 @@ Deno.test("inventory API: raw folders survive hidden/gone overlay, array compati
     assertEquals(a.entries[0].judgment, { bookmark: true });
     assertEquals(b.entries.length, 2); assertEquals(b.entries[0].judgment, null);
     const plain = await (await built.router.handle(new Request("http://x/api/collections/h/entries"))).json();
-    assertEquals(plain, a.entries, "array/envelope metadata and order parity");
+    assert(a.entries.every(row => row.hasMeta === false), "the inventory identifies entries with no stored metadata");
+    assertEquals(plain, a.entries.map(({ hasMeta: _hasMeta, ...entry }) => entry), "array/envelope order and shared fields agree");
     const scansBeforeEntry = scans;
     const observed = await (await built.router.handle(new Request("http://x/api/collections/h/entries/a%2Fimage.png"))).json();
     assertEquals(observed.modified, a.entries[0].modified);

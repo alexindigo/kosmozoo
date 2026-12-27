@@ -70,9 +70,10 @@ export function makeCollectionLifecycle(hosts, onRetire = () => {}, { incarnatio
 }
 
 // Context/test rigs share this registry-owned address dispatcher and lifetime.
-export function makeCollectionInventory(hosts, { bindingFactory = createBindingFor, onSnapshot = () => {}, onRetire = () => {}, incarnationOf } = {}) {
+export function makeCollectionInventory(hosts, { bindingFactory = createBindingFor, reconcileSnapshot, onSnapshot = () => {}, onRetire = () => {}, incarnationOf } = {}) {
   const bindings = new Map(), lifecycle = makeCollectionLifecycle(hosts, onRetire, { incarnationOf }); let stopped = false;
   const accepted = new WeakMap();
+  const reconciling = new WeakMap();
   const binding = (address) => {
     if (stopped) throw cancelled("Address bindings stopped");
     if (!bindings.has(address)) bindings.set(address, bindingFactory(address));
@@ -81,19 +82,37 @@ export function makeCollectionInventory(hosts, { bindingFactory = createBindingF
   const inventory = async (id, options) => {
     const token = lifecycle.capture(id);
     if (!token?.address) throw cancelled("Unknown collection");
-    const snapshot = await binding(token.address).inventory(options);
-    if (!lifecycle.isCurrent(token)) throw cancelled();
-    if (accepted.get(token) !== snapshot) {
-      onSnapshot(id, token.address, snapshot, token);
-      accepted.set(token, snapshot);
+    const owner = binding(token.address);
+    let snapshot = await owner.inventory(options);
+    while (lifecycle.isCurrent(token)) {
+      snapshot = owner.peekInventory?.() ?? snapshot;
+      if (accepted.get(token) === snapshot) return snapshot;
+      const observed = snapshot;
+      const current = () => lifecycle.isCurrent(token) && (owner.peekInventory?.() ?? observed) === observed;
+      let flight = reconciling.get(token);
+      if (flight?.snapshot !== observed) {
+        const promise = Promise.resolve().then(async () => {
+          if (!current()) return;
+          await reconcileSnapshot?.(token, observed, current);
+          if (!current()) return;
+          onSnapshot(id, token.address, observed, token);
+          accepted.set(token, observed);
+        }).finally(() => {
+          if (reconciling.get(token)?.promise === promise) reconciling.delete(token);
+        });
+        reconciling.set(token, flight = { snapshot: observed, promise });
+      }
+      await flight.promise;
+      if (current()) return observed;
     }
-    return snapshot;
+    throw cancelled();
   };
   inventory.binding = binding;
   inventory.capture = lifecycle.capture;
   inventory.isCurrent = lifecycle.isCurrent;
   inventory.accepted = token => lifecycle.isCurrent(token) ? accepted.get(token) ?? null : null;
-  inventory.peek = (id) => bindings.get(hosts[id])?.peekInventory() ?? null;
+  inventory.lastAccepted = id => inventory.accepted(lifecycle.capture(id));
+  inventory.peek = (id) => bindings.get(hosts[id])?.peekInventory?.() ?? null;
   inventory.observeMetadata = async (id, name, { token = lifecycle.capture(id), ...options } = {}) => {
     if (!lifecycle.isCurrent(token) || !token.address) return { kind: "cancelled", status: 499 };
     const result = await binding(token.address).observeMetadata(name, options);

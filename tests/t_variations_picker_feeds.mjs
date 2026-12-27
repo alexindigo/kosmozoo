@@ -74,10 +74,11 @@ Deno.test("picker feeds API: opt-in images-v1 preserves legacy shapes and fences
   let current = origin, reads = 0, gate = null;
   const files = ["nested/a.png", "down.png", "movie.mp4", "sound.wav", "hidden.png", "gone.png"].map(name => ({ name, size: 1 }));
   const inventory = Object.assign(async () => { reads++; if (gate) await gate.promise; return { items: files }; }, { capture: () => current, isCurrent: token => token === current });
+  const recorded = () => [{ name: "hidden.png", hidden: 1 }, { name: "gone.png", state: "gone" }, { name: "down.png", vote: "down" }];
   const router = makeRouter({ hosts: { c: origin.address }, inventory,
     sourceActivity: { source: () => ({ ...current, sourceVersion: { epoch: "e", incarnation: current.incarnation } }) },
     backings: { backingFor: () => ({ list: async () => { reads++; if (gate) await gate.promise; return files; } }) },
-    store: { entriesForCollection: () => [{ name: "hidden.png", hidden: 1 }, { name: "gone.png", state: "gone" }, { name: "down.png", vote: "down" }], arrivals: { inventory: () => null } } });
+    store: { entriesForCollection: recorded, entriesForListing: recorded, arrivals: { inventory: () => null } } });
   const get = (query, expected = origin) => router.handle(new Request(`http://x/api/collections/c/entries?${query}`, { headers: expected ? { "X-Kosmozoo-Origin": JSON.stringify(expected) } : {} }));
   for (const kind of ["input", "output"]) {
     const response = await get(`kind=${kind}&catalogue=images-v1`); assertEquals(response.status, 200);
@@ -141,6 +142,23 @@ Deno.test("picker feeds: cached judgment projection follows live prefs and optim
   assertEquals(editor.sourceInputs(context.origin, "input").files, ["down.png", "up.png", "plain.png"]);
   assertEquals(editor.sourceInputs(context.origin, "input").markers.size, 0);
   assertEquals(reads, 3); assertEquals(editor.revision(), revision); assertEquals(editor.targets().length, 1);
+  editor.dispose();
+});
+
+Deno.test("picker feeds: PNG, JPEG, GIF, WebP and AVIF are candidates; input collision evidence stays complete", async () => {
+  const listing = ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.avif", "g.bmp", "h.svg", "icons.zip"];
+  const rig = editorRig({ inputList: async (_host, origin, root) => ({ origin, root,
+    files: root === "output" ? [...listing.map(name => ({ name, judgment: null })), { name: "down.png", judgment: { vote: "down" } }] : listing }) });
+  const { editor, context } = rig;
+  for (const root of ["input", "output"]) {
+    await editor.loadSourceInputs(context.origin, true, root);
+    const result = editor.sourceInputs(context.origin, root);
+    assertEquals(result.files, ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.avif"]);
+    assertStrictEquals(editor.sourceInputs(context.origin, root).files, result.files, "unchanged discovery retains its list identity");
+    // Excluded types are not reported as hidden; a hidden down-vote still is.
+    assertEquals(result.notices.map(notice => notice.numbers), root === "output" ? [{ visible: 6, listed: 7, hidden: 1, invalid: 0 }] : []);
+  }
+  assertEquals(editor.rows("images")[id].files, listing);
   editor.dispose();
 });
 

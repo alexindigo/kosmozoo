@@ -12,25 +12,7 @@
 import { formatValue } from "/shared/features/variations/shared.mjs";
 import { parameterContract, parameterCurrent } from "/shared/parameters.mjs";
 
-// Presentation strategies are projections, never a second parameter catalogue.
-// Choice values come from the shared input contract; legacy carriers without
-// declaration evidence keep their compatibility option list.
-export function choiceValues(parameter) {
-  const values = parameterContract(parameter).choices?.values;
-  return values?.length ? values : parameter.values?.length ? parameter.values : values ?? null;
-}
-export function editorDomain(parameter) {
-  if (parameter.kind === "image") return "images";
-  const value = parameterCurrent(parameter), options = choiceValues(parameter);
-  if (parameter.valueKind !== "connection" && options?.length) {
-    return options.every(value => typeof value === "string") && typeof value === "string" ? "enums" : "candidates";
-  }
-  if (typeof value === "number" || typeof value === "bigint") return "numeric";
-  if (typeof value === "string") return "texts";
-  return "candidates";
-}
-
-export { numericText } from "/shared/features/variations/recipe-model.mjs";
+export { choiceValues, editorDomain, numericText } from "/shared/features/variations/recipe-model.mjs";
 
 export const sliderNumber = value => typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value));
 

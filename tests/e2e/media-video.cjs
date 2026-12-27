@@ -145,7 +145,8 @@ module.exports = async ({ page, ENGINE, KZ, check, capture, control }) => {
     await capture(page,'video-viewer-full');
     await page.evaluate(`(async()=>{const s=${KZ};for(const anchor of [...s.state.anchors])s.actions.anchors.remove(anchor.name);s.actions.ui.setWorkspace('anchors')})()`);
     await page.poll(`(async()=>!${KZ}.state.diffPair().b)()`);
-    check('video without B stays Full and omits unavailable comparison choices',await page.evaluate(`(async()=>${KZ}.state.diff.mode==='full'&&!document.querySelector('#diffModes')&&!document.querySelector('#diffCtl button'))()`));
+    check('video without B stays Full and omits unavailable comparison choices',await page.evaluate(`(async()=>${KZ}.state.diff.mode==='full'&&!document.querySelector('#diffModes')&&!document.querySelector('#diffCtl .dz-sidebtn, #diffAlignment, #diffCtl .dz-active-op, #diffCtl .dz-threshold, #diffCtl .dz-mask-op'))()`));
+    check('Full video retains the permitted entry feedback controls',await page.evaluate(`['down','up','favorite','bookmark','download'].every(name=>!!document.querySelector('#diffCtl .viewer-feedback .'+name))`));
     await page.evaluate(`(async()=>${KZ}.actions.ui.setWorkspace('details'))()`);
     await invoke('workbench.pickInput',{source:'fake',file:'canny.png'});
     await invoke('workbench.mode',{mode:'two-up'});
@@ -232,8 +233,10 @@ module.exports = async ({ page, ENGINE, KZ, check, capture, control }) => {
     check('unknown video failure keeps the generic reason with download guidance', await page.evaluate(`(()=>{const t=document.querySelector('${card(broken)} .media-failure').textContent;return t.includes("Can't display this file.")&&t.includes('Download it to open elsewhere.')})()`));
     await capture(page, 'failure-card');
   } catch (error) {
-    console.log('VIDEO FAILURE BEFORE CLEANUP', JSON.stringify(await page.evaluate(`({events:window.__videoEvents.slice(-120),videos:[...document.querySelectorAll('video')].map(el=>({src:el.getAttribute('src'),ready:el.readyState,time:el.currentTime,paused:el.paused,error:el.error?.message,phase:el.parentElement.className})),text:document.body.innerText.slice(-1800)})`)));
-    await capture(page, 'video-failure-before-cleanup');
+    await require('./failure-report.cjs').reportFailure(error, [
+      async () => console.log('VIDEO FAILURE BEFORE CLEANUP', JSON.stringify(await page.evaluate(`({events:window.__videoEvents?.slice(-120),videos:[...document.querySelectorAll('video')].map(el=>({src:el.getAttribute('src'),ready:el.readyState,time:el.currentTime,paused:el.paused,error:el.error?.message,phase:el.parentElement?.className})),text:document.body.innerText.slice(-1800)})`))),
+      () => capture(page, 'video-failure-before-cleanup'),
+    ]);
     throw error;
   } finally {
     await page.evaluate(`(() => { for(const type of ['loadstart','loadedmetadata','loadeddata','emptied','play','playing','pause','error'])document.removeEventListener(type,window.__videoEventListener,true); })()`);

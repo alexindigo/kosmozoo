@@ -23,10 +23,11 @@ export function HistoryList(props) {
 export function HistoryStatus(props) {
   return <>
     <Show when={props.state().pending}><p class="vh-status">Reading saved runs...</p></Show>
-    <Show when={props.state().error}><div class="vh-error"><span>{props.state().error}</span><Show when={props.state().listError}>
-      <button type="button" class="btn" onClick={() => props.history.refresh()}>Retry</button></Show></div></Show>
-    <For each={(props.state().problems ?? []).filter(problem => problem.code !== "history-cleanup")}>{problem => <p class="vh-error">{problemText(problem)}</p>}</For>
-    <Show when={props.state().pendingCleanup}><button type="button" class="btn" onClick={() => props.history.retryCleanup()}>Retry resource cleanup</button></Show>
+    <Show when={props.state().error}><div class="vh-error"><span>{props.state().error}</span>
+      <button type="button" class="btn" onClick={() => props.history.refresh()}>Retry</button></div></Show>
+    <For each={props.state().problems}>{problem => <p class="vh-error">{problemText(problem)}</p>}</For>
+    <Show when={props.state().cleanupProblem}>{problem => <div class="vh-error"><span>{problem().message}</span>
+      <button type="button" class="btn" onClick={() => props.history.retryCleanup()}>Retry cleanup</button></div>}</Show>
   </>;
 }
 export function HistoryMore(props) {

@@ -25,6 +25,18 @@ Deno.test("history date headers retain older years and calendar-day boundaries",
   assertEquals(historyDay(new Date(2026, 10, 19, 23, 59).getTime(), now), "Yesterday");
   assertEquals(historyDay(new Date(2026, 10, 18).getTime(), now), "Wed");
 });
+Deno.test("history option exposes the full saved source label without changing the recall caption", () => {
+  const a = entry(), unknown = historyPresentation(a).option;
+  assertEquals(unknown.sourceLabel, "Host unknown");
+  assert(unknown.name.includes("Host unknown"));
+  a.summary.destinationSources = [];
+  assertEquals(historyPresentation(a).option.sourceLabel, "Host unknown");
+  a.summary.destinationSources = ["acropolis", "historical-render-box-with-a-long-name"];
+  const option = historyPresentation(a).option;
+  assertEquals(option.sourceLabel, "acropolis, historical-render-box-with-a-long-name");
+  assert(option.name.includes(option.sourceLabel));
+  assertEquals(option.caption, unknown.caption);
+});
 Deno.test("history outcomes never present planned work as queued", () => {
   const a = entry();
   for (const [state, effects, text, tone] of [
@@ -44,13 +56,16 @@ Deno.test("duplicate field names gain node identity; other labels remain short",
   assertEquals(changes[3].label, "CLIPTextEncode #7 text");
 });
 Deno.test("history fit reserves whole labels and overflow count; navigation has one active option", () => {
+  assertEquals(fitHistoryChanges(130, [80, 30], 45), 2);
+  assertEquals(fitHistoryChanges(122, [80, 30], 45), 2);
+  assertEquals(fitHistoryChanges(121, [80, 30], 45), 0);
   assertEquals(fitHistoryChanges(180, [65, 65, 65], 50), 1);
   assertEquals(fitHistoryChanges(300, [65, 65, 65], 50), 3);
   assertEquals(historyKey("ArrowDown", 0, 3), { active: 1 });
   assertEquals(historyKey("End", 0, 3), { active: 2 });
   assertEquals(historyKey("Home", 2, 3), { active: 0 });
   assertEquals(historyKey("Enter", 2, 3), { recall: 2 });
-  assertEquals(historyKey("Tab", 2, 3), { close: true, tab: true });
+  assertEquals(historyKey("Tab", 2, 3), null);
 });
 Deno.test("picker navigation and pending/error presentation retire without writing editor state", async () => {
   let finish, closes = 0, reveals = [], notifications = 0;

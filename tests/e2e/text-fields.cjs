@@ -53,6 +53,8 @@ async function textFields({ page, check = (name, ok, detail) => { assert(ok, det
   await inspect('header and feed', 3);
   await page.evaluate("document.querySelector('#filter').focus()");
   await capture('header', '#filter');
+  await invoke('feed.filter.close');
+  await page.poll("document.querySelector('#filterMenu')?.hidden===true");
   for (const tone of ['neg', 'pos']) {
     await page.evaluate(`document.querySelector('.card textarea.${tone}').focus()`);
     await capture('feedback-' + tone, '.card textarea.' + tone);

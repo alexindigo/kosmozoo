@@ -1,8 +1,9 @@
 // Framework-free typed assignment boundary. Editor adapters and Run share data
 // semantics; graph.mjs alone owns connection/wrapper interpretation.
-import { cloneJsonValue, sameJsonValue, stringifyExactJson, parameterIndex, inputContract, parameterContract, resourceReferenceProblem } from "../../parameters.mjs";
-import { assignmentValue, inputDeclaration, inputEncoding, isGraphLink, validateGraphLinks } from "../../graph.mjs";
+import { cloneJsonValue, sameJsonValue, stringifyExactJson, parameterIndex, parameterContract } from "../../parameters.mjs";
+import { assignmentValue, inputDeclaration, validateGraphLinks } from "../../graph.mjs";
 import { variationProblem, problemError } from "./problems.mjs";
+import { graphCompatibility, literalIssue } from "./graph-compatibility.mjs";
 const invalid = (code, parameter, context = {}) => problemError(variationProblem(code, { phase: "compile", parameter: { id: parameter.id, label: parameter.label ?? parameter.id }, ...context }));
 function graphProblem(error) {
   if (!error.issue) throw error;
@@ -17,7 +18,7 @@ export function compileValue(parameter, value) {
   return cloneJsonValue(assignmentValue(parameter, exact));
 }
 
-export function compileDiscreteAxes(imageParams, parameters, nodes = null) {
+export function compileDiscreteAxes(imageParams, parameters, nodes = null, { deferValidation = false } = {}) {
   const index = parameterIndex(parameters);
   return Object.fromEntries(Object.entries(imageParams).map(([id, axis]) => {
     if (!axis.enabled) return [id, axis];
@@ -27,7 +28,11 @@ export function compileDiscreteAxes(imageParams, parameters, nodes = null) {
     // Normalize the whole assignment first, then preserve its first occurrence.
     // The generic tuple kernel consumes this sequence without changing multiplicity.
     for (const candidate of cloneJsonValue(axis.values)) {
-      const value = validateEditorValue(parameter, candidate, nodes);
+      let value;
+      if (deferValidation) {
+        try { value = compileValue(parameter, candidate); }
+        catch { value = candidate; } // Preserve the original index for per-job diagnosis.
+      } else value = validateEditorValue(parameter, candidate, nodes);
       if (!values.some(prior => sameJsonValue(prior, value))) values.push(value);
     }
     return [id, { ...axis, values }];
@@ -52,26 +57,10 @@ export function validateEditorValue(parameter, candidate, nodes = null) {
 
 export function validateParameterValue(graph, parameter, schema = {}) {
   const node = graph[parameter.nodeIds[0]], raw = node?.inputs?.[parameter.key];
-  const declaration = inputDeclaration(node, parameter.key, schema);
-  if (!declaration || isGraphLink(raw)) return;
-  const encoding = inputEncoding(raw);
-  const value = encoding === "comfy-array-wrapper" || encoding === "comfy-curve-wrapper" ? raw.__value__ : raw;
-  // The selected declaration's contract, not a descriptor from another branch.
-  const contract = inputContract(declaration), type = contract.type;
-  const typeError = () => { throw invalid("value-type", parameter, { value, expected: type, actual: value === null ? "null" : typeof value }); };
-  if (type === "INT" && !(typeof value === "bigint" || typeof value === "number" && Number.isSafeInteger(value))) typeError();
-  if (type === "FLOAT" && !(typeof value === "number" && Number.isFinite(value))) typeError();
-  if (type === "BOOLEAN" && typeof value !== "boolean") typeError();
-  if (type === "STRING" && typeof value !== "string") typeError();
-  const candidates = contract.choices?.multiselect && Array.isArray(value) ? value : [value];
-  if (contract.role === "resource") {
-    // A picker listing is evidence of what existed, never the accepted domain.
-    for (const candidate of candidates) { const problem = resourceReferenceProblem(contract, candidate); if (problem) throw invalid("resource-reference", parameter, { value: candidate, detail: problem }); }
-  } else if (contract.choices?.evidence === "closed") {
-    for (const candidate of candidates) if (!contract.choices.values.some(option => sameJsonValue(option, candidate))) throw invalid("value-choice", parameter, { value: candidate, numbers: { options: contract.choices.values.length } });
-  }
-  if (typeof value === "number" || typeof value === "bigint") {
-    for (const side of ["min", "max"]) if (declaration[side] !== undefined && (side === "min" ? value < declaration.min : value > declaration.max)) throw invalid("value-bound", parameter, { value, side, numbers: { bound: declaration[side], min: declaration.min, max: declaration.max } });
+  const issue = literalIssue(raw, inputDeclaration(node, parameter.key, schema));
+  if (issue) {
+    const { code, choices: _choices, ...context } = issue;
+    throw invalid(code, parameter, context);
   }
 }
 
@@ -86,9 +75,17 @@ export function admitResourceTransfer(parameter) {
   return contract;
 }
 
+export function validateFinalLinks(graph, schema, link) {
+  try { validateGraphLinks(graph, schema, link); } catch (error) { graphProblem(error); }
+}
+
 export function validateFinalGraph(graph, parameters, schema = {}) {
-  try { validateGraphLinks(graph, schema); } catch (error) { graphProblem(error); }
-  for (const parameter of parameters) {
-    if (Object.hasOwn(graph[parameter.nodeIds[0]]?.inputs ?? {}, parameter.key)) validateParameterValue(graph, parameter, schema);
+  validateFinalLinks(graph, schema);
+  const conflict = graphCompatibility(graph, schema).find(fact => fact.status === "conflict");
+  if (conflict) {
+    const { code, choices: _choices, ...context } = conflict.issue;
+    if (code === "missing-class") throw problemError(variationProblem(code, { names: [conflict.type] }));
+    const parameter = parameterIndex(parameters).get(conflict.id) ?? { id: conflict.id };
+    throw invalid(code, parameter, context);
   }
 }

@@ -20,7 +20,7 @@ export const problemCases = [
   [114, "history-refresh", { detail: "HTTP 503" }, "Run completed, but the history list could not refresh: HTTP 503. Your queued jobs are unchanged.", "history"],
   [171, "recall-changed", { runId: "saved-a" }, "Saved Run saved-a was not applied because the editor changed while it was loading. Your current edits are unchanged.", "history"],
   [173, "restore-failed", { runId: "saved-a", detail: "invalid recipe" }, "Could not open saved Run saved-a: invalid recipe. Saved values were not applied.", "history"],
-  [177, "history-cleanup", { runId: "saved-a", detail: "HTTP 503" }, "Cleanup for saved Run saved-a is still pending: HTTP 503. Resources remain retained; jobs are unaffected.", "history"],
+  [177, "history-cleanup", { runId: "saved-a", detail: "HTTP 503" }, "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.", "history"],
   [178, "operation", { detail: "input missing", phase: "saved Run" }, "b.png: saved Run failed: input missing.", "history"],
   [179, "time-unavailable", { names: ["b.png"], detail: "metadata unavailable", numbers: { missing: 1, total: 2 } }, "Time estimate unavailable for 1 of 2 images (b.png): metadata unavailable. Job count is unaffected.", "status"],
   [185, "folder-skipped", { path: "/images", numbers: { images: 2, links: 1, other: 3 } }, "Imported 2 images from /images; skipped 1 symbolic links and 3 unsupported/nonregular entries.", "field"],

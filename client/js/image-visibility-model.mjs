@@ -10,8 +10,8 @@ export function judgmentVisible(judgment, { downvoteHides = true, revealThumbedD
   return !!revealThumbedDown || !!downOverride;
 }
 
-export function compileVisibility({ prefs, filter, folder = "" } = {}) {
-  const model = normalizeFilter(filter), matches = compileFilter(model);
+export function compileVisibility({ prefs, filter, folder = "", parameterMatches } = {}) {
+  const model = normalizeFilter(filter), matches = compileFilter(model, parameterMatches);
   return entry => inFolder(entry.filename, folder) && matches(entry) &&
     judgmentVisible(entry.judgment, prefs, { downOverride: model.down });
 }

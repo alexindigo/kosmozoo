@@ -55,13 +55,33 @@ Deno.test("plan preflight: literal affixes alone over budget reject with lengths
   assert(data.error.includes("Prefix and suffix are 210 bytes; the limit is 200 bytes"));
 });
 
-Deno.test("plan preflight: a later expanded affix overflow rejects every tuple before enqueue", async () => {
+Deno.test("job streaming: a later expanded affix overflow is unsent and valid siblings continue", async () => {
   const r = rig(), body = await r.request();
-  body.imageParams["text.text"].values = ["short", "x".repeat(450)];
+  const oversized = "x".repeat(450);
+  body.imageParams["text.text"].values = ["short", oversized, "last"];
   body.prefix = ""; body.suffix = "{text.text}".repeat(12);
   const response = await r.run(body), data = await response.json();
-  assertEquals(response.status, 400); assertEquals(r.jobs.length, 0);
-  assert(data.error.includes("Prefix and suffix are 204 bytes; the limit is 200 bytes"));
+  assertEquals(r.jobs.map(job => job.prompt.text.inputs.text), ["short", "last"]);
+  assertEquals(response.status, 200);
+  assertEquals(data.outcome, "partial-effects");
+  assertEquals(data.effectCounts, { sent: null, confirmed: 2, partial: 0, unknown: 0, unsent: 1 });
+  assertEquals(data.acknowledgement.accepted.map(job => job.index), [0, 2]);
+  assertEquals(data.errors.length, 1);
+  assertEquals(data.errors[0].index, 1);
+  assertEquals(data.errors[0].permutation["text.text"], oversized);
+  assert(data.errors[0].error.includes("Prefix and suffix are 204 bytes; the limit is 200 bytes"));
+});
+
+Deno.test("job streaming: another task turn runs between jobs even for an immediate backing", async () => {
+  const turn = Promise.withResolvers();
+  const r = rig({ enqueue: (_job, count) => {
+    if (count === 1) setTimeout(() => turn.resolve(r.jobs.length), 0);
+    return { ok: true, status: 200, acceptance: "confirmed", promptId: `prompt-${count}`, nodeErrors: {} };
+  } }), body = await r.request();
+  body.imageParams["text.text"].values = ["first", "second", "third"];
+  const response = await r.run(body);
+  assertEquals(await turn.promise, 1);
+  assertEquals((await response.json()).submitted, 3);
 });
 
 Deno.test("ack: mutation reports actual assignments, not absent descriptors/carriers", () => {

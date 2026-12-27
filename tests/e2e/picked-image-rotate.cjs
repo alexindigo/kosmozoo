@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { CDP, collectPageErrors } = require('./cdp.cjs');
-const { addParameter, removeRecordedImage } = require('./variation-add-helpers.cjs');
+const { addParameter, removeRecordedImage, settledCount } = require('./variation-add-helpers.cjs');
 const { openImageAdd, waitForSelectedPreviews } = require('./image-picker-helpers.cjs');
 const ENGINE = process.env.E2E_ENGINE, FAKE = process.env.E2E_FAKE, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
@@ -79,7 +79,19 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
 
     // Clockwise by default: icon, label and the rotated thumbnail.
     assert.deepEqual(await button('wide.png'), { label: 'Rotate clockwise', title: 'Rotate clockwise', cw: true, ccw: false });
-    await rotate('wide.png', 'wide_r90.png');
+    await page.evaluate(`(() => {
+      const decode = window.createImageBitmap;
+      window.createImageBitmap = async (...args) => {
+        window.createImageBitmap = decode;
+        await new Promise(resolve => { window.releaseRotation = resolve; });
+        return decode(...args);
+      };
+    })()`);
+    const rotating = rotate('wide.png', 'wide_r90.png');
+    await page.poll('typeof window.releaseRotation === "function"');
+    assert.equal(await page.evaluate('document.querySelector(".vz-run").disabled'), true);
+    await page.evaluate('window.releaseRotation(); delete window.releaseRotation');
+    await rotating;
     await waitForSelectedPreviews(page);
     assert.deepEqual(await thumbnail('wide_r90.png'), { width: 1, height: 2 });
     assert.equal(await evaluate(`document.activeElement?.closest('.vz-image-rotate')?.parentElement?.dataset.imageName`), 'wide_r90.png', 'focus follows the rotated tile');
@@ -118,7 +130,7 @@ const control = body => fetch(FAKE + '/__test/activity', { method: 'POST', heade
     console.log('PASS turns compose from the original and restore it exactly');
 
     // Run: uploaded and archived bytes are the rotated pixels.
-    await page.poll(`document.querySelector('.vz-count')?.textContent==='3'&&!document.querySelector('.vz-run').disabled`, 15000);
+    await settledCount(page, '3', { and: "!document.querySelector('.vz-run').disabled", timeout: 15000 });
     await page.clickAt('.vz-run');
     let jobs = [];
     for (const start = Date.now(); jobs.length < 3 && Date.now() - start < 60000; await new Promise(resolve => setTimeout(resolve, 100)))

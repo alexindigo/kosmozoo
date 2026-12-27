@@ -1,6 +1,6 @@
 import { parameterCurrent, stringifyExactJson } from "/shared/parameters.mjs";
 import { validateEditorValue } from "/shared/features/variations/compile.mjs";
-import { variationProblem, problemText } from "/shared/features/variations/problems.mjs";
+import { variationProblem, problemTextWithin } from "/shared/features/variations/problems.mjs";
 
 // Presentation over the complete catalogue, never a supported-input registry.
 export const parameterInputName = row => row.contract?.display?.display_name || row.input || row.key;
@@ -15,9 +15,19 @@ export const parameterContext = row => row.valueKind === "connection"
 // One wording for a destination conflict, in catalogue cards and editor cards.
 const valueText = value => typeof value === "string" ? value : stringifyExactJson(value);
 export const conflictValue = valueText;
-export const conflictReason = conflict => problemText(variationProblem(conflict.kind === "node" ? "destination-missing" : "destination-value", {
-  phase: "destination", destination: conflict.host, parameter: conflict.parameter, target: conflict.target,
-  names: [conflict.type], value: conflict.current, numbers: { options: conflict.choices?.length } }));
+export function conflictReason(conflict, scope) {
+  const alternative = conflict.model && !conflict.suggestions.some(choice => choice.counterpart)
+    ? `No equivalent model on ${conflict.host}, choose one` : null;
+  const problem = variationProblem(conflict.kind === "node" ? "destination-missing" : "destination-value", {
+    phase: "destination", destination: conflict.host, parameter: conflict.parameter, target: conflict.target,
+    names: [conflict.type], value: conflict.current, numbers: { options: conflict.choices?.length } });
+  const { text, hint } = problemTextWithin(problem, scope);
+  if (!alternative) return { text, hint };
+  const presented = { ...problem, statement: alternative, action: "" };
+  return { text: scope?.parameter?.id === conflict.parameter?.id ? problemTextWithin(presented, scope).text : alternative, hint };
+}
+
+export const rowProblemScope = (row, cohort) => ({ parameter: row, targets: cohort });
 
 const section = row => row.conflict ? "Conflicts" : row.domain === "images" || row.contract?.resource?.media === "image" ? "Images"
   : row.domain === "texts" ? "Text" : row.domain === "numeric" || row.domain === "enums" ? "Adjustments" : "Other inputs";

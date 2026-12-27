@@ -68,13 +68,18 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   const inventory = remember("inventory", fakes.inventory ?? backings.makeCollectionInventory(hosts, {
     incarnationOf: (id, address) => store.collectionIncarnation(id, address),
     bindingFactory: scopedBackings.createBindingFor,
+    reconcileSnapshot: (token, snapshot, current) => ingest.reconcileInventory?.(token, snapshot, current),
     onSnapshot: (id, _address, snapshot, token) => store.arrivals.observe(id, snapshot.items.map(item => item.name), token),
-    onRetire: token => store.arrivals.forget(token.id),
+    onRetire: token => {
+      ingest.retireRevalidation?.(token);
+      store.arrivals.forget(token.id);
+    },
   }), fakes.inventory != null);
   const ingest = fakes.ingest ?? new Ingest(store, hosts, {
     cache,
-    backingFor: scopedBackings.backingFor, lifetime,
+    backingFor: scopedBackings.backingFor, binding: inventory.binding, lifetime,
     capture: inventory.capture, isCurrent: inventory.isCurrent,
+    observedInventory: inventory.peek,
     // the default lives in ingest.mjs; the env override is the only knob
     ...(env.KOZMOZOO_REVALIDATE_MS == null ? {} : { revalidateMs: Number(env.KOZMOZOO_REVALIDATE_MS) }),
   });
@@ -94,6 +99,9 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   }), fakes.jobs != null);
   const sourceActivity = remember("sourceActivity", fakes.sourceActivity ?? new SourceActivity({ store, hosts, inventory, jobs,
     onMembership: () => prefetch.reconcile?.(),
+    registry: { lifetime, backingFor: scopedBackings.backingFor, binding: clientAt,
+      useAssetsPlus: () => !!settings.get("core.delete", "useAssetsPlus", true),
+      scheduleDeadline: fakes.sourceProbeDeadline, clock: fakes.sourceRegistryClock },
   }), fakes.sourceActivity != null);
   const desktop = remember("desktop", fakes.desktop ?? directoryPortal({ mode: () => runtime?.()?.mode, env }), fakes.desktop != null);
 
@@ -105,7 +113,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
     store, settings, hosts, cache, ingest,
     route: (method, path, handler) => pluginRoutes.push({ method, path, handler }),
   });
-  const discovered = plugins === fakes.plugins ? [] : await plugins.discover();
+  const discovered = plugins === fakes.plugins ? [] : await plugins.discover(env);
 
   const ctx = {
     settings, store, hosts, backings: scopedBackings, cache, ingest, prefetch, jobs, sourceActivity, plugins, runtime, appVersion, signal: lifetime.signal,
@@ -118,7 +126,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
 
   // feature modules: isolated core features on the engine surface
   const featureApp = {
-    store, cache, hosts, ingest, comfy, desktop, lifetime, paths: { state: stateDir },
+    store, cache, hosts, ingest, comfy, desktop, lifetime, fetch: lifetime.fetch, paths: { state: stateDir },
     archive: fakes.archive ?? new ContentArchive(`${stateDir}/archives`),
     // a backing bound to one collection (engine-mediated; the feature never
     // fetches a host directly)
@@ -147,7 +155,7 @@ export async function buildContext({ env = Deno.env.toObject(), fakes = {}, star
   }
   ctx.features = features.map((f) => f.name);
 
-  if (start) { prefetch.start(); jobs.start(); }
+  if (start) { sourceActivity.refresh(); prefetch.start(); jobs.start(); }
   return { ctx, router, discovered, close };
   } catch (error) {
     try { await close(); }

@@ -47,7 +47,12 @@ async function withClient(run, prepare = () => {}) {
   const frame = () => {
     const snapshot = sourceFrame(Object.fromEntries(Object.entries(sources).map(([id, source]) =>
       [id, { ...source, ...(id === "h" ? { activity } : {}) }])), revision++);
-    for (const [id, source] of Object.entries(sources)) if (source.arrivals) snapshot.sources[id].arrivals = source.arrivals;
+    for (const [id, source] of Object.entries(sources)) {
+      if (source.arrivals) snapshot.sources[id].arrivals = source.arrivals;
+      if (source.stale !== undefined) Object.assign(snapshot.sources[id], {
+        online: source.online, stale: source.stale, capabilities: source.capabilities ?? null,
+      });
+    }
     return snapshot;
   };
   const emit = async (snapshot = null) => {
@@ -139,6 +144,40 @@ Deno.test("source reachability: initial/retry failures dedupe by source, recover
     sources.other = { address: "other:1", kind: "comfy", online: true, autoRefresh: false };
     api.entries = async id => {
       if (id === "h") { reads++; if (offline) throw new ApiError("GET", "/api/collections/h/entries?inventory=1", 502, "collection unreachable: connection refused"); }
+      return rows;
+    };
+  });
+});
+
+Deno.test("source reachability: registry recovery changes presentation without duplicating a listing outage error", async () => {
+  let offline = true;
+  await withClient(async ({ store, boot, sources, emit }) => {
+    await boot;
+    const errors = () => store.state.chips.filter(chip => chip.kind === "error");
+    assertEquals(store.state.hosts.h.online, false);
+    assertEquals(errors().length, 1);
+    const slot = errors()[0].slot;
+    await emit();
+    assertEquals(store.state.hosts.h.online, false, "repeated online cannot clear the listing failure");
+    sources.h.online = false;
+    await emit();
+    sources.h.online = true;
+    await emit();
+    assertEquals(store.state.hosts.h.online, true, "later registry transition restores presentation");
+    assertEquals(errors().map(chip => chip.slot), [slot], "registry recovery retains the outage error");
+    await store.actions.ui.refresh();
+    assertEquals(store.state.hosts.h.online, false, "another failed listing overrides recovery");
+    assertEquals(errors().map(chip => chip.slot), [slot], "one error survives all failures in this episode");
+    offline = false;
+    await store.actions.ui.refresh();
+    assertEquals(store.state.hosts.h.online, true);
+    assertEquals(errors().length, 0);
+  }, ({ sources, rows }) => {
+    sources.h.stale = false;
+    sources.h.autoRefresh = false;
+    api.refreshCollections = async () => ({});
+    api.entries = async () => {
+      if (offline) throw new ApiError("GET", "/api/collections/h/entries?inventory=1", 502, "collection unreachable: connection refused");
       return rows;
     };
   });

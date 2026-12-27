@@ -6,6 +6,7 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Ingest } from "../src/ingest.mjs";
 import { mkStateRig } from "./helpers/rig.mjs";
+import { testZip, archiveGraph } from "./helpers/zip.mjs";
 
 // A fake comfy whose reads take ~40 ms each (via the inline stub pattern,
 // with a delay and order recording on top)
@@ -34,6 +35,9 @@ Deno.test("read gate: a high-priority read jumps the background queue", async ()
   // a human-visible read of a DIFFERENT file lands behind them
   const high = ingest.ensure("c", "high.png", "output", { priority: "high" });
   await high;
+  // Inspect the terminal order, not whichever lows happened to start before
+  // the foreground response and its SQLite/cache work settled.
+  await Promise.all(lows);
 
   // the high read must NOT be last: treated as background it would run
   // after all 8 lows; the gate serves it before the last low completes
@@ -43,7 +47,6 @@ Deno.test("read gate: a high-priority read jumps the background queue", async ()
   assert(highAt < order.indexOf(lastLow),
     `high (at ${highAt}) beat the last low (at ${order.indexOf(lastLow)}): ${order.join(",")}`);
 
-  await Promise.all(lows);
   // every read completed (8 lows + the high one)
   assert(order.length === 9, `all 9 reads completed: ${order.length}`);
 
@@ -109,3 +112,45 @@ Deno.test("read gate: streamed background bodies retain slots and leave a foregr
     await Promise.all(tasks); await server.shutdown(); await rig.close();
   }
 });
+
+for (const joined of [false, true]) {
+  Deno.test(`read gate: archive provenance uses ${joined ? "joined" : "initial"} foreground demand`, async () => {
+    const rig = await mkStateRig("gate-archive", {});
+    const hold = Promise.withResolvers(), full = Promise.withResolvers(), stat = Promise.withResolvers();
+    const bytes = testZip([{ name: "a.txt", text: "archive" }]);
+    const tasks = [];
+    let fillers = 0, timer, ingest;
+    const backing = {
+      async read(_address, name) {
+        if (name !== "a.zip") {
+          if (++fillers === 3) full.resolve();
+          await hold.promise;
+        }
+        return { status: 200, body: bytes, stamp: "A", size: bytes.length };
+      },
+      async historyPromptForOutput() {
+        for (let i = 0; i < 3; i++) tasks.push(ingest.ensure("c", `filler-${i}.jpg`));
+        await full.promise;
+        return archiveGraph;
+      },
+      async stat() { stat.resolve(); return { stamp: "A", size: bytes.length }; },
+    };
+    ingest = new Ingest(rig.store, { c: "fake:8188" }, { cache: rig.cache, backingFor: () => backing });
+    try {
+      const first = ingest.ensure("c", "a.zip", "output", { priority: joined ? "low" : "high" });
+      tasks.push(first);
+      await full.promise;
+      if (joined) {
+        // Let the history continuation queue its check, then promote that same flight.
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assertEquals(ingest.ensure("c", "a.zip", "output", { priority: "high" }), first);
+      }
+      await Promise.race([stat.promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("foreground provenance stranded behind held background reads")), 1000);
+      })]);
+      assertEquals(rig.store.contentGraph((await first).hash), archiveGraph);
+    } finally {
+      clearTimeout(timer); hold.resolve(); await Promise.all(tasks); await rig.close();
+    }
+  });
+}

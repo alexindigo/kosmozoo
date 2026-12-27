@@ -57,7 +57,14 @@ Deno.test("features: run enqueues per permutation, caps at 413, no host# tag", a
   const server = Deno.serve({ port: 0, hostname: "127.0.0.1" }, (req) => {
     const p = new URL(req.url).pathname;
     if (p === "/api/prompt") { enqueued.push(1); return Response.json({ ok: true }); }
-    if (p === "/api/object_info") return Response.json({ SaveImage: { output_node: true, input: {} }, KSampler: { input: { required: { steps: ["INT"], denoise: ["FLOAT"] } } } });
+    // This host accepts the recorded flux-lora workflow and declares its node classes.
+    if (p === "/api/object_info") return Response.json({
+      BasicGuider: {}, CLIPLoader: {}, CLIPTextEncode: {}, EmptyLatentImage: {}, FluxGuidance: {},
+      KSamplerSelect: {}, LoraLoader: {}, RandomNoise: {}, SamplerCustomAdvanced: {},
+      UNETLoader: {}, VAEDecode: {}, VAELoader: {},
+      BasicScheduler: { input: { required: { steps: ["INT"], denoise: ["FLOAT"] } } },
+      SaveImage: { output_node: true, input: {} },
+    });
     if (p === "/api/view") {
       return new Response(Deno.readFileSync(join(FIXTURES, "flux-lora.png")), { headers: { ETag: '"e1"' } });
     }

@@ -28,14 +28,17 @@ import { parseArgs } from "node:util";
 import { readdir, readFile } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { join, basename } from "node:path";
-import { loadImage, loadImageOutput, batchImagesNode } from "./helpers/comfy-object-info.mjs";
+import { loadImage, loadImageOutput, batchImagesNode, saveVideoDeclaration } from "./helpers/comfy-object-info.mjs";
+import { makeHistoryBaselineGate } from "./helpers/history-baseline-gate.mjs";
 
 // the input dir: the node-referenced images the fixture graphs carry
 const FIXTURE_INPUT_IMAGES = ["canny.png", "ref.png"];
 import { isEntryPath, splitEntryPath } from "../src/entry-path.mjs";
 import { testPng } from "./helpers/png.mjs";
+import { bulkFixtureName, bulkFixtureIndex } from "./helpers/bulk-fixtures.mjs";
 import { MEDIA, EXT_MIME, mediaExtension } from "../src/backings/mime.mjs";
 import { metaFromBytes } from "../src/extractor.mjs";
+import { publicationGraphError } from "./helpers/publication-graph.mjs";
 
 // ---------------------------------------------------------------------------
 // Minimal PNG tEXt chunk reader — just enough to pull the embedded
@@ -99,7 +102,7 @@ const uniqueBulkSize = values["bulk-unique"] ? testPng(640, 360, undefined, null
 const bulkSize = uniqueBulkSize || BULK_PNG.length;
 function bulkBytes(name) {
   if (!values["bulk-unique"]) return BULK_PNG;
-  const index = Number(name.slice(5, 10));
+  const index = bulkFixtureIndex(name);
   return testPng(640, 360, [index & 255, (index >> 8) & 255, index * 17 & 255, 255], null, null, { compressionLevel: 0 });
 }
 
@@ -130,7 +133,7 @@ try {
 const MISSING = "missing-404.png";
 // Publication-only fixtures never change the default image suite inventory.
 const mediaFixtures = new Map();
-for (const name of ["workflow.webm", "workflow.mp4", "workflow.mov", "workflow.flac", "workflow.mp3", "workflow.opus", "workflow.wav", "geometry.webm", "square.png", "wide.png"]) {
+for (const name of ["workflow.webm", "workflow.mp4", "workflow.mov", "workflow.flac", "workflow.mp3", "workflow.opus", "workflow.wav", "geometry.webm", "square.png", "wide.png", "picker.webp", "picker.avif"]) {
   const bytes = await readFile(new URL(`./fixtures/media/${name}`, import.meta.url));
   const [, , promptGraph] = await metaFromBytes(bytes, name);
   mediaFixtures.set(`media/${name}`, { bytes, promptGraph });
@@ -146,10 +149,10 @@ function fileMetadata(name) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
   const publishedFile = published.get(name);
-  const bulk = /^bulk-(\d{5})\.png$/.exec(name);
+  const bulk = bulkFixtureIndex(name);
   return {
     timeMs: publishedFile ? publishedFile.mtime * 1000 : fixtureTimes.get(name) ??
-      (bulk ? (1_800_000_000 - Number(bulk[1])) * 1000 : 1_700_000_000_000),
+      (bulk !== null ? (1_800_000_000 - bulk) * 1000 : 1_700_000_000_000),
     size: (publishedFile ?? fixtures.get(name))?.bytes.length ?? (name === MISSING ? 0 : bulkSize),
   };
 }
@@ -183,7 +186,7 @@ function ranged(req, bytes, headers) {
 function fileNames() {
   const names = [...published.keys(), ...fixtures.keys()];
   for (let i = 0; i < bulkCount; i++) {
-    names.push("bulk-" + String(i).padStart(5, "0") + ".png");
+    names.push(bulkFixtureName(i));
   }
   names.push(MISSING);
   return names.filter((name) => !removed.has(name));
@@ -227,11 +230,13 @@ let terminalHistory = history();
 let running = [], pending = [], logs = [], failures = {}, delays = {};
 let publishRevision = 0;
 let captureEnqueue = false, enqueues = [], enqueueHosts = [], assetsPlusDelete = false;
+let enqueueGate = null;
 let metadataBombs = new Set(), assetsHidden = new Set();
 let listingRecords = { root: [], nested: [] };
 const telemetryRequests = { queue: 0, history: 0, logs: 0 };
 const activeLogs = new Set();
 let logSequence = 0;
+const historyBaselineGate = makeHistoryBaselineGate();
 const sockets = new Map();
 let promptData = {}, customObjectInfo = null, objectInfoByHost = {};
 
@@ -245,7 +250,7 @@ function publication(description) {
   if (description.width || description.height || description.color || description.graphPrefix || description.graph || description.lineage) {
     const width = description.width ?? new DataView(fixture.bytes.buffer, fixture.bytes.byteOffset).getUint32(16);
     const height = description.height ?? new DataView(fixture.bytes.buffer, fixture.bytes.byteOffset).getUint32(20);
-    if (![width, height].every((n) => Number.isInteger(n) && n > 0 && n <= 2048)) return null;
+    if (![width, height].every((n) => Number.isInteger(n) && n > 0 && n <= 3072)) return null;
     const graph = description.graph ? structuredClone(description.graph) : fixture.promptGraph ? structuredClone(fixture.promptGraph) : null;
     if (description.graphPrefix && graph) {
       for (const node of Object.values(graph)) if (node.class_type === "SaveImage") node.inputs.filename_prefix = description.graphPrefix;
@@ -276,7 +281,12 @@ const handleRequest = async (req) => {
 
   if (p === "/__test/activity" && req.method === "POST") {
     const body = await req.json();
+    if (body.reset || body.releaseEnqueues || body.enqueueGate) {
+      enqueueGate?.release();
+      enqueueGate = null;
+    }
     if (body.reset) {
+      historyBaselineGate.release();
       published.clear(); terminalHistory = history();
       removed.clear(); publishedInputs.clear(); publishedTemps.clear(); publishRevision = 0;
       captureEnqueue = false; enqueues = []; enqueueHosts = []; assetsPlusDelete = false;
@@ -302,8 +312,15 @@ const handleRequest = async (req) => {
     if (body.appendLogs) logs.push(...body.appendLogs.map((entry) => ({ ...entry })));
     if (body.clearHistory) terminalHistory = {};
     if (body.failures) failures = { ...body.failures };
+    if (body.historyBaseline) historyBaselineGate.arm(body.historyBaseline);
+    if (body.waitHistoryBaseline) await historyBaselineGate.entered();
+    if (body.releaseHistoryBaseline) historyBaselineGate.release();
     if (body.delays) delays = { ...body.delays };
     if (body.captureEnqueue !== undefined) captureEnqueue = body.captureEnqueue;
+    if (body.enqueueGate) {
+      const { promise, resolve } = Promise.withResolvers();
+      enqueueGate = { ...body.enqueueGate, promise, release: resolve };
+    }
     if (typeof body.assetsPlusDelete === "boolean") assetsPlusDelete = body.assetsPlusDelete;
     if (body.metadataBombs) metadataBombs = new Set(body.metadataBombs);
     if (body.assetsHidden) assetsHidden = new Set(body.assetsHidden);
@@ -316,6 +333,8 @@ const handleRequest = async (req) => {
       store.set(item.name, { bytes: fixture.bytes, promptGraph: null, mtime: item.mtime ?? 2_000_000_000 + ++publishRevision });
     }
     for (const output of body.publish ?? []) {
+      const graphError = publicationGraphError(output, await (await handleRequest(new Request(new URL("/api/object_info?stock=1", url)))).json());
+      if (graphError) return new Response(graphError, { status: 400 });
       const fixture = publication(output);
       if (!fixture || !isEntryPath(output.name)) return new Response("invalid fixture output", { status: 400 });
       removed.delete(output.name);
@@ -364,7 +383,10 @@ const handleRequest = async (req) => {
   if (p === "/__test/enqueue-hosts" && req.method === "GET") return Response.json(enqueueHosts);
   if (p === "/api/prompt" && req.method === "POST" && captureEnqueue) {
     enqueues.push(await req.json()); enqueueHosts.push(url.hostname);
-    return Response.json({ prompt_id: `captured-${enqueues.length}`, number: enqueues.length, node_errors: {} });
+    const number = enqueues.length, gate = enqueueGate;
+    if (number === gate?.reject) return Response.json({ error: { message: "Controlled sibling rejection" } }, { status: 400 });
+    if (gate && number > gate.after) await gate.promise;
+    return Response.json({ prompt_id: `captured-${number}`, number, node_errors: {} });
   }
   if (p === "/api/upload/image" && req.method === "POST") {
     const form = await req.formData(), file = form.get("image");
@@ -433,8 +455,8 @@ const handleRequest = async (req) => {
   // values (denoise=1, strength=1) are not mistaken for integers. Combo
   // widgets carry their option list (the variations enum sweep axes).
   if (p === "/api/object_info") {
-    if (Object.hasOwn(objectInfoByHost, url.hostname)) return Response.json(objectInfoByHost[url.hostname]);
-    if (customObjectInfo) return Response.json(customObjectInfo);
+    if (!url.searchParams.has("stock") && Object.hasOwn(objectInfoByHost, url.hostname)) return Response.json(objectInfoByHost[url.hostname]);
+    if (!url.searchParams.has("stock") && customObjectInfo) return Response.json(customObjectInfo);
     const INT = ["INT", {}], FLOAT = ["FLOAT", {}];
     // the fixture graphs' loras, plus one the graphs don't use (a pick target)
     const LORAS = [["detail.safetensors", "style.safetensors", "other.safetensors"], {}];
@@ -449,26 +471,67 @@ const handleRequest = async (req) => {
     const SCHEDULERS = [["simple", "sgm_uniform", "karras", "exponential"], {}];
     const def = (inputs) => ({ input: { required: inputs } });
     return Response.json({
-      FluxGuidance: def({ guidance: FLOAT }),
-      RandomNoise: def({ noise_seed: INT }),
-      BasicScheduler: def({ steps: INT, denoise: FLOAT, scheduler: SCHEDULERS }),
-      EmptyLatentImage: def({ width: INT, height: INT, batch_size: INT }),
-      UNETLoader: def({ unet_name: UNETS, weight_dtype: DTYPES }),
-      CLIPLoader: def({ clip_name: CLIPS, type: CLIPTYPES }),
-      VAELoader: def({ vae_name: VAES }),
-      LoraLoader: def({ lora_name: LORAS, strength_model: FLOAT, strength_clip: FLOAT }),
-      LoraLoaderModelOnly: def({ lora_name: LORAS, strength_model: FLOAT }),
-      KSamplerSelect: def({ sampler_name: SAMPLERS }),
-      KSampler: def({ seed: INT, steps: INT, cfg: FLOAT, denoise: FLOAT }),
+      FluxGuidance: { ...def({ conditioning: ["CONDITIONING", {}], guidance: FLOAT }), output: ["CONDITIONING"] },
+      RandomNoise: { ...def({ noise_seed: INT }), output: ["NOISE"] },
+      BasicScheduler: { ...def({ model: ["MODEL", {}], steps: INT, denoise: FLOAT, scheduler: SCHEDULERS }), output: ["SIGMAS"] },
+      EmptyLatentImage: { ...def({ width: INT, height: INT, batch_size: INT }), output: ["LATENT"] },
+      UNETLoader: { ...def({ unet_name: UNETS, weight_dtype: DTYPES }), output: ["MODEL"] },
+      CLIPLoader: { input: { required: { clip_name: CLIPS, type: CLIPTYPES },
+        optional: { device: [["default", "cpu"], {}] } }, output: ["CLIP"] },
+      VAELoader: { ...def({ vae_name: VAES }), output: ["VAE"] },
+      LoraLoader: { ...def({ model: ["MODEL", {}], clip: ["CLIP", {}], lora_name: LORAS,
+        strength_model: FLOAT, strength_clip: FLOAT }), output: ["MODEL", "CLIP"] },
+      LoraLoaderModelOnly: { ...def({ model: ["MODEL", {}], lora_name: LORAS, strength_model: FLOAT }), output: ["MODEL"] },
+      KSamplerSelect: { ...def({ sampler_name: SAMPLERS }), output: ["SAMPLER"] },
+      KSampler: { ...def({ model: ["MODEL", {}], seed: INT, steps: INT, cfg: FLOAT,
+        sampler_name: SAMPLERS, scheduler: SCHEDULERS, positive: ["CONDITIONING", {}],
+        negative: ["CONDITIONING", {}], latent_image: ["LATENT", {}], denoise: FLOAT }), output: ["LATENT"] },
       // the feature identifies output nodes by this flag (F4)
-      SaveImage: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
-      SaveVideo: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
-      SaveAudio: { output_node: true, input: { required: { filename_prefix: ["STRING", {}] } } },
+      SaveImage: { output_node: true, input: { required: { images: ["IMAGE", {}], filename_prefix: ["STRING", {}] },
+        hidden: { prompt: "PROMPT", extra_pnginfo: "EXTRA_PNGINFO" } }, output: ["IMAGE"] },
+      SaveVideo: saveVideoDeclaration(),
+      SaveAudio: { output_node: true, input: { required: { audio: ["AUDIO", {}], filename_prefix: ["STRING", {}] },
+        hidden: { prompt: "PROMPT", extra_pnginfo: "EXTRA_PNGINFO" } }, output: ["AUDIO"] },
       // A real host's resource pickers: the input listing as of this request,
       // with upload semantics, plus the autogrow socket template.
       LoadImage: loadImage([...FIXTURE_INPUT_IMAGES, ...publishedInputs.keys()].filter(name => !name.includes("/"))),
       LoadImageOutput: loadImageOutput(),
       BatchImagesNode: batchImagesNode(),
+      // Core socket names/types follow ComfyUI nodes.py and
+      // comfy_extras/nodes_custom_sampler.py; model choices come from our fixtures.
+      CLIPTextEncode: { input: { required: {
+        text: ["STRING", { multiline: true, dynamicPrompts: true }], clip: ["CLIP", {}],
+      } }, output: ["CONDITIONING"] },
+      BasicGuider: { ...def({ model: ["MODEL", {}], conditioning: ["CONDITIONING", {}] }), output: ["GUIDER"] },
+      SamplerCustomAdvanced: { ...def({
+        noise: ["NOISE", {}], guider: ["GUIDER", {}], sampler: ["SAMPLER", {}],
+        sigmas: ["SIGMAS", {}], latent_image: ["LATENT", {}],
+      }), output: ["LATENT", "LATENT"] },
+      VAEDecode: { ...def({ samples: ["LATENT", {}], vae: ["VAE", {}] }), output: ["IMAGE"] },
+      ControlNetLoader: { ...def({ control_net_name: [["canny.safetensors"], {}] }), output: ["CONTROL_NET"] },
+      ControlNetApplyAdvanced: { input: { required: {
+        positive: ["CONDITIONING", {}], negative: ["CONDITIONING", {}],
+        control_net: ["CONTROL_NET", {}], image: ["IMAGE", {}],
+        strength: FLOAT, start_percent: FLOAT, end_percent: FLOAT,
+      }, optional: { vae: ["VAE", {}] } }, output: ["CONDITIONING", "CONDITIONING"] },
+      // Custom nodes declare only the inputs and links carried by stock graphs.
+      IPAdapterModelLoader: { ...def({ ipadapter_file: [["ip-plus.safetensors"], {}] }), output: ["IPADAPTER"] },
+      IPAdapterAdvanced: { ...def({
+        model: ["MODEL", {}], ipadapter: ["IPADAPTER", {}], image: ["IMAGE", {}],
+        weight: FLOAT, start_at: FLOAT, end_at: FLOAT,
+      }), output: ["MODEL"] },
+      PulidFluxModelLoader: { ...def({ pulid_file: [["pulid_flux_v0.9.1.safetensors"], {}] }), output: ["PULIDFLUX"] },
+      PulidFluxEvaClipLoader: { ...def({}), output: ["EVA_CLIP"] },
+      PulidFluxInsightFaceLoader: { ...def({ provider: [["CUDA"], {}] }), output: ["FACEANALYSIS"] },
+      ApplyPulidFlux: { ...def({
+        model: ["MODEL", {}], pulid_flux: ["PULIDFLUX", {}], eva_clip: ["EVA_CLIP", {}],
+        face_analysis: ["FACEANALYSIS", {}], image: ["IMAGE", {}], weight: FLOAT, start_at: FLOAT, end_at: FLOAT,
+      }), output: ["MODEL"] },
+      // Graphs published by browser scenarios that use the default object_info.
+      SummaryNumbers: def({ a: FLOAT, b: FLOAT, c: FLOAT }),
+      FilterFixture: def({ amount: FLOAT, text: ["STRING", {}], flag: ["BOOLEAN", {}], empty: ["STRING", {}] }),
+      LateFilterFixture: def({ token: ["STRING", {}] }),
+      NegativeMetadataToken: def({ token: ["STRING", {}] }),
     });
   }
 
@@ -567,7 +630,7 @@ const handleRequest = async (req) => {
         ...sourceHeaders(name, type),
       });
     }
-    if (/^bulk-\d{5}\.png$/.test(name)) {
+    if (bulkFixtureIndex(name) !== null) {
       if (head) {
         return new Response(null, {
           headers: {
@@ -586,6 +649,7 @@ const handleRequest = async (req) => {
   }
 
   if (p === "/api/history" && req.method === "GET") {
+    await historyBaselineGate.hold(url);
     const limit = url.searchParams.has("max_items") ? Number(url.searchParams.get("max_items")) : undefined;
     const entries = Object.entries(terminalHistory);
     return Response.json(Object.fromEntries(limit === undefined ? entries : entries.slice(-limit)));

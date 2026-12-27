@@ -1,11 +1,17 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {CDP,collectPageErrors}=require('./cdp.cjs');
 const ENGINE=process.env.E2E_ENGINE??'http://127.0.0.1:20480',KZ='(await import("/store/instance.js")).appStore';
+function primaryFakeOrigin(env = process.env) {
+  if (env.E2E_PRIMARY_FAKE) return new URL(env.E2E_PRIMARY_FAKE).origin;
+  const fake = new URL(env.E2E_FAKE ?? 'http://127.0.0.1:20482');
+  fake.port = String(Number(fake.port) - 1);
+  return fake.origin;
+}
 async function run(page){
   const root=process.env.E2E_EVIDENCE,checks=[],shots=path.join(root,'shots');fs.mkdirSync(shots,{recursive:true});
   const capture=async(p,name)=>{const image=await p.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(shots,name+'.png'),Buffer.from(image.data,'base64'));};
   const check=(name,ok,detail)=>{checks.push({name,ok,detail});fs.writeFileSync(path.join(root,'checks.json'),JSON.stringify(checks,null,2));assert(ok,name+(detail?' '+detail:''));console.log('ok '+name);};
-  const other=new URL(process.env.E2E_FAKE??'http://127.0.0.1:20482'),fake=new URL(other);fake.port=String(Number(fake.port)-1);
+  const other=new URL(process.env.E2E_FAKE??'http://127.0.0.1:20482'),fake=new URL(primaryFakeOrigin());
   await page.goto(ENGINE+'/#fixture-dir');await page.poll(`(async()=>${KZ}.state.sourceDelivery()==='ready'&&!${KZ}.state.inventory.loading)()`,20000);
   await require('./source-new-content.cjs')({page,ENGINE,FAKE:fake.origin,KZ,check,capture});
   await require('./judgment-colors.cjs').run({page,engine:ENGINE,evidence:path.join(root,'judgment'),shots:path.join(shots,'judgment')});
@@ -33,5 +39,5 @@ async function run(page){
   });
   console.log('PASS qualified pulse/reduced-motion/full-green/treated-unseen consumers');
 }
-module.exports={run};
-if(require.main===module)(async()=>{const page=await CDP.launch(9357,{windowSize:'1600,1200'}),errors=await collectPageErrors(page);try{await run(page);assert.deepEqual(errors,[]);}catch(e){const image=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(process.env.E2E_EVIDENCE,'failure.png'),Buffer.from(image.data,'base64'));throw e;}finally{fs.writeFileSync(path.join(process.env.E2E_EVIDENCE,'page-errors.json'),JSON.stringify(errors));await page.close();}})().catch(e=>{console.error(e);process.exitCode=1;});
+module.exports={run,primaryFakeOrigin};
+if(require.main===module)(async()=>{const page=await CDP.launch(9357,{windowSize:'1600,1200'}),errors=await collectPageErrors(page);try{await run(page);assert.deepEqual(errors,[]);}catch(e){await require('./failure-report.cjs').reportFailure(e,[async()=>{const image=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(process.env.E2E_EVIDENCE,'failure.png'),Buffer.from(image.data,'base64'));}]);throw e;}finally{fs.writeFileSync(path.join(process.env.E2E_EVIDENCE,'page-errors.json'),JSON.stringify(errors));await page.close();}})().catch(e=>{console.error(e);process.exitCode=1;});

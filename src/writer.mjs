@@ -16,30 +16,37 @@ export class SerializedWriter {
   #write;
   #tail = Promise.resolve();
   #pending = null;
+  #latest = Promise.resolve();
 
   constructor(path, write = atomicWrite) {
     this.#path = path;
     this.#write = write; // injectable for tests
   }
 
-  // Queue `bytes` for the path. Resolves once the chain has passed this
-  // write — the payload itself may have been superseded by a newer one
-  // (that is the coalescing contract: last value wins, disk sees fewer
-  // renames than calls). Rejects if the underlying write fails, without
-  // poisoning the chain for later writes.
+  // Calls sharing a pending batch share its physical write receipt. Only the
+  // latest bytes in that batch land; an in-flight batch cannot be superseded.
   write(bytes) {
-    this.#pending = bytes;
-    const task = this.#tail.then(async () => {
-      if (this.#pending === null) return; // superseded
-      const payload = this.#pending;
-      this.#pending = null;
-      await this.#write(this.#path, payload);
-    });
-    this.#tail = task.catch(() => {}); // keep the chain alive past a failure
-    return task;
+    if (this.#pending) {
+      this.#pending.bytes = bytes;
+      return this.#pending.receipt;
+    }
+    const batch = { bytes, receipt: null };
+    batch.receipt = this.#tail.then(() => this.#writeBatch(batch));
+    this.#pending = batch;
+    this.#latest = batch.receipt;
+    this.#tail = batch.receipt.catch(() => {}); // scheduling recovery, not a receipt
+    return batch.receipt;
   }
 
-  flush() { return this.#tail; }
+  async #writeBatch(batch) {
+    this.#pending = null;
+    await this.#write(this.#path, batch.bytes);
+  }
+
+  // Capture the latest requested durable frontier, including prior serialization.
+  // Its failure stays observable until a newer batch supersedes it; this is not
+  // an aggregate of historical failures, and never changes older caller receipts.
+  flush() { return this.#latest; }
 }
 
 // The process-wide registry: even unrelated call sites into the same path

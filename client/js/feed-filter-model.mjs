@@ -33,7 +33,21 @@ export function serializeFilter(value, query = new URLSearchParams()) {
 const contains = (value, query) => String(value ?? '').toLowerCase().includes(query.toLowerCase());
 // A text condition is set only once every required input has been entered.
 const textIsSet = (...values) => values.every(value => value.length > 0);
-export function filterConditions(value) {
+export function hasParameterCondition({ parameter, parameterMode, parameterValue }) {
+  return textIsSet(parameter) && (parameterMode === 'present' || textIsSet(parameterValue));
+}
+
+export function matchesParameterCondition(meta, { parameter, parameterMode, parameterValue }) {
+  const split = parameter.lastIndexOf('.');
+  const type = parameter.slice(0, split), input = parameter.slice(split + 1);
+  return Array.isArray(meta?.nodes) && meta.nodes.some(node =>
+    node?.type === type && Object.hasOwn(node.inputs ?? {}, input) &&
+    (parameterMode === 'present' || (parameterMode === 'equals'
+      ? String(node.inputs[input]) === parameterValue
+      : contains(node.inputs[input], parameterValue))));
+}
+
+export function filterConditions(value, parameterMatches) {
   const m = normalizeFilter(value), out = [];
   const add = (label, matches) => out.push({ label, matches });
   if (textIsSet(m.filename)) add(`Filename contains “${m.filename}”`, entry => contains(entry.filename, m.filename));
@@ -48,20 +62,25 @@ export function filterConditions(value) {
     add(`${sign === 'negative' ? 'Negative' : 'Positive'} feedback ${mode === 'nonempty' ? 'non-empty' : `contains “${m[sign]}”`}`,
       entry => mode === 'nonempty' ? !!entry.judgment?.notes?.[sign === 'negative' ? 'neg' : 'pos']?.trim() : contains(entry.judgment?.notes?.[sign === 'negative' ? 'neg' : 'pos'], m[sign]));
   }
-  if (textIsSet(m.parameter) && (m.parameterMode === 'present' || textIsSet(m.parameterValue))) {
-    const split = m.parameter.lastIndexOf('.'), type = m.parameter.slice(0, split), input = m.parameter.slice(split + 1);
+  if (hasParameterCondition(m)) {
     add(`${m.parameter} ${m.parameterMode}${m.parameterMode === 'present' ? '' : ` “${m.parameterValue}”`}`, entry =>
-      !!entry.meta && (entry.meta.nodes ?? []).some(node => node.type === type && Object.hasOwn(node.inputs ?? {}, input) &&
-        (m.parameterMode === 'present' || (m.parameterMode === 'equals' ? String(node.inputs[input]) === m.parameterValue : contains(node.inputs[input], m.parameterValue)))));
+      parameterMatches ? parameterMatches.has(entry.filename) : matchesParameterCondition(entry.meta, m));
   }
   return out;
 }
-export function compileFilter(value) {
-  const model = normalizeFilter(value), conditions = filterConditions(model);
+export function compileFilter(value, parameterMatches) {
+  const model = normalizeFilter(value), conditions = filterConditions(model, parameterMatches);
   return entry => !conditions.length || (model.mode === 'or' ? conditions.some(c => c.matches(entry)) : conditions.every(c => c.matches(entry)));
 }
 export function parameterNames(entries) {
   const names = new Set();
   for (const entry of entries) for (const node of entry.meta?.nodes ?? []) for (const input of Object.keys(node.inputs ?? {})) names.add(`${node.type}.${input}`);
   return [...names].sort();
+}
+
+export function registryParameterNames(nodesRegistry) {
+  return Object.entries(nodesRegistry).flatMap(([type, info]) => {
+    const inputs = Array.isArray(info.inputs) ? info.inputs : Object.keys(info.inputs ?? {});
+    return inputs.map(input => `${type}.${input}`);
+  });
 }

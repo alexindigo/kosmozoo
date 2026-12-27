@@ -35,7 +35,8 @@ the resources; a collection's `capabilities` answer what its backing can do.
 | Route | Methods | Notes |
 |---|---|---|
 | `/api/runtime` | GET | version1 cached engine identity: `protocol`, `version`, instance nonce, source-input version, mode, startup/ready/stopping status, actual binding and configured bind; plus `app: {version, revision}` from the startup-read `VERSION` and optional build revision (separate from the lease protocol); no SQL/source/plugin work, no absolute state path; identity plumbing, not authentication |
-| `/api/collections` | GET | configured collections, captured `incarnation`/`sourceVersion` and flags, online probe, `kind`, `capabilities` (`list`/`read`/`add`/`delete` ∈ `trash`/`unlink`/`hide`, `rename`, `subfolders: {supported,reason}`) |
+| `/api/collections` | GET | cached collections with `incarnation`, `sourceVersion`, flags, `kind`, nullable `online` and `capabilities`, and `stale`; schedules background revalidation without awaiting upstream |
+| `/api/collections/refresh` | POST | request an immediate refresh of all configured addresses, joining any in-flight probes; returns 202 without awaiting upstream |
 | `/api/collections` | POST | add a source-backed collection `{name, address, pinned?, autoRefresh?}`; flags default false; repeating the same name/address preserves existing flags; different address is 409 |
 | `/api/collections/<id>` | PATCH | partial `{pinned?: boolean, autoRefresh?: boolean}`; validates the complete object before writing; invalid fields/types/null/arrays/malformed JSON are 400, unknown source is 404, empty object is a no-op; returns saved booleans and their committed `sourceVersion` without host/folder probing |
 | `/api/collections/<id>` | DELETE | remove; refuses the last collection |
@@ -44,21 +45,47 @@ the resources; a collection's `capabilities` answer what its backing can do.
 | `/api/collections/<id>/entries/<name>` | GET | one entry |
 | `/api/collections/<id>/entries/<name>/meta` | GET | one shown entry's record `{name, hash, extracted, meta, width, height, generationTimeMs}`, independent of the delta stream; missing or stale metadata first joins the single-flight high lane for at most 8 s, re-extracting exact cached bytes without a source read when available; `extracted:false` means not available yet (unreadable source or the wait elapsed); nullable generation timing is described below |
 | `/api/collections/<id>/entries` | POST | multipart upload into the input dir; **409 with the conflicting name, never an overwrite** |
-| `/api/collections/<id>/entries/<name>` | DELETE | per capability: folder → unlink; comfy + assets_plus → trash; otherwise → hide + history cleanup |
-| `/api/collections/<id>/delete-down-voted` | POST | `{preview:true}` returns `{count,names,capability}` for currently listed output entries in all folders with vote down, excluding favorite/bookmark/hidden/gone. `{names:[...]}` sequentially deletes only those names through the same entry delete owner, rechecking live eligibility immediately before effects; returns `{deleted:[name],skipped:[{name,reason}],failed:[{name,error}]}`. Optional expected source origin fences replacement; ordinary mutation/JSON/path admission applies. |
+| `/api/collections/<id>/entries/<name>` | DELETE | per capability: folder → unlink; comfy + assets_plus → trash; otherwise → hide + history cleanup. The SPA supplies the reviewed `origin` and `outputRevision`. |
+| `/api/collections/<id>/delete-down-voted` | POST | `{preview:true}` returns `{count,names,capability,targets}` for currently listed matching outputs in all folders with vote down, excluding favorite/bookmark/hidden/gone. `{targets:[{name,outputRevision}]}` executes reviewed targets sequentially; legacy `{names:[...]}` can only address revision zero. The shared delete owner rechecks origin, eligibility, revision and known source stamp before each effect. Reply: `{deleted:[name],skipped:[{name,reason}],failed:[{name,error}]}`. |
 | `/api/collections/<id>/entries/<name>/bytes` | GET | cache-first bytes of one resource root: absent `kind` or `output` (the feed entry), `?kind=input` or `?kind=temp` (referenced files); an unknown `kind` is 400, never another root. ETag is the content hash, `Cache-Control: no-cache`; single-byte ranges (§Serve path). HEAD uses the same root and reports the content length |
 | `/api/collections/<id>/entries/<name>/bytes` | HEAD | 404 when the entry's bytes are unknown, else `content-length` |
-| `/api/collections/<id>/entries/<name>/judgment` | PATCH | whitelisted fields (`vote`/`favorite`/`bookmark`/`notes`/`plugins.<ns>.*`), defaults deep-pruned, one statement |
+| `/api/collections/<id>/entries/<name>/judgment` | PATCH | whitelisted fields (`vote`/`favorite`/`bookmark`/`notes`/`plugins.<ns>.*`), defaults deep-pruned. The SPA supplies the captured `origin` and `outputRevision` as query parameters. A changed origin is 412; a changed revision is 409. Omitted revision addresses revision zero only. |
 | `/api/collections/<id>/feedback.json` | GET | the collection's judgments as a portable v2 document, generated on demand |
 | `/api/collections/<id>/meta` | GET | versioned identity delta `?since=<v>` → `{v, changed, items?, dims?, pending}`; no cursor gives a full snapshot; pending includes dimension work |
 | `/api/collections/<id>/want` | POST | `{files, interest?:"full"\|"dimensions", priority?:"foreground"\|"background"}`; legacy defaults full/foreground; all names/options validate before queue mutation; reply `{pending, items, dims}` carries the named entries' already-known metadata (full interest only) and dimensions |
 | `/api/content/<hash>` | GET | the content record + `instances: [{collection, name}]` |
-| `/api/content/<hash>/bytes` | GET | cache bytes by hash (plugins, workbench); same single-byte-range semantics |
+| `/api/content/<hash>/bytes` | GET | cache bytes by hash (plugins, workbench, confirmed output replacements); same single-byte-range semantics |
 | `/api/prefetch` | GET, POST | the two-pass background ingestion: `enabled`/`paused` toggles, per-collection ingest `pending`, the pass totals `dimsPending`/`ingestPending`, and each collection's `lastError` |
 | `/api/settings/<ns>` | GET, PATCH | namespaced settings (`core.*`, `plugins.<name>.*`) |
 | `/api/plugins` | GET | discovered plugins + their declared capabilities |
 | `/api/nodes` | GET | `class_type` registry discovered from extracted graphs |
 | `/api/features` | GET | the registered feature modules (`variations`) |
+
+Only a known output hash changing increments `outputRevision`; first ingest
+and a stamp-only touch leave it alone. An accepted output inventory reconciles
+changed stamps through bounded, gated Ingest verification before joining source
+time to the hash, dimensions and judgment. Failed byte verification preserves
+the current feedback and withholds unmatched source time/size. The schema v12
+Store transaction archives all feedback fields by collection incarnation,
+exact output name and hash, and restores that hash's own document on return.
+The remap writes hash, revision and restored feedback in one SQL statement.
+A v12 SQLite trigger rejects updates that change a known output hash without
+advancing its revision in that same statement, including writes from older
+engines. It does not gate first ingest, same-hash writes or note edits. An old
+engine can serve stale cached bytes or fail to ingest a replacement; this guard
+does not make old clients or unrelated effects safe during rollback.
+Input/temp, explicit hide/gone and name-based arrivals keep their prior meaning.
+The SPA consumes inventory as the owner of remaps; its metadata channels opt
+into `outputVersions=1` and reject facts about any other revision. These
+delta/snapshot and want replies also carry `extracted: {name: boolean}` for
+each supplied graph, using the same extractor freshness decision as direct
+entry records. Stored graphs in these maps can be stale. Both client writers
+allow stale or unknown-freshness graphs to fill empty metadata only; an
+explicitly fresh graph may replace existing fields. Empty replies, including
+reset-triggered direct refreshes, never erase populated metadata. Generation
+timing is adopted independently within the existing identity fences. After a
+presented replacement the native display reads exact cache bytes by hash rather
+than reusing the mutable output URL.
 
 The plain Store-owned runtime-identity owner acquires `/api/runtime` independently
 of inventory/settings boot. It owns one cancellable read, a ten-second deadline
@@ -179,8 +206,10 @@ and the common generation owner. Comfy metadata uses four concurrent HEADs per
 owner, separate from the byte-read gate. Missing/invalid dates and HTTP/transport
 failures reject incomplete chronology and retain prior data. Listing-to-HEAD 404
 reconciles once and retries still-listed paths once; confirmed absences appear in
-`unavailable`, preserving raw addresses for folder options. Available entries all
-carry dates; `chronology:{order:"modified-desc",complete:true}` declares the contract.
+`unavailable`, preserving raw addresses for folder options. The public feed and
+catalogue sort dated entries newest-first. If a known output fails byte verification,
+its current row has no proven date and sorts after dated entries (exact name ties);
+the inventory reports `chronology.complete:false` until chronology is coherent.
 Only a fresh, current worker-owned availability check may mark an entry gone,
 bypassing cached dimensions/bytes. GET inventory schedules no such writes.
 
@@ -298,6 +327,19 @@ session memory with one reported error. Different-host tab writes merge without
 storage-event navigation. Successful listing resolves a missing remembered image
 within retained scope; offline/loading states never erase the pair. Source pin/
 refresh flags and judgments remain SQLite-owned.
+
+Unsaved feedback is backed synchronously by Store's `note-draft-storage` owner.
+Each `kosmozoo.noteDraft.v1:<JSON tuple>` key contains source ID/address/kind/
+incarnation, filename, output revision and pos/neg; its versioned value retains
+exact text (including empty text) and an edit token. The runtime stream epoch is
+not durable identity. Accepted inventories restore matching text into the existing
+feedback fields, without replacing active drafts, writing to the backend or
+starting autosave. Ordinary typing/debounce/blur resumes saving. Successful saves
+or explicit draft clears remove only their matching token; source/output retirement
+and Store disposal preserve backups. Absent original identities keep their bytes;
+replacement content never receives them. Unknown identity or unavailable storage
+keeps session text and reports that reload recovery is unavailable. Corrupt/future
+bytes remain untouched; failed removal is visible and retains the active draft.
 
 Ticked feed cards belong to the Store's single `makeSourceSelection()` owner.
 Browser storage key `kosmozoo.sourceSelection.v1` holds
@@ -460,8 +502,8 @@ History capture accepts an optional `destination`
 bind to it (older captures default to the target's own source). The target image
 and Load Image inputs are archived first, so the original backend need not be
 reachable at upload time. Materialization rejects a destination missing any node
-class before its first upload; the final graph is validated against the
-destination before any job. The saved snapshot records the destination's view
+class before its first upload; each final graph is validated against the
+destination before its own submission. The saved snapshot records the destination's view
 of the workflow. The time estimate still uses original generation times.
 
 The host is one of the compared parameters. The tuple whose values all equal
@@ -513,39 +555,61 @@ that countdown restores the last submitted cohort with its queued outcomes, so
 new unsent edits still have subjects. It never restores targets for an unchanged
 draft or re-adds queued siblings to a nonempty leftover cohort.
 
-#### Durable Variations snapshots
+#### Durable Variations runs
 
-The engine owns version1 raw recipe snapshots, original target graphs/pixels and
-declared image inputs independently of ordinary cache and mutable source names.
-The original v2 Run context and acknowledgement shape remain unchanged. Optional
-`history:{id,snapshotHash,targetIndex,planHash}` binds a Run to a sealed engine
-snapshot and the engine-prepared request. A correlated response echoes `history`
-outside the acknowledgement. Legacy Run requests remain compatible.
+The engine records one raw recipe per run, ordered target facts, archive
+membership, admission and durable effect evidence. Original graphs and image
+inputs are recovered from the run's archive, not from mutable source names or
+ordinary cache. New history execution binds each request to the sealed manifest
+digest, target index and captured destination. The independent v2 `/run` proof
+contract remains available for non-history callers; it is not the history
+execution transport.
 
 | # | Variations route | Method | Contract |
 |---|---|---|---|
 | 1 | `/history` | GET | Newest-first summary pages, `limit`1-100 (default50), opaque `before` cursor; format, independent revision, items and nextCursor. Lists never load full graphs/image sets. |
 | 2 | `/history` | POST | Begin `{runId,format:1,cohortMode,targets,recipe,resources}` before resource acquisition/effects. Same validated capture is idempotent; conflicting reuse is409. Raw incomplete editor strings remain data. |
 | 3 | `/history/<id>/resources/<resourceId>` | PUT | Octet-stream bytes for a reserved browser image occurrence. The engine hashes them; repeated changed bytes conflict. |
-| 4 | `/history/<id>/prepare` | POST | Archive ordered targets/declared graph inputs/raw selected and dormant image items, seal the immutable snapshot and record per-target `admission`. Invalid edits return rejected admission/problems; missing bytes fail the archive barrier. Neither authorizes effects for those targets. |
-| 5 | `/history/<id>` | GET | Detail/raw recipe, target facts and resource manifest; incomplete attempts explicitly report their archive state. |
-| 6 | `/history/<id>/open` | POST | Acquire an editor lease, return original data and fresh matched-source contexts; missing/offline sources preserve inspection without retargeting. |
+| 4 | `/history/<id>/prepare` | POST | Archive ordered targets and declared image inputs, including selected and dormant items; seal the manifest and return its digest and ordered admission. Invalid edits reject the affected targets; missing archive bytes fail the barrier before execution. |
+| 5 | `/history/<id>` | GET | Project saved recipe, target/resource facts, archive state and durable outcome/effect facts. Lists are separate and do not load this detail. |
+| 6 | `/history/<id>/open` | POST | Acquire an editor lease and return the raw recipe, ordered target and archive facts, and target zero's catalogue or a restore-only view with an unavailable reason. Missing/offline sources do not retarget the run. |
 | 7 | `/history/<id>/leases/<leaseId>` | DELETE | Release a draft pin without deleting another run's resources. |
 | 8 | `/history/<id>/resources/<resourceId>/bytes?lease=<id>` | GET | Hash-verified member bytes; the shared ETag/range/sandbox/nosniff response owner. A valid retained lease can read a deleted row's resources. |
-| 9 | `/history/<id>/uploads/<targetIndex>-<resourceId>` | POST | Materialize an active target requirement from archived bytes with `{targetIndex,resourceId,origin,snapshotHash}`. Reuse a named resource only after a fresh matching hash; otherwise use the existing backing upload/collision receipt. |
-| 10 | `/history/<id>/prepare-target` | POST | Same target/origin/snapshot binding; compile actual resource receipts to one stable requestId/planHash/expectedTotal and final v2 request. The graph remains engine-private. |
-| 11 | `/history/<id>/finish` | POST | Record a client error/end observation; outcome/counts derive from durable engine effects, never caller-invented success. |
-| 12 | `/history/<id>` | DELETE | Idempotent tombstone from history, retaining open-draft/admitted-work pins. Never deletes source images, jobs or judgments. |
-| 13 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. No archive, history row, upload or enqueue. |
+| 9 | `/history/<id>/catalogue` | GET | With `lease`, `target` and `destination`, inspect saved target data for the selected destination without dispatching. For target zero, return 409 if current declarations do not describe the captured editor rows. |
+| 10 | `/history/<id>/targets/<index>/run` | POST | `{manifestDigest,destination}`. The engine acquires resources, compiles and sends this target from archived facts; it returns correlated outcome and a proof handle, not prompts. |
+| 11 | `/history/<id>/targets/<index>/proof` | GET | With `manifestDigest`, `handle`, optional `job` and `offset`, read bounded binary evidence. `X-Kosmozoo-Next-Offset` continues the read; no header means end. |
+| 12 | `/history/<id>/progress` | GET | Read `{sent,total}` without loading run detail. |
+| 13 | `/history/<id>/finish` | POST | Record a client error/end observation; outcome and counts derive from durable engine effects. |
+| 14 | `/history/<id>` | DELETE | Idempotent tombstone, retaining open-draft/admitted-work pins. Never deletes source images, jobs or judgments. |
+| 15 | `/plan` | POST | Capture-shaped `{cohortMode,targets,recipe,resources,destination?}` without browser bytes; read-only per-target workload plan. One engine-wide pool bounds inspection and counting across requests. The reply keeps ordered counts, problems, notices and optional burn evidence, not graphs or catalogues. No archive, history row, upload or enqueue. |
+
+Recall uses the original source's current node definitions when they describe
+the captured editor rows. If that source is missing, its address changed, it is
+unreachable, or a required declaration is missing or incompatible, target zero's
+archived graph and raw recipe supply a restore-only view of the saved values.
+This view supplies no executable declarations. Run stays blocked until a usable
+destination catalogue is available; an incompatible destination cannot replace
+the restored view. Normal log recall does not read legacy snapshots.
+An unchanged, disabled row that was already undeclared when saved does not require a current declaration; enabled rows, lost declarations and older rows without a saved declaration status still do.
+
+List items add `summary.destinationSources`: the captured explicit Run destination's
+name, or distinct captured target-origin names in cohort order for legacy Runs.
+The array is empty when no destination can be recovered. No snapshot read, live
+source lookup or saved-data migration is needed.
 
 Every upload/permutation has a durable admission claim before its external call.
 Duplicate requests return stored evidence or pending/uncertain, never redispatch.
 An interrupted started effect becomes uncertain at restart; unfinished captures
 become interrupted. Neither automatically resumes. Submitted means queue acceptance,
-not generation completion. Completed snapshot data is immutable; only outcome
-evidence changes. New Runs have new IDs. Archive failure prohibits effects.
+not generation completion. Sealed capture data is immutable; outcome evidence
+changes independently. New Runs have new IDs. Archive failure prohibits effects.
 
-The editor dispatches admitted targets sequentially in batch-strip order. Each
+The browser sends the shared capture once and streams admitted target commands
+in order, with bounded overlap for replies and proof. Stop submitting or editor
+disposal fences unsent commands; it does not undo work already sent. The engine
+loads only the target being processed, preflights its exact operation coverage,
+and generates prompts incrementally rather than retaining a cohort of graphs or
+prompts. Each
 destination's existing address binding owns one prompt submission lane; within
 each target, generated permutations enter it in order. The lane durably claims
 each job before its HTTP call and advances only on `ClientRequest`'s `finish`
@@ -555,19 +619,19 @@ from sending. This is not a ComfyUI queue-number guarantee: rare upstream
 reordering after body receipt is accepted. Destination retirement aborts transport
 and refuses queued, unsent work; interrupted effects never replay automatically.
 
-Saved-run detail exposes `submission: {sent,total}` from permutation journal
-evidence and saved cohort admission. `sent` records actual request-body completion,
+Run progress projects `{sent,total}` from permutation journal evidence and saved
+cohort admission. `sent` records actual request-body completion,
 not queue acceptance; pending responses may already count as sent. The dialog
 reads that live record every 500 ms during its owned Run, aborting and fencing
 reads/timers on completion or disposal. Run's existing sidebar slot shows a spinner
 and one-line `Submitting <sent> / <total>` without shifting the layout; unavailable
 read facts display `--`, never invented progress. Terminal results and leftovers
-keep their existing acceptance/adoption behavior. No new database table is added.
+keep their existing acceptance/adoption behavior.
 
 Named-resource proof uses opt-in `Ingest.ensure(...,{fresh:true})`: fresh flights
 cannot join cache-hit flights but share the same source fences, four-read address
 gate and ingestion pipeline. Ordinary callers stay cache-first. Saved target graphs
-come only from engine snapshot membership, never arbitrary client graphs or today's
+come only from engine archive membership, never arbitrary client graphs or today's
 replacement filename. Fresh authority cannot silently retarget an old opening.
 
 Plugin routes mount under `/api/plugins/<name><path>`:
@@ -761,11 +825,16 @@ retirement. Compatibility collection helpers persist only; they do not write the
 
 Source versions are `{epoch, incarnation, attributesRevision}`, distinct from Jobs
 and inventory versions. Only incarnation is stored in SQLite; epoch and attribute
-revision belong to the running source stream. Discovery/mutation replies capture
-the actual row/version before probing. Bootstrap and stream share the same source
-identity. SSE `sources` events carry `id: <epoch>:<revision>` and JSON
+revision belong to the running source stream. Bootstrap and stream share the same
+source identity. The registry owns one refresh per address. Collections GETs return
+the snapshot and request revalidation of unknown, stale, offline, or at least
+15-second-old observations. Offline or failed probes retry without a read, using
+1-second exponential backoff capped at 30 seconds. Reads do not bypass pending
+backoff; explicit refresh does. Removing the last member or closing the engine
+cancels the address's retry and pending probe. SSE connects and source publication
+only consume the snapshot. SSE `sources` events carry `id: <epoch>:<revision>` and JSON
 `{version:1,epoch,revision,sources:{id:{address,kind,incarnation,pinned,autoRefresh,
-sourceVersion,activity,arrivals}}}`. The entire source map is authoritative; absence removes
+sourceVersion,online,capabilities,stale,activity,arrivals}}}`. The entire source map is authoritative; absence removes
 a source, and revision jumps are legal latest snapshots. Whole-frame validation
 precedes any application. Unknown/incomplete/malformed frames retain accepted state
 and require controlled resynchronization. Exact own source keys are preserved.
@@ -1173,6 +1242,8 @@ reachability owner: one error per outage, quiet retries at the existing cadence,
 and offline presentation in the picker. Successful inventory clears the error
 and restores online presentation. Discovery and navigation cannot reset an outage;
 source retirement clears it. Other errors retain their normal reporting.
+A later registry transition from not online to online restores presentation until
+the next listing result; repeated online observations do not clear a listing outage.
 
 Feed-side topbar order: logo/wordmark, refresh icon, host dropdown, controlled
 native Output folder selector, filename filter, separated pinned sources,
@@ -1310,8 +1381,16 @@ SliderRow retires active widget listeners with the matching original-target
 terminal adaptation and quarantines that physical gesture through release/cancel.
 
 The installed history client owns coalesced summary/detail reads, pagination,
-errors, deletion fencing and readonly leased records. Interest, focus/pageshow and
-owned mutations refresh it without polling. The compact dialog dropdown and the
+errors, deletion fencing and readonly leased records. Mutable execution detail is
+shared only while its read is in flight; sequential inspection reads current
+evidence again. Every accepted first-page refresh invalidates pending detail, even
+when summary rows are equal, as do own finish, removal and disposal. Obsolete
+successes and errors redirect their waiters to a current read while available;
+retired owners and removed entries reject. Pagination preserves unrelated flights.
+Interest, focus/pageshow and owned mutations refresh it without polling. Each compact recall option shows its
+saved destination as a non-interactive name pill beside the filename. The full
+label (or `Host unknown`) is available on hover and in the option's accessible name.
+The compact dialog dropdown and the
 right-panel history share entry/value/image presentation. Only the latter deletes;
 image-set inspection has its own action and virtualized ordered contact sheet.
 Both reuse native Thumbnail admission and exact-value previews. Archive handles
@@ -1322,8 +1401,16 @@ returns a plain cleanup promise draining known leases and every already-admitted
 open. Each lease joins one serial DELETE transaction, with at most one retry in
 that retirement pass. Concurrent disposal shares the drain; acknowledged leases
 cannot be re-enrolled. Terminal failures remain retained with rejected cleanup
-outcomes and an error; a later explicit pass may retry them. Open POSTs, uploads
-and Runs never retry through cleanup. Store teardown is not an awaited contract.
+outcomes; a later explicit pass may retry them. In the active page, failed,
+unacknowledged releases share one warning: `Cleanup couldn't be confirmed.
+Kosmozoo will retry automatically. Your jobs are unaffected.` Each admitted Run
+starts one coalesced cleanup retry pass at capture entry without waiting for it.
+It cannot delay, fail or repeat capture or submission, and does not release an
+active lease. Focus/pageshow and both History surfaces' optional `Retry cleanup`
+still use the same owner. Acknowledgment of the last failed release clears only
+the cleanup notice. There is no timer or recovery across a full reload. This does
+not imply resource retention or change an original recall result. Open POSTs,
+uploads and Runs never retry through cleanup. Store teardown is not awaited.
 
 Dialog recall overlays compatible active contributors onto its current targets.
 Unrelated and dormant buffers remain intact; overlapping unsent changes use the
@@ -1397,18 +1484,24 @@ per editor row domain supplies all property readers; pure row validation is cach
 by its actual metadata/values. Reference membership publishes synchronously, while
 count compilation and whole-editor presentation coalesce into an owner-cancelled
 background task. Stale count admission retires synchronously with the edit.
-`tests/e2e/run-picker-thumbnail-performance.sh` runs the permanent 3,000-image
-generated-tab scroll check in a project VM, with release-measured paint/frame
-budgets, native cancellation and live-filter/root/reopen assertions. Set
-`E2E_PERF_RUN` to a fresh disk-backed guest evidence directory and `E2E_DENO_DIR`
-to the prepared guest cache. The script never uses a live ComfyUI source.
+`tests/e2e/run-picker-thumbnail-performance.sh` selects the permanent 3,000-image
+generated-tab scroll check through the canonical qualification runner in a project
+test environment, with release-measured paint/frame budgets, native cancellation
+and live-filter/root/reopen assertions. Set `E2E_PERF_RUN` to a fresh disk-backed
+run directory and `E2E_DENO_DIR` to a reusable caller-owned cache. The focused run
+is labeled PARTIAL; the separate measure-only mode does not replace normal
+assertions. See [browser qualification](../tests/e2e/README.md) for commands,
+prerequisites and receipts. The script never uses a live ComfyUI source.
 
 Each Load Image row owns one ordered image set, seeded with its exact recorded
 current resource while the parameter stays off. Existing ComfyUI root-qualified
 references, native browser Files and engine-host image paths can be added over multiple turns and mixed;
 explicit source references retain `{kind:"reference",value,source,origin,root}`.
-The captured origin includes source/address/kind/incarnation. Selection is immediate
-without an acquisition spinner, browser byte GET, File conversion or image PUT.
+The captured origin includes source/address/kind/incarnation. Selection is immediate:
+membership requires no acquisition spinner, browser byte GET, File conversion or
+image PUT. Separately, the advisory burn warning reads each chosen image once per
+retained item identity through the source-fenced byte service to extract its
+generation facts; those reads do not gate membership or convert it into a File.
 Native thumbnail and explicit peek displays remain independent shared-policy work.
 History preparation reads source references cache-first through Ingest, checks their
 origins before/after reads and before sealing, and archives exact bytes. Existing
@@ -1599,8 +1692,8 @@ per-target Current image resolve to literal assignments; Files and engine paths
 remain unresolved transfer intents admitted by each target's resource contract
 (an upload-capable resource, or unknown metadata) before any read or write. The
 literal compiler validates only resolved values. Preview counts and names over a
-separate readonly estimate (resolved values plus predicted names); Run's all-target
-preparation uses the same plan, and final axes contain only receipt names.
+separate readonly estimate (resolved values plus predicted names); Run's receipt-backed
+target preparation uses the same plan, and final axes contain only receipt names.
 One compiler-generated image-set consumption binding replaces the old mode/file/
 localFiles leaves, so a fully acknowledged set has no dormant acquisition work.
 
@@ -1784,7 +1877,8 @@ is not universal execution proof: validation unwraps array/curve wrappers, but a
 link-shaped array after unwrapping also matches that stock runtime link predicate.
 
 Expected deep writes are independent clones, checked after final naming/pruning.
-Every final graph prepares before the first enqueue. Producer identity is captured
+Final graph preparation and write-proof checks run per job immediately before its
+submission; admission projections do not retain all final prompts. Producer identity is captured
 from the original graph before any parameter mutation and never rediscovered from
 the changed prefix. An explicitly selected output `filename_prefix` supplies that
 output's base name: `chosen` with manual `v_` / `_s` becomes `v_chosen_s`.
@@ -1799,14 +1893,15 @@ their carriers; selecting one never keeps an extra output job alive.
 for preview and Run. Probe's `outputNaming` and additive `outputNamingTargets`
 carry stable node/parameter IDs, original directory and fallback source stem.
 Explicit candidates require text and retain the original directory exactly; invalid
-paths or candidates requiring truncation reject the whole plan before enqueue,
+paths or candidates requiring truncation reject the affected job before submission,
 without sanitizing or dropping path text. Root empty and whitespace candidates remain
 exact during preliminary validation. Every final composed output name, after manual
 affixes and automatic naming, must pass `isCreatedEntryPath`: the shared relative
 address grammar plus rejection of control characters. Listed resource names
 still retain their exact control characters. An empty
 candidate is allowed only when its final composition is valid. Invalid final names
-reject before any enqueue, including names from the unselected/fallback paths.
+reject that job before submission, including names from the unselected/fallback paths;
+earlier jobs may already have been sent.
 Compositional proof binds the actual candidate, parameter ID, stable node ID
 and final composed write. It does not pretend the raw candidate equals the final
 name, certify a lost candidate or create proof for pruned operations.
@@ -1904,9 +1999,14 @@ trigger and receives preferred-size/application capabilities from its child;
 neither component reads the other's DOM. Passive ancestor-scroll and resize
 notifications coalesce into one animation frame and are removed on close or
 suspension. Popup/list resizing cannot schedule placement, and placement never
-writes scroll position. Suspension retains geometry and widget identity while
-interaction waits for the resumed placement frame. The search stays intrinsic
-and the existing list consumes its bounded viewport. The popup is inert until
+writes scroll position. The preferred size reads only allocated toolbar/footer
+bands and the square-grid request. The ComfyUI and Pexels count is exact,
+tabular and single-line; count, search and activity/error text keep their slots
+across content changes. Full text remains in the status content and its tooltip.
+Narrow layouts shorten text without displacing the feed controls. Selection
+does not request placement, and neither it nor transient status changes tile
+geometry. Suspension retains geometry and widget identity while interaction
+waits for the resumed placement frame. The list consumes its bounded viewport. The popup is inert until
 its placement-ready class is committed; its own lifetime gates both first focus
 and retained focus/caret restoration until then. Popup readiness, thumbnail decode
 visibility and unavailable current markers use shared class bindings; measured
@@ -2028,11 +2128,21 @@ Variation narrowing keeps the producer's complete transitive input-link closure 
 
 Naming proof uses only the exact node IDs returned by the naming writer; no writes means no naming acknowledgement.
 
-The engine prepares every final prompt before the first enqueue, using the actual
-mutation, narrowing and naming writers. Enabled-empty axes, missing template values,
-unresolved naming, pruned/overwritten active assignments and expanded affixes alone
-over the byte budget reject with a clear message and zero enqueues for that target
-plan. The shared naming writer preserves affixes by construction; no separate
+Effect-free planning/admission checks the workload before saved-run materialization;
+receipt-backed target preparation must match its admitted count. Enabled-empty axes
+and missing template values fail compilation/admission. Shared naming-base and
+invariant-link checks run before the send loop: unresolved naming tokens, literal
+affixes alone over the byte budget and invariant link errors reject the target
+before it enqueues anything. These checks are not an all-final-prompts barrier.
+The engine then prepares each job with the actual mutation, narrowing and naming
+writers immediately before submission, checking final names, links, compatibility
+and independent surviving-write proof. The same-origin, untouched recorded-input
+exception still applies; arbitrary backend validation remains unknown. Expanded
+affix overflow or a pruned/overwritten active assignment rejects that job. Its error
+is retained and the saved-run journal records it as skipped/unsent; earlier jobs may
+already have been sent, and later jobs can continue. Durable effects distinguish
+confirmed, partial and uncertain acceptance, with no automatic replay.
+The shared naming writer preserves affixes by construction; no separate
 after-the-fact start/end check can turn legitimate source-stem folding into rejection.
 Actual surviving carrier assignments and recognized naming writes certify positive
 use on confirmed accepted prompts. The same typed axis kernel owns count/generation
@@ -2162,8 +2272,12 @@ deliberately update the lock, whose diff must be reviewed.
 
 The staged-tree pre-commit hook, browser runner, Docker builder and publication
 builder all use that same acquisition task before frozen, cached-only execution.
-The browser runner mounts one prepared `DENO_DIR` in both engines and fakes;
-`E2E_DENO_DIR` optionally supplies a reusable caller-owned disk-backed cache.
+The canonical browser qualification runner prepares candidate dependencies and
+assets once, then mounts the prepared `DENO_DIR` readonly in scenario engines
+and fakes. `--deno-cache` (or compatibility `E2E_DENO_DIR`) optionally supplies a
+reusable caller-owned disk-backed candidate cache, populated during preparation
+and preserved on cleanup. Distinct explicit baseline trees retain separate
+builds/caches. See [browser qualification](../tests/e2e/README.md).
 `deno task test` prepares the graph before running cached-only tests; `setup`
 requires an already prepared cache. Cached-only restricts module acquisition,
 not application HTTP traffic or native/toolchain input handling.
@@ -2172,6 +2286,36 @@ not application HTTP traffic or native/toolchain input handling.
 
 Identity is content hash (SHA-256). `collection:name` is an address, not
 an identity.
+
+### Settings publication and write receipts
+
+The client keeps optimistic source memory, preferences, key bindings and view
+geometry immediate. A shared per-namespace mutation lane snapshots patches and
+tracks desired field revisions separately from confirmed values. Failures return
+`{ok:false,error}` with the original transport error and one sticky, named "not
+saved" status explaining that the local choice is session-only and repeating the
+change retries it. Latest-revision acknowledgements clear only their own failed
+status; stale replies never replace newer edits. Failed debounced crops stay dirty
+for the next explicit view edit/flush. Key reset reads are generation-fenced and
+must succeed before resetting the local keymap; a reset saves one multi-key patch.
+Source membership/flags and the server-owned delete policy remain confirmation-first.
+Failed source adds retain form inputs, and failed removes retain membership.
+
+Settings reads expose only the last successfully persisted document. `set`,
+`patch` and synchronous whole-document `update` mutations queue in batches;
+each operation prepares an isolated candidate, so a throwing or unencodable
+operation cannot leak partial edits into its siblings. Patch inputs are copied
+at admission. A successful physical write publishes the batch and acknowledges
+its valid operations; failure rejects them and leaves committed settings intact.
+Delete-policy notification follows successful publication.
+
+The per-path serialized writer gives callers coalesced into one pending batch
+the same physical-write receipt. In-flight batches are separate from later work.
+`flush()` captures the latest requested batch frontier, including serialization
+behind earlier batches; Settings also includes queued mutations not yet handed
+to the writer. A failed latest batch remains observable until superseded by a
+newer batch. A later successful batch permits flush to succeed without changing
+earlier rejected receipts. This is not an aggregate of historical failures.
 
 ### State location
 
@@ -2213,7 +2357,7 @@ port. Unavailable/unknown/conflicting native app capability uses the selected-po
 ordinary-browser URL with a whitelisted transient Store-owned status notice;
 no prefs/registry/profile/lock reset or notice persistence is performed.
 
-### Schema (`metadata.db`, `PRAGMA user_version = 11`, ordered migrations)
+### Schema (`metadata.db`, `PRAGMA user_version = 14`, ordered migrations)
 
 Content is what the bytes are; a collection is a namespace of names backed
 by a host or folder; an entry is one instance's state in one collection.
@@ -2314,6 +2458,23 @@ row still without one, e.g. a source added by an older engine on a schema-11
 database. New explicit and placeholder inserts supply a UUID;
 `INSERT OR IGNORE` preserves an existing registration unchanged.
 
+Schema 13 adds `variation_run_log` and `variation_target`. Store owns the run
+header, shared raw recipe and digest, ordered target records, and manifest/effect
+correlation. It reuses asset membership, effect claims and editor/execution pins;
+new runs do not write legacy snapshot BLOBs. Startup converts eligible sealed
+legacy captures one at a time, atomically publishing each run's header and target
+records without rewriting its original data or replaying effects. A completed
+conversion is idempotent; unconvertible legacy captures use the original BLOB
+only for recall, not history execution. The previous engine can still list its
+pre-upgrade rows; new-layout runs are not visible to it.
+
+Schema 14 clears only stamps on hashed entry rows, once, across all roots. Older
+engines could pair bytes with an unrelated stat; these retained bytes start
+unverified and normal revalidation reacquires them. Inventory-only stamps, hashes,
+content, feedback, output revisions and archives are preserved. The legacy v7
+fold also imports hashed rows with null stamps. Reopening schema 14 preserves
+newly read-associated evidence; this is not an application version bump.
+
 Durable bytes live under `<state>/archives/<ab>/<hash>`, distinct from ordinary
 cache. The context injects one hash-locked archive capability. Atomic byte writes
 precede reference publication; reads verify hashes and reject symlink/nonregular
@@ -2351,6 +2512,26 @@ output when the row's `ext` is stale) → entry (`hash`, `stamp`,
 `state='ingested'`). The bytes routes are this path running on demand;
 revalidation is an `Ingest` method (stale-while-revalidate over every
 backing kind).
+
+A full backing read owns the stamp and size evidence for its returned bytes.
+Initial acquisition stores that read's stamp or null, never a later stat's stamp.
+Revalidation uses stat only to detect a change; a subsequent read supplies its own
+stamp. Null means unverified and cannot suppress reacquisition by false equality.
+Comfy reads retain response-associated evidence. Folder full reads inspect one
+open handle before and after reading it, comparing mtime, ctime, size and byte
+length; observed changes return 409 without stamp publication. An expected stamp
+must match both observations. A stable read returns its handle's stamp/size even
+without inventory. A rename may leave that handle on the old file: its bytes and
+stamp remain coherent, and a later named stat detects the replacement. This is
+observed filesystem evidence, not a filesystem or remote snapshot guarantee.
+
+Input/temp acquisition captures the named row's hash/stamp (including absence)
+before async work. The common Ingest publication boundary checks that version,
+the source token and the caller's current predicate immediately before its
+synchronous resource-row write. An intervening accepted version cancels obsolete
+publication. Direct byte ingestion uses the same fence; output revision/CAS and
+expected inventory byte verification retain their existing ownership. Rejected
+work may have cached an immutable blob but cannot replace the named resource row.
 
 Cache-hit output acquisition honors the same extractor-version obligation as
 new ingestion. Shown-entry metadata reads ask that owner about freshness rather
@@ -2483,6 +2664,21 @@ honored for that import only.
 
 ## 7. Plugin surfaces
 
+Discovery uses the context environment and selects every candidate before calling
+registration: `KOZMOZOO_PLUGINS`, then the XDG data plugin directory, then the
+module-relative bundled directory. Entries are sorted per tier; the first directory
+containing a name owns it. A failed selected plugin does not activate a lower tier.
+Repeated tiers and repeated/concurrent loads share one attempt per name per host
+lifetime; restart reloads plugins. Module priority remains `.ts`, `.mjs`, `.js`.
+
+The host stages routes, modes and alignments until awaited `register(kz)` succeeds,
+then publishes them through the synchronous context construction-time collector
+and plugin metadata. Failure discards those contributions and lists an error with
+empty capabilities and `hasClient: false`. Client-only plugins remain supported.
+Retained registration callbacks throw after settlement. This buffers host-owned
+contributions only: trusted plugin settings, file and network effects are not
+rolled back, and no sandbox or dynamic router API is implied.
+
 The `kz` object handed to `register(kz)`:
 
 | Call | Kind | Purpose |
@@ -2493,7 +2689,7 @@ The `kz` object handed to `register(kz)`:
 | `kz.settings.get/set(k, v)` / `.ns()` | persistence | namespaced `plugins.<name>.*` settings |
 | `kz.store.getField/setField(collection, name, field, v)` | persistence | plugin fields on the entry's `plugin_fields` |
 | `kz.content.bytes(hash)` / `.graph(hash)` / `.bytesForEntry(collection, name)` | data | engine-mediated cache/graph reads |
-| `kz.content.imageForEntry(collection, name, kind="output")` | data | typed high-priority Ingest read-through: `{status:200,bytes,hash}` or failure status (including cancelled source retirement); only input/output kinds |
+| `kz.content.imageForEntry(collection, name, kind="output")` | data | typed high-priority Ingest read-through: `{status:200,bytes,hash}` or failure status (including cancelled source retirement); input/output/temp resource roots |
 | `kz.content.hash(bytes)` / `.isHash(value)` | data | async lowercase SHA256 of submitted bytes / canonical lowercase SHA256 predicate |
 | `kz.results.detection(value)` | codec | validated copy of `{w,h,faces,id?}`; throws TypeError on error/malformed result; preserves geometry/order |
 | `kz.judgments.get/set(...)` | data | the core judgment record, per entry (entry columns) |

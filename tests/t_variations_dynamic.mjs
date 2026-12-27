@@ -93,12 +93,21 @@ Deno.test("dynamic combo: recorded target_frame branch adds its default and leav
   assertEquals(graph.b.inputs["source_stats.target_index"], 7);
 });
 
-Deno.test("dynamic combo: an inactive requested child or unknown later option rejects the whole plan before enqueue", async () => {
-  for (const values of [["on", "off"], ["off", "missing"]]) {
-    const r = rig(fixture.graph, await schema());
-    const response = await r.run({ [mode]: { enabled: true, values } }, values[1] === "off"
-      ? { [temperature]: { enabled: true, min: .5, max: .5, increment: .1 } } : {});
-    assertEquals(response.status, 400); assertEquals(r.jobs, []);
-    assertEquals((await response.json()).submitted, 0);
-  }
+Deno.test("dynamic combo: inactive requested child is unsent while its active sibling runs", async () => {
+  const r = rig(fixture.graph, await schema());
+  const response = await r.run({ [mode]: { enabled: true, values: ["on", "off"] } },
+    { [temperature]: { enabled: true, min: .5, max: .5, increment: .1 } });
+  const result = await response.json();
+  assertEquals(response.status, 200);
+  assertEquals(r.jobs.map(job => job.prompt["459:500"].inputs.sampling_mode), ["on"]);
+  assertEquals(result.errors.map(error => [error.index, error.problem.code]), [[1, "mutation-lost"]]);
+});
+
+Deno.test("dynamic combo: an unknown option is unsent while its valid sibling runs", async () => {
+  const r = rig(fixture.graph, await schema());
+  const response = await r.run({ [mode]: { enabled: true, values: ["off", "missing"] } });
+  const result = await response.json();
+  assertEquals(response.status, 200);
+  assertEquals(r.jobs.map(job => job.prompt["459:500"].inputs.sampling_mode), ["off"]);
+  assertEquals(result.errors.map(error => [error.index, error.problem.code]), [[1, "dynamic-option"]]);
 });

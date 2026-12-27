@@ -1,7 +1,8 @@
-import { assertEquals, assertThrows } from "jsr:@std/assert";
+import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { validateGraphLinks, dependencyClosure } from "../src/graph.mjs";
 import { typedRunRig } from "./helpers/typed-run.mjs";
 import { parseExactJson } from "../src/parameters.mjs";
+import { acknowledgedFields } from "../src/features/variations/shared.mjs";
 
 Deno.test("typed graph: known output slots and union input types validate through the graph owner", () => {
   const graph = { source: { class_type: "Source", inputs: {} }, sink: { class_type: "Sink", inputs: { value: ["source", 0] } } };
@@ -14,7 +15,7 @@ Deno.test("typed graph: known output slots and union input types validate throug
 });
 
 Deno.test("typed connection Run: real retarget, known later invalid slot/type and literal-array transport", async () => {
-  const graph = { first: { class_type: "Source", inputs: {} }, second: { class_type: "Source", inputs: {} },
+  const graph = { first: { class_type: "Source", inputs: {} }, second: { class_type: "Source", inputs: {} }, third: { class_type: "Source", inputs: {} },
     sink: { class_type: "Sink", inputs: { value: ["first", 0], literal: { __value__: [] } } },
     save: { class_type: "SaveImage", inputs: { filename_prefix: "source", images: ["sink", 0] } } };
   const schema = { declarations: new Map([["Sink.value", { type: "IMAGE" }]]), outputs: new Map([["Source", [{ type: "IMAGE" }, { type: "STRING" }]]]) };
@@ -27,8 +28,23 @@ Deno.test("typed connection Run: real retarget, known later invalid slot/type an
   assertEquals([...dependencyClosure(sent, "save")], ["save", "sink", "second"]);
   for (const invalid of [["second", 2], ["second", 1], ["missing", 0]]) {
     const fresh = typedRunRig({ graph, schema });
-    const body = await fresh.request({ "sink.value": { enabled: true, values: [["second", 0], invalid] } });
-    assertEquals((await fresh.run(body)).status, 400); assertEquals(fresh.bytes, []);
+    const body = await fresh.request({ "sink.value": { enabled: true, values: [["second", 0], invalid, ["third", 0]] } });
+    const { status, data } = await fresh.run(body);
+    assertEquals(status, 200);
+    assertEquals(fresh.bytes.map(text => parseExactJson(text).prompt), ["second", "third"].map(source => ({
+      ...graph, sink: { ...graph.sink, inputs: { ...graph.sink.inputs, value: [source, 0] } },
+      save: { ...graph.save, inputs: { ...graph.save.inputs, filename_prefix: "manual_source_00001_" } },
+    })));
+    assertEquals(data.outcome, "partial-effects");
+    assertEquals(data.effectCounts.unsent, 1);
+    assertEquals(data.errors.map(({ index, permutation }) => [index, permutation["sink.value"]]), [[1, invalid]]);
+    assert(data.errors[0].problem?.code);
+    assertEquals(data.acknowledgement.accepted.map(({ index, promptId }) => [index, promptId]), [[0, "typed-1"], [2, "typed-2"]]);
+    assertEquals(acknowledgedFields(body, data), null);
+
+    const onlyInvalid = typedRunRig({ graph, schema });
+    const failed = await onlyInvalid.run(await onlyInvalid.request({ "sink.value": { enabled: true, values: [invalid] } }));
+    assertEquals(failed.status, 400); assertEquals(onlyInvalid.bytes, []);
   }
 });
 

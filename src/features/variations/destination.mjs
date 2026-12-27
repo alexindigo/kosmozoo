@@ -2,9 +2,12 @@
 // target image came from. Its own object_info is the authority for what can run
 // there; the workflow and images come from the target (or its saved archive).
 import { sameOrigin, validOrigin } from "../../source-origin.mjs";
-import { parameterContract, parameterCurrent, sameJsonValue, stringifyExactJson } from "../../parameters.mjs";
+import { parameterContract, sameJsonValue, stringifyExactJson } from "../../parameters.mjs";
 import { inspectSource, projectInspection } from "./inspection.mjs";
+import { isModelFile, modelIdentity } from "./model-identity.mjs";
 import { variationProblem } from "./problems.mjs";
+import { graphCompatibility, missingGraphClasses } from "./graph-compatibility.mjs";
+import { recordedNotice } from "./job-projection.mjs";
 
 const CHANNELS = ["params", "stringParams", "enumParams", "textParams", "parameters"];
 const text = value => typeof value === "string" ? value : stringifyExactJson(value);
@@ -25,30 +28,46 @@ function distance(a, b) {
 // Up to `limit` destination choices that read most like the missing value.
 // Folders and extensions are noise for model files; weak matches are omitted.
 export function closestChoices(current, values, limit = 3) {
+  return rankedChoices(current, values, false, limit).map(entry => entry.value);
+}
+
+export function defaultChoiceSuggestion(parameter, choices) {
+  const defaultValue = parameter?.schema?.default;
+  if (defaultValue !== undefined && choices.some(choice => sameJsonValue(choice, defaultValue))) return [defaultValue];
+  if (choices.some(choice => sameJsonValue(choice, "default"))) return ["default"];
+  return [];
+}
+
+function rankedChoices(current, values, model, limit = 3) {
   const key = value => text(value).toLowerCase().split(/[\\/]/).at(-1).replace(/\.[a-z0-9]{2,12}$/, "").slice(0, 160);
   const wanted = key(current);
   if (!wanted) return [];
+  const identity = model ? modelIdentity(current) : "";
   return values.map(value => {
     const candidate = key(value);
-    return { value, score: 1 - distance(wanted, candidate) / Math.max(wanted.length, candidate.length, 1) };
-  }).filter(entry => entry.score >= 0.4).sort((a, b) => b.score - a.score || text(a.value).localeCompare(text(b.value)))
-    .slice(0, limit).map(entry => entry.value);
+    const counterpart = !!identity && identity === modelIdentity(value);
+    return { value, counterpart, score: 1 - distance(wanted, candidate) / Math.max(wanted.length, candidate.length, 1) };
+  }).filter(entry => entry.counterpart || entry.score >= 0.4)
+    .sort((a, b) => Number(b.counterpart) - Number(a.counterpart) || b.score - a.score || text(a.value).localeCompare(text(b.value)))
+    .slice(0, limit);
 }
 
 // Conflicts are evidence-based: a class the host does not list, or a value
 // outside a closed list the host declares. Unknown/custom inputs stay unflagged.
-export function destinationConflicts(parameters, graph, missing) {
-  const absent = new Set(missing ?? []), conflicts = {};
+export function destinationConflicts(parameters, facts) {
+  const blocked = facts.filter(fact => fact.status === "conflict"), conflicts = {};
   for (const parameter of parameters) {
-    const types = parameter.nodeIds.map(nodeId => String(graph[nodeId]?.class_type ?? ""));
-    const node = types.find(type => absent.has(type));
-    if (node) { conflicts[parameter.id] = { kind: "node", type: node }; continue; }
-    if (parameter.valueKind === "connection") continue;
-    const choices = parameterContract(parameter).choices;
-    if (choices?.evidence !== "closed" || !choices.values.length) continue;
-    const current = parameterCurrent(parameter);
-    if (choices.values.some(value => sameJsonValue(value, current))) continue;
-    conflicts[parameter.id] = { kind: "value", current, choices: choices.values, suggestions: closestChoices(current, choices.values) };
+    const matches = blocked.filter(fact => parameter.nodeIds.includes(fact.nodeId));
+    const missing = matches.find(fact => fact.issue.code === "missing-class");
+    if (missing) { conflicts[parameter.id] = { kind: "node", type: missing.type }; continue; }
+    const choice = matches.find(fact => fact.key === parameter.key && fact.issue.code === "value-choice");
+    if (!choice) continue; // Non-choice conflicts are reported by tuple admission, not as picker suggestions.
+    const { value: current, choices } = choice.issue;
+    const model = choices.length > 0 && choices.every(isModelFile);
+    const ranked = model ? rankedChoices(current, choices, true).map(({ value, counterpart }) => ({ value, counterpart }))
+      : closestChoices(current, choices);
+    const suggestions = !model && !ranked.length ? defaultChoiceSuggestion(parameter, choices) : ranked;
+    conflicts[parameter.id] = { kind: "value", current, choices, ...(model ? { model } : {}), suggestions };
   }
   return conflicts;
 }
@@ -60,35 +79,30 @@ export function destinationUnchecked(parameters, conflicts = {}) {
     .map(parameter => parameter.id);
 }
 
-// Classes the destination lacks that the image's own source has. When the
-// source cannot be inspected, everything the destination lacks counts.
-export async function destinationMissing(app, { graph, hash, name, originContext, inspected }) {
-  const missing = inspected.missing ?? [];
-  if (!missing.length || !originContext) return missing;
-  const origin = await inspectSource(app, originContext.origin.source, name, originContext, { graph, hash });
-  return origin.error || !origin.installed ? missing : missing.filter(type => origin.installed.has(type));
-}
-
 // Catalogue of the target's workflow as the destination sees it. Nodes the
 // destination lacks keep the original descriptors, so editing stays stable and
 // the conflict (not a guessed domain) is what blocks the Run.
 export async function inspectDestination(app, { graph, hash, name, original, originContext, destination }) {
+  const result = await inspectDestinationGraph(app, { graph, hash, name, original, originContext, destination });
+  return result.catalogue ?? result;
+}
+
+// Only the engine planner receives the non-transport schema used for graph edits.
+export async function inspectDestinationGraph(app, { graph, hash, name, original, originContext, destination, checkInstalled }) {
   const failure = (code, error, status, context = {}) => ({ error, status, problem: variationProblem(code, { phase: "destination", target: { name, source: originContext?.origin?.source }, source: originContext?.origin?.source, destination: destination?.source, ...context }) });
   const local = !destination || originContext && sameOrigin(destination, originContext.origin);
   let inspected;
   if (local) {
     if (!originContext) return failure("origin-unavailable", "The original source is unavailable; choose where to run", 409);
-    inspected = await inspectSource(app, originContext.origin.source, name, originContext, { graph, hash });
+    inspected = await inspectSource(app, originContext.origin.source, name, originContext, { graph, hash }, checkInstalled);
   } else {
     if (!validOrigin(destination) || destination.kind !== "comfy") return failure("destination-invalid", "Run on requires a ComfyUI source", 400);
-    inspected = await inspectSource(app, destination.source, name, { origin: destination }, { graph, hash });
+    inspected = await inspectSource(app, destination.source, name, { origin: destination }, { graph, hash }, checkInstalled);
   }
   if (inspected.error) return inspected;
   if (!inspected.outputClasses) return failure(inspected.schemaIssue?.code ?? "declarations-unavailable", `${inspected.context.origin.source}: node information unavailable: ${inspected.schemaError ?? "unknown error"}`, 502, { destination: inspected.context.origin.source, detail: inspected.schemaError, ...inspected.schemaIssue });
-  // On the image's own source the workflow already ran: behaviour is unchanged.
-  // Conflicts describe moving the workflow to a different host.
   const catalogue = projectInspection(inspected, name);
-  const missing = local ? [] : await destinationMissing(app, { graph, hash, name, originContext, inspected });
+  const missing = missingGraphClasses(graph, inspected);
   if (missing.length && original) {
     const absent = new Set(missing), keep = parameter => parameter.nodeIds.some(nodeId => absent.has(String(graph[nodeId]?.class_type ?? "")));
     for (const channel of CHANNELS) {
@@ -100,7 +114,11 @@ export async function inspectDestination(app, { graph, hash, name, original, ori
     catalogue.outputNaming ??= original.outputNaming ?? null;
     if (!catalogue.outputNamingTargets?.length) catalogue.outputNamingTargets = original.outputNamingTargets ?? [];
   }
-  const conflicts = local ? {} : destinationConflicts(catalogue.parameters, graph, missing);
-  return { ...catalogue, context: originContext ?? null,
-    destination: { origin: inspected.context.origin, missing, conflicts, unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } };
+  const { outputClasses, declarations, dynamicCombos, installed, outputs } = inspected;
+  const schema = { outputClasses, declarations, dynamicCombos, installed, outputs, missing };
+  const facts = graphCompatibility(graph, schema, { recordedGraph: graph, origin: originContext?.origin, destination: inspected.context.origin });
+  const conflicts = destinationConflicts(catalogue.parameters, facts);
+  const recorded = recordedNotice(facts.filter(fact => fact.status === "recorded"), { phase: "destination", destination: inspected.context.origin.source });
+  return { schema, catalogue: { ...catalogue, context: originContext ?? null,
+    destination: { origin: inspected.context.origin, missing, conflicts, ...(recorded ? { recorded } : {}), unchecked: local ? [] : destinationUnchecked(catalogue.parameters, conflicts) } } };
 }

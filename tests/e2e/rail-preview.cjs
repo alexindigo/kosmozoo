@@ -2,6 +2,8 @@ const { CDP, collectPageErrors, sleep } = require('./cdp.cjs');
 const { workPath } = require('./paths.cjs');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
+const { hoverAt, settleFeed } = require('./pointer-trace.cjs');
+const { makePausedRequestGate } = require('./paused-request-gate.cjs');
 const ENGINE = process.env.E2E_ENGINE || 'http://127.0.0.1:18260';
 const FAKE = process.env.E2E_FAKE || 'http://127.0.0.1:18261';
 const KZ = `(await import('/store/instance.js')).appStore`;
@@ -25,7 +27,7 @@ const names = {
   ]})});
   assert(published.ok,'preview fixtures published');
   const page=await CDP.launch(9345,{windowSize:'1440,1000'}),errors=await collectPageErrors(page);
-  const timers=new Set(),active=new Set();let maximum=0;
+  const slowRequest=makePausedRequestGate(page.send.bind(page)),active=new Set();let maximum=0;
   const original=page.ws.onmessage;
   page.ws.onmessage=event=>{
     original(event);const msg=JSON.parse(event.data),p=msg.params;
@@ -33,14 +35,16 @@ const names = {
     if(msg.method==='Network.loadingFinished'||msg.method==='Network.loadingFailed')active.delete(p.requestId);
     if(msg.method==='Fetch.requestPaused'){
       if(p.request.url.includes(names.failed))page.send('Fetch.failRequest',{requestId:p.requestId,errorReason:'Failed'}).catch(()=>{});
-      else {const timer=setTimeout(()=>{timers.delete(timer);page.send('Fetch.continueRequest',{requestId:p.requestId}).catch(()=>{})},600);timers.add(timer)}
+      else if(p.request.url.includes(names.slowA))slowRequest.hold(p.requestId);
+      else page.send('Fetch.continueRequest',{requestId:p.requestId}).catch(()=>{});
     }
   };
   const selector=name=>`.fr-tick[data-entry-id=${JSON.stringify('fake:'+name)}]`;
   const point=async name=>page.evaluate(`(()=>{const t=document.querySelector(${JSON.stringify(selector(name))}),r=t.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2}})()`);
-  const move=async name=>{const p=await point(name);await page.mouse('mouseMoved',p.x,p.y,{buttons:0});return p};
+  const move=async name=>{const p=await point(name);await hoverAt(page,p.x,p.y);return p};
   const browse=async name=>{
-    await page.mouse('mouseMoved',300,18,{buttons:0});
+    await hoverAt(page,300,18);
+    await settleFeed(page,KZ);
     const data=await page.evaluate(`(async()=>{const s=${KZ},index=s.state.entriesWithKnownSize().findIndex((_,i)=>s.state.feedEntryAt(i)?.filename===${JSON.stringify(name)}),cap=document.querySelectorAll('.fr-tick').length,start=Number(document.querySelector('.fr-top').textContent)-1,r=document.querySelector('#feedRail').getBoundingClientRect();return{index,start,next:Math.max(0,Math.min(index-2,s.state.entriesWithKnownSize().length-cap)),x:r.left+r.width/2,y:r.top+r.height/2}})()`);
     assert(data.index>=0,`size-ready fixture ${name}`);
     if(data.next!==data.start){await page.mouse('mouseWheel',data.x,data.y,{deltaY:(data.next-data.start)*5});await page.poll(`Number(document.querySelector('.fr-top').textContent)===${data.next+1}`)}
@@ -67,7 +71,7 @@ const names = {
     const crop=await page.send('Page.captureScreenshot',{format:'png',clip});fs.writeFileSync(workPath(`artifacts/${name}-detail.png`),Buffer.from(crop.data,'base64'));
   };
   const videoStill=async name=>{
-    await page.poll(`document.querySelector('.fr-preview video')?.readyState>=2`);
+    await page.poll(`window.__railFrames.has(document.querySelector('.fr-preview video'))`);
     const result=await page.evaluate(`(async()=>{const p=document.querySelector('.fr-preview'),v=p.querySelector('video'),r=v.getBoundingClientRect(),s=${KZ},i=s.state.imageIdxById().get(${JSON.stringify('fake:'+name)}),size=s.state.cardSize(i),c=document.createElement('canvas');c.width=c.height=1;const ctx=c.getContext('2d');ctx.drawImage(v,0,0,1,1);return{paused:v.paused,time:v.currentTime,preload:v.preload,controls:v.controls,autoplay:v.autoplay,ratio:r.width/r.height,natural:v.videoWidth/v.videoHeight,expected:size.w/size.h,pixel:[...ctx.getImageData(0,0,1,1).data],chrome:p.querySelectorAll('button,.media-controls,.media-play-overlay,[tabindex="0"]').length}})()`);
     assert(result.paused&&result.time>=0&&result.time<=0.001&&!result.controls&&!result.autoplay,'video is a paused first-frame still');
     assert.equal(result.preload,'metadata');assert.equal(result.chrome,0,'still has no player controls, overlay or focus target');
@@ -91,8 +95,15 @@ const names = {
     window.__restoreMetadataOnly=()=>{Object.defineProperty(proto,'currentTime',time);Object.defineProperty(proto,'readyState',ready);Object.defineProperty(proto,'seekable',ranges);Object.defineProperty(proto,'preload',preload);document.removeEventListener('loadeddata',data,true);document.removeEventListener('seeked',seeked,true)};
   })()`);
   try{
+    await page.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `window.__railFrames=(${require('./presented-frame.cjs').observePresentedFrames.toString()})();
+        window.__railPointers=(${require('./pointer-trace.cjs').observePointerTargets.toString()})()`,
+    });
     await page.send('Network.enable');
     await page.send('Network.setCacheDisabled',{cacheDisabled:true});
+    // The physical headless window can retain a one-pixel startup resize until
+    // later input. Own the initial viewport just as the narrow case does below.
+    await page.send('Emulation.setDeviceMetricsOverride',{width:1440,height:861,deviceScaleFactor:1,mobile:false});
     await page.goto(ENGINE+'/#fake#flux-basic.png');
     await page.poll(`!!document.querySelector('.card')`,20000);
     await page.evaluate(`(async()=>{const s=${KZ};if(!s.state.judgmentPrefs.revealThumbedDown)s.actions.judgments.toggleReveal()})()`);
@@ -110,8 +121,11 @@ const names = {
     await sleep(150);assert.equal(await page.evaluate(`!!document.querySelector('.fr-preview')`),false,'touch entry does not show a hover preview');
     await page.evaluate(`(async()=>${KZ}.actions.judgments.dispatch(${JSON.stringify('fake:'+names.top)},{type:'set',patch:{favorite:true,bookmark:null,vote:null}}))()`);
     const beforeHover=await tickStyle(names.top);
-    await move(names.top);await sleep(60);
+    await page.evaluate(`window.hoverClock=(${require('./timer-gate.cjs').createTimerGate.toString()})(window,120);true`);
+    await move(names.top);
     assert.equal(await page.evaluate(`!!document.querySelector('.fr-preview')`),false,'short hover does not acquire/show preview');
+    assert(await page.evaluate('hoverClock.pending>0'),'native hover scheduled its delayed preview');
+    await page.evaluate('hoverClock.restore();delete window.hoverClock');
     await shown(names.top);await page.poll(`document.querySelector('.fr-preview .media-box')?.classList.contains('ic-loaded')`);
     const highlighted=await tickStyle(names.top);
     assert.equal(highlighted.color,currentColor,'previewed tick uses foreground-bright, overriding treatment');
@@ -142,7 +156,7 @@ const names = {
     await page.evaluate(`window.__retiredPreview=document.querySelector('.fr-preview video')`);
     await geometry(names.topVideo);await capture('rail-preview-video-top');
     console.log('ok moving ticks replaces image with a decoded, non-interactive video still');
-    await page.mouse('mouseMoved',300,18,{buttons:0});await page.poll(`!document.querySelector('.fr-preview')`);
+    await hoverAt(page,300,18);await page.poll(`!document.querySelector('.fr-preview')`);
     assert.equal(await page.evaluate(`document.querySelectorAll('.fr-tick.hovered').length`),0,'leaving clears the tick highlight');
     await page.poll(`!window.__retiredPreview.isConnected&&!window.__retiredPreview.getAttribute('src')&&window.__retiredPreview.readyState===0&&window.__retiredPreview.paused`);
     console.log('ok leaving hides preview');
@@ -153,7 +167,7 @@ const names = {
     assert.equal(await page.evaluate(`window.__metadataOnly.requests`),1,'non-seekable still explicitly requests frame data with preload auto');
     assert.equal(await page.evaluate(`window.__metadataOnly.seeks.length`),0,'no seekable ranges: await a decoded frame without issuing a seek');
     await page.evaluate(`window.__restoreMetadataOnly()`);
-    await page.mouse('mouseMoved',300,18,{buttons:0});await page.poll(`!document.querySelector('.fr-preview')`);
+    await hoverAt(page,300,18);await page.poll(`!document.querySelector('.fr-preview')`);
     console.log('ok non-seekable metadata requests frame data and reaches ready on loadeddata');
     // The central anchor is clear of both viewport edges: prove actual centering,
     // not only clamping at the top and bottom.
@@ -178,7 +192,8 @@ const names = {
     await browse(names.slowA);
     await page.send('Fetch.enable',{patterns:[{urlPattern:'*rail-preview-slow-*/bytes*'},{urlPattern:'*rail-preview-failed.png/bytes*'}]});
     await move(names.slowA);await shown(names.slowA);
-    for(let i=0;i<30&&!active.size;i++)await sleep(30);
+    console.log('slow preview pointer delivery', await page.evaluate('window.__railPointers.events.slice(-8)'));
+    await slowRequest.entered(900);
     assert.equal(active.size,1,'first hover image request is held in flight');
     await move(names.slowB);await shown(names.slowB);await page.poll(`document.querySelector('.fr-preview .media-box')?.classList.contains('ic-loaded')`);
     await videoStill(names.slowB);
@@ -200,7 +215,7 @@ const names = {
     assert.equal(await page.evaluate(`document.querySelector('.fr-preview video').paused`),true,'playback elsewhere does not activate the still');
     await page.evaluate(`document.querySelector('.fr-preview .media-box').click()`);
     assert.equal(await page.evaluate(`document.querySelector('.fr-preview video').paused&&!document.querySelector('.card.current video').paused`),true,'still click cannot play or interrupt registered playback');
-    await page.mouse('mouseMoved',300,18,{buttons:0});await page.poll(`!document.querySelector('.fr-preview')`);
+    await hoverAt(page,300,18);await page.poll(`!document.querySelector('.fr-preview')`);
     assert.equal(await page.evaluate(`document.querySelector('.card.current video').paused`),false,'retiring preview does not pause playback elsewhere');
     await page.evaluate(`document.querySelector('.card.current video').pause()`);
     console.log('ok preview and registered playback have independent lifetimes');
@@ -217,7 +232,7 @@ const names = {
     console.log('ok metadata-only stall reaches shared native deadline, unloads source and releases queued display capacity');
     // A real narrow viewport must shrink the preview beside the rail, never
     // slide it over the trigger. Its media height must use that final width.
-    await page.mouse('mouseMoved',300,18,{buttons:0});
+    await hoverAt(page,300,18);
     await page.send('Emulation.setDeviceMetricsOverride',{width:180,height:861,deviceScaleFactor:1,mobile:false});
     await browse(names.top);await move(names.top);await shown(names.top);
     await page.poll(`document.querySelector('.fr-preview .media-box')?.classList.contains('ic-loaded')`);
@@ -231,7 +246,9 @@ const names = {
     console.log('ok narrow viewport shrinks right-side preview without overlap or stale preferred-width height',narrow);
     assert.deepEqual(errors,[]);console.log('PASS rail-preview (16 consumer contracts, no page errors)');
   }catch(error){
-    console.error('preview diagnostics',await page.evaluate(`({hover:matchMedia('(hover: hover)').matches,anyHover:matchMedia('(any-hover: hover)').matches,pointer:matchMedia('(pointer: fine)').matches,previews:[...document.querySelectorAll('.fr-preview')].map(el=>({text:el.textContent,class:el.className,html:el.outerHTML})),top:document.querySelector('.fr-top')?.textContent,ticks:[...document.querySelectorAll('.fr-tick')].slice(0,5).map(el=>({id:el.dataset.entryId,hover:el.matches(':hover')}))})`),errors);
+    await require('./failure-report.cjs').reportFailure(error, [async () => {
+    console.error('preview diagnostics',await page.evaluate(`({hover:matchMedia('(hover: hover)').matches,anyHover:matchMedia('(any-hover: hover)').matches,pointer:matchMedia('(pointer: fine)').matches,pointerEvents:window.__railPointers?.events,previews:[...document.querySelectorAll('.fr-preview')].map(el=>({text:el.textContent,class:el.className,html:el.outerHTML})),top:document.querySelector('.fr-top')?.textContent,ticks:[...document.querySelectorAll('.fr-tick')].slice(0,5).map(el=>({id:el.dataset.entryId,hover:el.matches(':hover')}))})`),errors);
+    }]);
     throw error;
-  }finally{for(const timer of timers)clearTimeout(timer);await page.close()}
+  }finally{await slowRequest.release();await page.close()}
 })().catch(error=>{console.error(error);process.exitCode=1});

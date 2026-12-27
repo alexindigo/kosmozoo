@@ -1,5 +1,6 @@
 // Semantic catalog over private model operations. No input/UI dependencies.
 import { copyText } from "../lib/clipboard.js";
+import { entryKind } from "./media-geometry.js";
 import { RESOURCE_ROOTS } from "/shared/parameters.mjs";
 const string = (v) => typeof v === "string" && v.length > 0;
 const text = (v) => typeof v === "string";
@@ -27,6 +28,15 @@ const judgmentIntent = (v) => {
     key === "notes" ? value == null || (typeof value === "object" && !Array.isArray(value) && Object.entries(value).every(([sign, text]) => ["pos", "neg"].includes(sign) && (text == null || typeof text === "string"))) : false) })(v);
 };
 
+export function judgmentIntentForKind(kind, intent) {
+  if (kind !== "archive") return intent;
+  if (intent.type === "toggle" && intent.field === "vote") return null;
+  if (intent.type !== "set" || !Object.hasOwn(intent.patch, "vote")) return intent;
+  const patch = { ...intent.patch };
+  delete patch.vote;
+  return Object.keys(patch).length ? { ...intent, patch } : null;
+}
+
 export function registerCoreCommands(handles, { ops, state, clipboard = copyText }) {
   const add = (id, fields, execute, description = id, files = false) =>
     handles.register({ id, description, validate: typeof fields === "function" ? fields : shape(fields), execute, files });
@@ -53,7 +63,7 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   add("workbench.hide", {}, () => ops.diff.hide());
   add("workbench.openEntry", { id: string }, ({ id }) => {
     const index = state.imageIdxById().get(id);
-    return index === undefined ? false : ops.diff.openFromFeed(index);
+    return index === undefined || entryKind(state.images[index]) === "archive" ? false : ops.diff.openFromFeed(index);
   });
   add("workbench.pickInput", { source: string, file: string, fromOutput: optional(bool), root: optional(oneOf(...RESOURCE_ROOTS)) },
     (a) => ops.diff.openInput(a.source, a.file, a.fromOutput, a.root ?? (a.fromOutput ? "output" : "input")));
@@ -73,15 +83,37 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   handles.register({ id: "judgment.apply", validate: (a) => shape({ ...identity, intent: judgmentIntent })(a) &&
     ["id", "ids", "target"].filter((key) => Object.hasOwn(a, key)).length === 1,
     execute(a) {
-      const snapshot = resolveIds(a);
-      if (a.id || a.target === "current") return snapshot.length ? ops.judgments.dispatch(snapshot[0], a.intent) : false;
-      return ops.judgments.dispatchMany(snapshot, a.intent).then((results) => {
-        if (a.target === "selected") {
-          const count = results.filter((result) => result.ok).length;
-          const patch = a.intent.patch ?? {};
-          const label = patch.vote ? patch.vote === "up" ? "up-voted" : "down-voted" : patch.bookmark ? "bookmarked" : "favorited";
-          if (count && patch.vote !== "down") ops.status.info(`${count} image${count > 1 ? "s" : ""} ${label}`);
-        }
+      const snapshot = resolveIds(a).flatMap(id => {
+        const intent = judgmentIntentForKind(entryKind(entry(id)), a.intent);
+        return intent ? [{ id, intent }] : [];
+      });
+      if (a.id || a.target === "current") {
+        const target = snapshot[0];
+        return target ? ops.judgments.dispatch(target.id, target.intent) : false;
+      }
+
+      // One writer batch for each effective intent, so only eligible entries
+      // enter the shared vote/Undo batch. Return results in target order.
+      const batches = new Map();
+      for (const [index, target] of snapshot.entries()) {
+        const unchanged = target.intent === a.intent;
+        if (!batches.has(unchanged)) batches.set(unchanged, { intent: target.intent, ids: [], positions: [] });
+        const batch = batches.get(unchanged);
+        batch.ids.push(target.id);
+        batch.positions.push(index);
+      }
+      const results = [];
+      return Promise.all([...batches.values()].map(async ({ intent, ids, positions }) => {
+        const settled = await ops.judgments.dispatchMany(ids, intent);
+        for (const [index, result] of settled.entries()) results[positions[index]] = result;
+        const count = settled.filter(result => result.ok).length;
+        const patch = intent.patch ?? {};
+        if (!count || patch.vote === "down") return null;
+        const label = patch.vote === "up" ? "up-voted" : patch.bookmark ? "bookmarked" : "favorited";
+        return `${count} image${count > 1 ? "s" : ""} ${label}`;
+      })).then(messages => {
+        const summary = messages.filter(Boolean).join("; ");
+        if (a.target === "selected" && summary) ops.status.info(summary);
         return results;
       });
     } });
@@ -143,6 +175,9 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
     const index = state.imageIdxById().get(id);
     if (index !== undefined) return ops.feed.reveal(index);
   });
+  add("feed.swapView", { mode: oneOf("feed", "grid") }, ({ mode }) => ops.feed.swapView(mode));
+  add("feed.resizeTiles", { size: number }, ({ size }) => ops.feed.resizeTiles(size));
+  add("feed.selectTile", { id: string }, ({ id }) => ops.feed.selectTile(id));
   add("feed.top", {}, () => ops.feed.scrollTop());
   add("workspace.select", { space: value => typeof value === "string" && (state.workspaceSpaces?.().some(space => space.id === value) ?? ["details", "anchors"].includes(value)) }, ({ space }) => ops.ui.setWorkspace(space));
   add("metadata.layout", { layout: oneOf("split", "rev", "stacked", "stacked-rev") }, ({ layout }) => ops.ui.setInfoLayout(layout));
@@ -152,6 +187,7 @@ export function registerCoreCommands(handles, { ops, state, clipboard = copyText
   add("prefetch.enabled", { value: bool }, ({ value }) => ops.menu.scraperToggle(value));
   add("prefetch.pause", {}, () => ops.menu.scraperPause());
   add("preference.downvoteHides", { value: bool }, ({ value }) => ops.judgments.setDownvoteHides(value));
+  add("preference.nextImage", { value: oneOf("older", "newer", "auto") }, ({ value }) => ops.menu.nextImage(value));
   add("preference.sourcePrefix", { value: bool }, ({ value }) => ops.menu.sourcePrefix(value));
   add("preference.deleteAssetsPlus", { value: bool }, ({ value }) => ops.menu.deleteAssetsPlus(value));
   add("preference.revealDown", {}, () => ops.judgments.toggleReveal());

@@ -12,17 +12,17 @@
 // the viewport is compensated by the feed itself (see below): the list does
 // not shift.
 
-import { onMount, onCleanup, createEffect, createMemo, createSignal } from "solid-js";
+import { batch, onMount, onCleanup, createEffect, createMemo, createSignal } from "solid-js";
 import { For, Show } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { useAppStore } from "../store/app-store.js";
 import { WINDOW_PAD } from "../store/image-window.js";
+import { makeFeedCompensation } from "../store/feed-compensation.js";
 import { cardHeight, feedOffsets, feedEntryAtOffset, gridGapPx, measureGeometry, invalidateGeometry, geometryMeasured } from "../store/sizes.js";
 import { Card } from "./Card.js";
 import { EntryActions } from "./EntryActions.js";
 import { TextField } from "./TextField.js";
 import { NoteActions } from "./NoteActions.js";
-import { FeedGlimmer } from "./FeedGlimmer.js";
 
 export function Grid() {
   const store = useAppStore();
@@ -32,10 +32,12 @@ export function Grid() {
   let probe;
   const scrollEl = () => col;
   const [viewportSize, setViewportSize] = createSignal({ width: 0, height: 0 });
-  const measureViewport = () => {
+  const measureViewport = () => batch(() => {
     const width = col?.clientWidth ?? 0, height = col?.clientHeight ?? 0;
+    invalidateGeometry();
+    measureGeometry(probe, width);
     setViewportSize((previous) => previous.width === width && previous.height === height ? previous : { width, height });
-  };
+  });
 
   // The feed-owned above-fold rule: an entry above the viewport whose size
   // lands INSERTS a card above the fold and would shift the visible content.
@@ -70,16 +72,27 @@ export function Grid() {
   let prevList = null;
   let prevMerge = -1;
   let previous = null;
-  let pendingCompensation = 0;
+  const pendingCompensation = makeFeedCompensation({
+    writes: store.state.feedAbsoluteWrites,
+    scrollTop: () => col?.scrollTop ?? 0,
+    rebase: top => { if (virtualizer && virtualizer.scrollOffset != null) virtualizer.scrollOffset = top; },
+  });
   const layout = createMemo(() => {
-    const entries = store.state.entriesWithKnownSize().map((i) => store.state.images[i]);
+    const { width, height } = viewportSize();
+    if (!width || !height || !geometryMeasured()) return null;
+    const gap = gridGapPx();
+    const rows = store.state.entriesWithKnownSize().map(i => ({
+      id: store.state.images[i].id,
+      size: cardHeight(store.state.cardSize(i), width) + gap,
+    }));
     return {
-      order: entries.map((entry) => entry.id),
-      offsets: feedOffsets(entries,
-        (entry) => cardHeight(store.state.cardSize(store.state.imageIdxById().get(entry.id)), col?.clientWidth ?? 800) + gridGapPx()),
+      order: rows.map(row => row.id),
+      rows,
+      offsets: feedOffsets(rows, row => row.size),
     };
   });
   const feed = createMemo(() => {
+    const top = pendingCompensation.top();
     const v = store.state.view();
     const list = store.state.entriesWithKnownSize();
     const merge = store.state.feedMergeNonce();
@@ -89,15 +102,13 @@ export function Grid() {
     // shift. A filter/vote/host switch recomputes the view WITHOUT the
     // nonce — those shifts belong to the user.
     const landing = (prevView === v && prevList && prevList !== list) || merge !== prevMerge;
-    if (landing && previous && col) {
+    if (landing && previous && next && col) {
       // the actual position includes a compensation not yet written to the DOM
-      const top = col.scrollTop + pendingCompensation;
       const anchorId = feedEntryAtOffset(previous.order, previous.offsets, top);
       if (anchorId != null && next.offsets.has(anchorId)) {
         const delta = next.offsets.get(anchorId) - previous.offsets.get(anchorId);
         if (delta !== 0) {
-          pendingCompensation += delta;
-          if (virtualizer && virtualizer.scrollOffset != null) virtualizer.scrollOffset = Math.max(0, top + delta);
+          pendingCompensation.add(delta);
         }
       }
     }
@@ -111,34 +122,27 @@ export function Grid() {
   // the virtualizer's item list is `feed`, the size-known view (above) —
   // count, keys and estimates ALL map through that ONE list, keyed by entry
   // id: a string, so identity is stable by construction.
-  // A new ordered identity snapshot invalidates the virtualizer's geometry
-  // even when count is unchanged (reorder/replacement is not a count change).
+  // Do not estimate a single card before measuring this mount. Each new
+  // layout invalidates the virtualizer's cache through its key accessor,
+  // even when count is unchanged (resize, reorder, or replacement).
   const itemKey = createMemo(() => {
-    const ids = feed().order;
-    return (i) => ids[i] ?? i;
+    const ids = feed()?.order;
+    return (i) => ids?.[i] ?? i;
   });
 
   virtualizer = createVirtualizer({
-    get count() { return feed().order.length; },
+    get count() { return feed()?.order.length ?? 0; },
     getScrollElement: scrollEl,
     get getItemKey() { return itemKey(); },
-    estimateSize: (i) => {
-      const w = col?.clientWidth ?? 800;
-      // exact for every mounted row: the card's own height PLUS the inter-
-      // card margin — the DOM lays out both, so the item size counts both.
-      // A 16:9 estimate only for an entry the live count getter has not yet
-      // caught up with (a race, never a state)
-      const s = store.state.cardSize(store.state.entriesWithKnownSize()[i]);
-      return (s ? cardHeight(s, w) : cardHeight({ w: 16, h: 9 }, w)) + gridGapPx();
-    },
+    estimateSize: (i) => feed().rows[i].size,
     overscan: WINDOW_PAD,
   });
 
   onMount(() => {
-    measureGeometry(probe, col?.clientWidth ?? 0);
-    measureViewport();
-    const unregister = store.actions.feed.register({ virtualizer, scrollEl: col,
-      viewport: () => ({ ...viewportSize(), ready: geometryMeasured(), items: virtualizer.getVirtualItems() }) });
+    // Register the not-ready view first. Publishing the measured layout
+    // below re-renders the virtual spacers before the Store's landing effect.
+    const unregister = store.actions.feed.register({ virtualizer, scrollEl: col, pendingCompensation: pendingCompensation.snapshot,
+      viewport: () => ({ ...viewportSize(), ready: layout() !== null, items: virtualizer.getVirtualItems() }) });
     onCleanup(unregister);
     // scrolling is render + rail tracking only; the model (current selection,
     // snap tidy) moves at settle — the store owns the debounce. The handler
@@ -161,24 +165,18 @@ export function Grid() {
     // the probe card makes the rendered geometry measurable on mount (no
     // waiting for a live card); a column-size change re-measures and re-runs
     // the estimates
-    const ro = new ResizeObserver(() => {
-      invalidateGeometry();
-      measureGeometry(probe, col?.clientWidth ?? 0);
-      virtualizer.measure();
-      measureViewport();
-    });
+    const ro = new ResizeObserver(measureViewport);
     if (col) ro.observe(col);
     onCleanup(() => ro.disconnect());
+    measureViewport();
   });
 
   // The compensation already re-based the virtualizer's window; the scroll
   // container follows once the render has laid out the new spacers.
   createEffect(() => {
     feed();
-    if (!pendingCompensation) return;
-    const delta = pendingCompensation;
-    pendingCompensation = 0;
-    store.actions.feed.compensate(delta);
+    const { delta, count } = pendingCompensation.take();
+    if (delta) store.actions.feed.compensate(delta, count);
   });
 
   const items = () => virtualizer.getVirtualItems();
@@ -197,7 +195,6 @@ export function Grid() {
   const pending = () => store.state.pendingSizeCount();
 
   return (
-    <div class="feed-viewport">
     <section
       id="candidatesCol"
       ref={(el) => { col = el; }}
@@ -259,10 +256,6 @@ export function Grid() {
         </div>
       </div>
     </section>
-    <Show when={store.state.host() && store.state.inventory.loading && store.state.inventory.revision === null}>
-      <FeedGlimmer />
-    </Show>
-    </div>
   );
 }
 

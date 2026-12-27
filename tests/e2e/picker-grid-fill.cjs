@@ -11,12 +11,12 @@ const geometry = `(()=>{
   const rows=[...popup.querySelectorAll('.vz-input-row')].sort((a,b)=>a.getBoundingClientRect().top-b.getBoundingClientRect().top);
   const row=rows[0],tiles=[...row.querySelectorAll('.vz-input-tile')].map(t=>t.getBoundingClientRect());
   const r=row.getBoundingClientRect(),gap=parseFloat(getComputedStyle(row).columnGap),foot=popup.querySelector('.vz-input-summary');
-  const widths=tiles.map(t=>t.width),heights=tiles.map(t=>t.height),style=getComputedStyle(popup);
-  const chrome=['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth'].reduce((sum,k)=>sum+parseFloat(style[k]),0);
+  const widths=tiles.map(t=>t.width),heights=tiles.map(t=>t.height);
+  const panel=popup.getBoundingClientRect(),footer=foot.getBoundingClientRect();
   return {popup:popup.getBoundingClientRect().width,columns:tiles.length,widths,heights,gap,
     remainder:r.right-tiles.at(-1).right,overflow:list.scrollWidth-list.clientWidth,
     rowStep:rows[1].getBoundingClientRect().top-r.top,
-    footerFloor:Math.min(foot.scrollWidth+chrome,innerWidth-8)};
+    footerFits:footer.left>=panel.left&&footer.right<=panel.right&&foot.scrollWidth<=foot.clientWidth+1};
 })()`;
 (async()=>{
   assert(ENGINE&&FAKE&&E);
@@ -41,7 +41,7 @@ const geometry = `(()=>{
       assert(data.widths.every((w,i)=>Math.abs(w-data.heights[i])<1),`${label}: square tiles`);
       assert(Math.abs(data.rowStep-data.heights[0]-data.gap)<1,`${label}: virtual row follows tile height`);
       assert(data.overflow<=1,`${label}: no horizontal grid overflow`);
-      assert(data.popup+1>=data.footerFloor,`${label}: intrinsic footer floor retained`);
+      assert(data.footerFits,`${label}: allocated footer fits the picker`);
     };
     for(const width of [1400,380,270,210,1400]){
       await page.send('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
@@ -62,6 +62,6 @@ const geometry = `(()=>{
       if(clip.width>0&&clip.height>0)fs.writeFileSync(E+'/review-'+name+'.png',Buffer.from((await page.send('Page.captureScreenshot',{format:'png',clip})).data,'base64'));
     }
     assert.deepEqual(errors,[]);
-    console.log('PASS picker width-filling tracks, square tiles, virtual rows, footer floor and no overflow',JSON.stringify(results));
+    console.log('PASS picker width-filling tracks, square tiles, virtual rows, contained footer and no overflow',JSON.stringify(results));
   } finally {fs.writeFileSync(E+'/picker-grid-geometry.json',JSON.stringify(results,null,2));await page.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

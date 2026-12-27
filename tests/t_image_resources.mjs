@@ -4,6 +4,23 @@ import { makeImageMeasurements, useImageDisplay, nativeResourceDeadline, ERROR_R
 import { createRoot, createSignal } from "solid-js";
 
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+Deno.test("archive resources: never read the bytes URL or start a native probe", () => {
+  const probed = [], started = [], resolved = [];
+  const original = globalThis.Image;
+  globalThis.Image = class { constructor() { probed.push(this); } };
+  const acquisition = makeAcquisition({ fallbackPriority: "foreground" });
+  const measurements = makeImageMeasurements({ acquisition, kindOf: () => "archive",
+    srcFor: id => { resolved.push(id); return `/bytes/${id}`; } });
+  try {
+    measurements.request("icons.zip", { onStart: request => started.push(request) });
+    assertEquals([resolved, probed, started], [[], [], []]);
+  } finally {
+    measurements.dispose();
+    acquisition.dispose();
+    if (original === undefined) delete globalThis.Image; else globalThis.Image = original;
+  }
+});
+
 Deno.test("native resource deadline: bounded once, with settlement and retirement fencing late callbacks", () => {
   const originalTimeout = globalThis.setTimeout, originalClear = globalThis.clearTimeout;
   const callbacks = [], cleared = []; let expiries = 0;

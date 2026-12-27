@@ -25,20 +25,25 @@ import { encodeHistoryRecipe } from "../src/features/variations/history-codec.mj
 import { makePexelsBrowse } from "../client-solid/features/variations/pexels-browse.js";
 import { problemEnvelope, problemRoutes } from "../src/features/variations/problem-transport.mjs";
 import { variationCommands } from "../client-solid/features/variations/commands.js";
+import { clearErrorsBrowserCases } from "./helpers/browser-fixtures.mjs";
 
 for (const test of problemCases) Deno.test(`catalogue row ${test.row}: exact ${test.location} problem contract`, () => {
   const problem = variationProblem(test.code, test.context);
   assertEquals(problem.message, test.message);
-  assert(problem.action.length > 0);
+  if (test.code === "history-cleanup") {
+    assertEquals(problem.action, "");
+    assertEquals(problemFrom(problem), problem, "no instruction does not erase the structured warning");
+  } else assert(problem.action.length > 0);
   const projected = problemPresentation([problem]);
-  assertEquals(projected.text, test.message + " " + problem.action);
+  assertEquals(projected.text, [test.message, problem.action].filter(Boolean).join(" "));
   assertEquals(projected.fields.get("n.steps")[0], problem);
   assertEquals(projected.targets.get(0)[0], problem);
 });
-Deno.test("phase 1 browser input contains all 38 exact row/location contracts", async () => {
+Deno.test("phase 1 browser input contains all 38 exact row/location contracts", () => {
   assertEquals(problemCases.length, 38);
-  await Deno.mkdir("runtime", { recursive: true });
-  await Deno.writeTextFile("runtime/clear-errors-cases.json", JSON.stringify([...problemCases, ...plannerProblemCases, ...destinationProblemCases, ...namingProblemCases, ...dispatchProblemCases, ...acquisitionProblemCases, ...historyProblemCases, ...pexelsProblemCases].map(test => ({ ...test, problem: variationProblem(test.code, test.context) }))));
+  const cases = [...problemCases, ...plannerProblemCases, ...destinationProblemCases, ...namingProblemCases,
+    ...dispatchProblemCases, ...acquisitionProblemCases, ...historyProblemCases, ...pexelsProblemCases];
+  assertEquals(clearErrorsBrowserCases(), cases.map(test => ({ ...test, problem: variationProblem(test.code, test.context) })));
 });
 
 Deno.test("silent rows 109,252,256: rejected public intents report without mutating recipe or targets", async () => {
@@ -83,12 +88,14 @@ Deno.test("silent row 185: folder traversal returns exact skipped symlink/unsupp
 
 Deno.test("silent rows 114,177: finish refresh failure reaches Run; disposed cleanup remains observable and retryable", async () => {
   const notices = [], client = makeHistoryClient({ api: { historyFinish: async () => ({ effects: { confirmed: 2 } }), historyList: () => { throw new Error("HTTP 503"); },
-    historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }), historyRelease: async () => { throw new Error("HTTP 503"); } }, notifyProblem: problem => notices.push(problem) });
+    historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }), historyRelease: async () => { throw new Error("HTTP 503"); } },
+    notifyProblem: problem => notices.push(problem), notifyCleanup: problem => notices.push(problem) });
   const finished = await client.finish("saved-a", null);
   assertEquals(finished.refreshProblem.code, "history-refresh");
   await client.open("saved-a"); await client.dispose();
-  assertEquals(client.state().pendingCleanup, 1); assertEquals(client.state().problems.at(-1).code, "history-cleanup");
-  assert(notices.length > 0); await client.activate(); assertEquals(client.state().pendingCleanup, 1);
+  assertEquals(client.state().cleanupProblem?.code, "history-cleanup");
+  await client.activate(); assertEquals(client.state().cleanupProblem?.code, "history-cleanup");
+  assertEquals(notices, [], "retired UI does not receive warnings from disposal retries");
 });
 
 Deno.test("silent row 112: progress retains last sample in explicit failure feedback without replay", async () => {
@@ -105,9 +112,9 @@ Deno.test("silent row 177: explicit cleanup recovery publishes removal of the no
   const owner = makeHistoryClient({ api: { historyOpen: async () => ({ id: "saved-a", leaseId: "lease-a" }),
     historyRelease: async () => { if (failed) throw new Error("offline"); } }, changed: () => changes++ });
   const record = await owner.open("saved-a"); await owner.release(record).catch(() => {});
-  assertEquals(owner.state().pendingCleanup, 1); assert(owner.state().error.includes("offline"));
+  assertEquals(problemText(owner.state().cleanupProblem), "Cleanup couldn't be confirmed. Kosmozoo will retry automatically. Your jobs are unaffected.");
   const before = changes; failed = false; await owner.retryCleanup();
-  assert(changes > before); assertEquals(owner.state().pendingCleanup, 0);
+  assert(changes > before); assertEquals(owner.state().cleanupProblem, null);
   assertEquals(owner.state().error, ""); assertEquals(owner.state().problems, []); await owner.dispose();
 });
 
@@ -131,6 +138,28 @@ Deno.test("silent rows 179,249,263: failed timing, retired photo choice and reti
   assertEquals(rig.editor.rows("images")["image.image"].items.at(-1).url, "http://photos");
   const running = rig.editor.run(); await entered; rig.editor.dispose(); release({}); await running;
   assertEquals(notices.at(-1).code, "run-retired");
+});
+
+Deno.test("Closing before History finishes publishes durable sent count and refusal without publishing an editor result", async () => {
+  let finish, entered, id;
+  const finishing = new Promise(resolve => { finish = resolve; });
+  const began = new Promise(resolve => { entered = resolve; });
+  const notices = [], problem = variationProblem("enqueue-rejected", { target: { name: "long-filename.png" },
+    detail: "Controlled refusal", destination: "fake", numbers: { index: 1, total: 1, status: 400 } });
+  const rig = editorRig({ history: {
+    capture: async ticket => { id = ticket.runId; return { admittedTotal: 1 }; },
+    stream: async () => [{ problem }],
+    finish: () => { entered(); return finishing; },
+    notice: (runId, problem) => notices.push({ runId, problem }),
+  } });
+  const run = rig.editor.run(); await began;
+  rig.editor.dispose();
+  const effects = { sent: 1, confirmed: 0, partial: 0, unknown: 0, unsent: 0 };
+  finish({ outcome: "rejected", submitted: 0, total: 1, effects, problems: [problem], leftovers: [{ index: 0, problem }] });
+  assertEquals((await run).status, "stale");
+  assertEquals(rig.editor.result(), null);
+  assertEquals(notices.map(({ runId, problem }) => [runId, problem.code, problem.message]),
+    [[id, "run-settled", "Run rejected: 1 of 1 jobs sent. Controlled refusal"]]);
 });
 
 Deno.test("problem contract retains identities, phase, numbers, effects and recovery across catches", () => {

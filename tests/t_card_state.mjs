@@ -50,3 +50,44 @@ Deno.test("rail presentation: only untreated non-current fallback becomes foregr
     }
   }
 });
+
+Deno.test("rail presentation: archives keep their notch and show the active treatment", () => {
+  const cases = [
+    [{}, "archive", "var(--foreground-bright)"],
+    [{ favorite: true }, "favorite", "var(--attention)"],
+    [{ bookmark: true }, "bookmark", "var(--primary)"],
+    [{ favorite: true, bookmark: true }, "favorite", "var(--attention)"],
+  ];
+  for (const current of [false, true]) {
+    for (const unseen of [false, true]) {
+      for (const [feedback, treatment, color] of cases) {
+        const state = cardState(feedback, current, { surface: "rail", unseen, kind: "archive" });
+        assertEquals(state.treatment, treatment);
+        assertEquals(state.archive, true);
+        assertEquals(state.style["--card-color"], color);
+        assertEquals(state.current, current);
+        assertEquals(state.unseen, unseen);
+        assertEquals(state.active, cardState(feedback).active);
+      }
+    }
+  }
+});
+
+Deno.test("card state: archive kind does not change card presentation", () => {
+  for (const judgment of [{}, { bookmark: true }]) {
+    for (const current of [false, true]) {
+      const state = cardState(judgment, current, { surface: "card", unseen: true, kind: "archive" });
+      assertEquals(state.archive, false);
+      assertEquals(state, cardState(judgment, current));
+    }
+  }
+});
+
+Deno.test("rail presentation: other media kinds keep the ordinary tick treatment", () => {
+  const judgment = { vote: "up" };
+  for (const kind of ["image", "video", "audio"]) {
+    const state = cardState(judgment, false, { surface: "rail", unseen: true, kind });
+    assertEquals(state.archive, false);
+    assertEquals(state, cardState(judgment, false, { surface: "rail", unseen: true }));
+  }
+});
