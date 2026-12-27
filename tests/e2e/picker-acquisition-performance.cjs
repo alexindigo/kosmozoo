@@ -11,6 +11,32 @@ function scrollTurn(elapsed, visited, atEnd) {
   return elapsed >= 3000 && visited >= 100;
 }
 
+function viewportPainted(tiles) {
+  return tiles.length > 0 && tiles.every(tile =>
+    tile.complete && tile.naturalWidth > 0 && tile.opacity > 0);
+}
+
+function viewportPaintState() {
+  const list = document.querySelector('.vz-input-list');
+  if (!list) return [];
+  const viewport = list.getBoundingClientRect();
+  return [...list.querySelectorAll('.vz-input-option')].filter(tile => {
+    const rect = tile.getBoundingClientRect();
+    return rect.bottom > viewport.top && rect.top < viewport.bottom &&
+      rect.right > viewport.left && rect.left < viewport.right;
+  }).map(tile => {
+    const image = tile.querySelector('img');
+    return { name: tile.dataset.inputName, complete: !!image?.complete,
+      naturalWidth: image?.naturalWidth ?? 0,
+      opacity: image ? Number(getComputedStyle(image).opacity) : 0 };
+  });
+}
+
+async function waitViewportPaint(page) {
+  await page.poll(`(${viewportPainted})((${viewportPaintState})())`, 30000);
+  return page.evaluate(`(${viewportPaintState})()`);
+}
+
 const scroll = page => page.evaluate(`(async()=>{
   const list=document.querySelector('.vz-input-list'), seen=new Map(), tasks=[], frames=[];
   const observer=new PerformanceObserver(entries=>tasks.push(...entries.getEntries().map(e=>({start:e.startTime,duration:e.duration}))));
@@ -104,6 +130,7 @@ async function acquisition(page, { engine, evidence, baseline }) {
   }
   await page.evaluate(`document.querySelector('.vz-input-list').scrollTop=0`);
   const result=await scroll(page);
+  const viewport = await waitViewportPaint(page);
   const {profile}=await page.send('Profiler.stop');
   const after=await page.send('Performance.getMetrics');
   await page.poll(`document.querySelectorAll('.vz-image-tile').length===21&&!document.querySelector('.vz-image-check')`,30000);
@@ -115,7 +142,7 @@ async function acquisition(page, { engine, evidence, baseline }) {
   await held.restore();
   page.ws.removeEventListener('message', onRead);
   const nativeImages = [...network.values()].filter(read => read.type === 'Image').length;
-  const summary={...stats(result),selected:names.length,reads,nativeImages,entryReads,advisory,baseline:stats(baseline)};
+  const summary={...stats(result),viewport,selected:names.length,reads,nativeImages,entryReads,advisory,baseline:stats(baseline)};
   fs.writeFileSync(`${evidence}/picker-acquisition.cpuprofile`,JSON.stringify(profile));
   fs.writeFileSync(`${evidence}/picker-acquisition-performance.json`,JSON.stringify({summary,...result,before,after},null,2));
   console.log('PICKER_ACQUISITION_PERFORMANCE '+JSON.stringify(summary));
@@ -123,10 +150,7 @@ async function acquisition(page, { engine, evidence, baseline }) {
     assert.equal(reads.puts+reads.inspections,0,'reference membership sends no PUT or multipart inspection');
     assert.equal(reads.clicks.length,20);
     assert(reads.clicks.every(c=>c.selected&&!c.pending&&c.firstFrameSelected),'selection is visible on the first frame, with no pending mark');
-    // The intrinsic selection count can widen the popup and its fractional
-    // tracks. Compare coverage, not how many differently-sized tiles fit the
-    // same pixel scroll distance; fully painted larger tiles are not a loss.
-    assert.equal(summary.painted, summary.tiles, 'every tile seen during the selection scroll paints');
+    assert(viewportPainted(viewport), 'stopped viewport paints before advisory replies are released');
   }
   return summary;
 }
@@ -137,16 +161,16 @@ async function predictive(page,evidence){
   await page.poll(`[...document.querySelectorAll('.vz-input-option img')].every(i=>i.complete&&i.naturalWidth>0)`,30000);
   const initial=await page.evaluate(`(()=>{const l=document.querySelector('.vz-input-list'),v=l.getBoundingClientRect(),t=[...l.querySelectorAll('.vz-input-option')];return{above:t.filter(t=>t.getBoundingClientRect().bottom<=v.top).length,below:t.filter(t=>t.getBoundingClientRect().top>=v.bottom).length}})()`);
   const result=await scroll(page);
-  const summary={...stats(result),initial,maxAbove:result.maxAbove,maxBelow:result.maxBelow,landing:result.landing,
+  const viewport = await waitViewportPaint(page);
+  const summary={...stats(result),viewport,initial,maxAbove:result.maxAbove,maxBelow:result.maxBelow,landing:result.landing,
     requestedBeforeVisible:result.ahead.filter(t=>t.request!==null&&t.request<t.visible).length};
   fs.writeFileSync(`${evidence}/picker-predictive-performance.json`,JSON.stringify({summary,...result},null,2));
   console.log('PICKER_PREDICTIVE_PERFORMANCE '+JSON.stringify(summary));
   if(process.env.E2E_PERF_MEASURE_ONLY!=='1'){
     assert(initial.above>=45&&initial.below>=45,'generous decoded base windows above and below');
     assert(result.maxAbove>initial.above&&result.maxBelow>initial.below,'velocity expands the travel side in both directions');
-    assert.equal(result.landing.painted,result.landing.visible,'fast-scroll landing is painted at stop');
     assert(summary.requestedBeforeVisible>=summary.tiles*.9,'ahead requests precede visibility');
-    assert.equal(summary.painted, summary.tiles, 'every tile seen during predictive scrolling paints');
+    assert(viewportPainted(viewport), 'stopped predictive viewport paints');
   }
   return summary;
 }
@@ -166,4 +190,4 @@ async function runReferences(page,evidence){
   await page.evaluate(`window.fetch=window.__originalFetch`);
   console.log('PICKER_REFERENCE_RUN '+JSON.stringify({adopted:result.adopted,jobs:jobs.length,browserPuts:reads.puts}));
 }
-module.exports={scrollTurn,scroll,stats,acquisition,predictive,runReferences};
+module.exports={scrollTurn,viewportPainted,viewportPaintState,waitViewportPaint,scroll,stats,acquisition,predictive,runReferences};

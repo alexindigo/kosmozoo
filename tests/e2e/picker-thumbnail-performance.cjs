@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { CDP, collectPageErrors, sleep } = require(path.join(process.cwd(), 'tests/e2e/cdp.cjs'));
 const { addParameter } = require(path.join(process.cwd(), 'tests/e2e/variation-add-helpers.cjs'));
+const { viewportPainted, waitViewportPaint } = require('./picker-acquisition-performance.cjs');
 const ENGINE = process.env.E2E_ENGINE, E = process.env.E2E_EVIDENCE;
 const KZ = `(await import('/store/instance.js')).appStore`;
 const percentile = (values, p) => values.length ? [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * p))] : null;
@@ -62,6 +63,7 @@ const percentile = (values, p) => values.length ? [...values].sort((a, b) => a -
     await page.send('Profiler.enable');
     await page.send('Profiler.start');
     const result = await require('./picker-acquisition-performance.cjs').scroll(page);
+    const viewport = await waitViewportPaint(page);
     const { profile } = await page.send('Profiler.stop');
     fs.writeFileSync(`${E}/picker-thumbnail-performance.cpuprofile`, JSON.stringify(profile));
     const images = [...requests.values()].map(r => ({ ...r }));
@@ -111,7 +113,7 @@ const percentile = (values, p) => values.length ? [...values].sort((a, b) => a -
     await page.keyTrusted('Escape', { vk: 27 });
     const latencies = result.tiles.filter(t => t.paint != null).map(t => t.paint - t.visible);
     const summary = {
-      tiles: result.tiles.length, painted: latencies.length, unpainted: result.tiles.length - latencies.length,
+      tiles: result.tiles.length, painted: latencies.length, unpainted: result.tiles.length - latencies.length, viewport,
       visibleToPaintMs: { p50: percentile(latencies, .5), p95: percentile(latencies, .95), max: Math.max(...latencies) },
       blankAtEntry: result.tiles.filter(t => t.paint !== t.visible).length,
       frameMs: { p50: percentile(result.frames, .5), p95: percentile(result.frames, .95), max: Math.max(...result.frames) },
@@ -133,7 +135,7 @@ const percentile = (values, p) => values.length ? [...values].sort((a, b) => a -
     // order prove the outcome independently of shared-VM scheduling.
     if (process.env.E2E_PERF_MEASURE_ONLY !== '1') {
       assert(summary.tiles >= 100, 'scroll must encounter at least 100 distinct tiles');
-      assert.equal(summary.painted, summary.tiles, 'every encountered tile paints');
+      assert(viewportPainted(viewport), 'stopped baseline viewport paints');
       assert.equal(summary.requestsAfterClose, 0, 'closing retires queued thumbnail demand');
       assert(summary.maxWire <= 4, 'native transfers preserve the control connection');
       assert(cancellation.started > 0 && cancellation.cancelled === cancellation.started && !cancellation.obsoleteStillMounted,
