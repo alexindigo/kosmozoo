@@ -12,7 +12,14 @@ async function run(page){
   const frame=()=>page.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
   const record=async(name,result)=>{records.push({name,...result});fs.writeFileSync(path.join(out,'native.json'),JSON.stringify({run,records},null,2));console.log('ok '+name);};
   const shot=async name=>{const image=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,'shots',name+'.png'),Buffer.from(image.data,'base64'));};
-  const navigate=async name=>{assert.equal(await invoke('entry.navigate',{source:'another',file:name}),true);await page.poll(`document.querySelector('.card[data-name="${name}"] .media-box')?.classList.contains('ic-loaded')`,30000);await frame();};
+  const navigate=async name=>{
+    assert.equal(await invoke('entry.navigate',{source:'another',file:name}),true);
+    await page.poll(`document.querySelector('.card[data-name="${name}"] .media-box')?.classList.contains('ic-loaded')`,30000);
+    // Decoded media and two frames can precede landing reconciliation and its
+    // settle tidy. The no-scroll assertion needs an actually stopped reference.
+    await page.poll(`(async()=>{const s=${KZ},v=s.state.feedVirtualizer(),col=document.querySelector('#candidatesCol');return s.state.feedActivity()==='settled'&&!v.scrollState&&s.state.feedScrollTop()===col.scrollTop})()`,20000);
+    await frame();
+  };
   const anchor=async()=>{await page.evaluate(`(async()=>{const s=${KZ};s.actions.ui.setFilter('');s.actions.folders.select('');const i=s.state.images.findIndex(e=>e.filename==='bulk-00035.png');s.actions.current.set('another','bulk-00035.png');s.actions.feed.restoreToIndex(i);})()`);await frame();};
   await page.send('Emulation.setDeviceMetricsOverride',{width:1400,height:900,deviceScaleFactor:1,mobile:false});await page.goto(ENGINE+'/#another');
   await page.poll(`(async()=>${KZ}.state.sourceDelivery()==='ready'&&!${KZ}.state.inventory.loading)()`,20000);await anchor();
