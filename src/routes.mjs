@@ -163,7 +163,8 @@ export function makeRouter(ctx) {
   function entryMetadataShape(id, name, record, generationTimeMs) {
     const { hash, outputRevision, meta, width, height } = entryShape(name, record);
     const extracted = ctx.ingest.metadataFresh(id, name);
-    return { name, hash, outputRevision, extracted, meta: extracted ? meta : null, width, height, generationTimeMs };
+    // Failed re-extraction does not erase the entry's last stored fields.
+    return { name, hash, outputRevision, extracted, meta, width, height, generationTimeMs };
   }
 
   // --- collections -----------------------------------------------------------

@@ -2,7 +2,16 @@ import { assert, assertEquals } from "jsr:@std/assert";
 import { createRoot, createMemo, createEffect, batch } from "solid-js";
 import { createStore } from "solid-js/store";
 import { makeAcquisition } from "../client-solid/store/acquisition.js";
-import { makeMetadata } from "../client-solid/store/metadata.js";
+import { makeMetadata, sameMetadata } from "../client-solid/store/metadata.js";
+
+Deno.test("metadata equality: JSON content, not key order or reactive bookkeeping", () => {
+  const [store] = createStore({ graph: { a: [1, null, { value: true }], b: "text" } });
+  assertEquals(sameMetadata(store.graph, { b: "text", a: [1, null, { value: true }] }), true);
+  for (const graph of [null, {}, { a: [2, null, { value: true }], b: "text" },
+    { a: [1, null], b: "text" }, { a: { 0: 1, 1: null, 2: { value: true } }, b: "text" }]) {
+    assertEquals(sameMetadata(store.graph, graph), false);
+  }
+});
 
 const flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); };
 const deferred = () => { let resolve; const promise = new Promise(yes => resolve = yes); return { promise, resolve }; };

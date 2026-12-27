@@ -4,7 +4,7 @@ import { EXTRACTOR_VERSION } from "../src/extractor.mjs";
 import { mkStateRig } from "./helpers/rig.mjs";
 
 for (const mode of ["failed", "unavailable", "fresh", "refresh-during-timing"]) {
-  Deno.test(`entry metadata: ${mode} reports only current extraction`, async () => {
+  Deno.test(`entry metadata: ${mode} reports freshness independently of stored metadata`, async () => {
     const rig = await mkStateRig("entry-fresh", { hosts: { local: "fake:8188" } });
     try {
       await rig.store.ingestFile("local", "a.png", "aa".repeat(32), 10);
@@ -26,7 +26,7 @@ for (const mode of ["failed", "unavailable", "fresh", "refresh-during-timing"]) 
       assertEquals(response.status, 200);
       const record = await response.json(), fresh = mode === "fresh" || mode === "refresh-during-timing";
       assertEquals(record.extracted, fresh);
-      assertEquals(record.meta, fresh ? { seed: 2 } : null);
+      assertEquals(record.meta, fresh ? { seed: 2 } : { seed: 1 });
       assertEquals(calls, 1);
       assertEquals(record.hash, "aa".repeat(32));
     } finally { await rig.close(); }

@@ -47,7 +47,7 @@ import { entryKind } from "./media-geometry.js";
 import { makeMediaPlayers } from "./media-players.js";
 import { mediaKind } from "/shared/backings/mime.mjs";
 import { makeAcquisition } from "./acquisition.js";
-import { makeMetadata } from "./metadata.js";
+import { makeMetadata, sameMetadata } from "./metadata.js";
 import { snapTidy, SNAP_QUIET_MS } from "./scroll-snap.js";
 import { makeJudgments } from "./judgments.js";
 import { cardState } from "./card-state.js";
@@ -938,7 +938,11 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       if (snapshot.get(name) !== `${image.outputRevision}:${image.hash ?? ""}` ||
           outputRevision != null && outputRevision !== image.outputRevision) return false;
       let graphChanged = false;
-      if (meta && !image.meta) { setSt("images", idx, { meta, hasMeta: true, extracted: true }); graphChanged = true; }
+      // The first graph may be from an older extractor; later records replace it.
+      if (meta) {
+        graphChanged = !sameMetadata(image.meta, meta);
+        setSt("images", idx, { ...(graphChanged && { meta }), hasMeta: true, extracted: true });
+      }
       if (dims?.width && dims?.height && !(image.width && image.height)) {
         setSt("images", idx, { width: dims.width, height: dims.height });
       }
@@ -953,7 +957,7 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       if (record.outputRevision != null && record.outputRevision !== image.outputRevision) return false;
       if ((image.hash ?? "") !== identity || image.hash && record.hash && record.hash !== image.hash) return false;
       const patch = {};
-      if (refresh || !image.meta) {
+      if (record.meta || refresh || !image.meta) {
         if (record.meta || refresh) patch.meta = record.meta ?? null;
         patch.hasMeta = !!record.meta;
       }

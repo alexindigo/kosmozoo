@@ -3,6 +3,16 @@
 // Shown identities (the entries a consumer displays) additionally own a
 // direct, bounded record read: it never waits on the collection's snapshot,
 // deltas, publication or cursor, and retries while its identity is shown.
+// Compare accepted metadata values, ignoring reactive-store bookkeeping.
+export function sameMetadata(left, right) {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" ||
+      Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && sameMetadata(left[key], right[key]));
+}
+
 export function makeMetadata({ acquisition, owns, want, meta, nodes, status, entry,
   setPending, setNodes, setStatus, setVersion = () => {}, apply, adopt, batch, capture = () => null,
   priorityFor = item => item.priority, now = () => performance.now(),

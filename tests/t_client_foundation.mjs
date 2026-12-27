@@ -805,7 +805,7 @@ const deferredSourceRead = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
-async function withSourceStore(run, { initialUnknown = false } = {}) {
+async function withSourceStore(run, { initialUnknown = false, entryMeta } = {}) {
   const { api } = await import("../client/js/api.mjs");
   const saved = { ...api }, location = globalThis.location, history = globalThis.history;
   globalThis.location = { hash: "", pathname: "/" };
@@ -840,6 +840,7 @@ async function withSourceStore(run, { initialUnknown = false } = {}) {
   api.settings = async () => ({});
   api.setSettings = async () => ({});
   api.prefetch = async () => ({ pending: {} });
+  if (entryMeta) api.entryMeta = entryMeta;
   const store = makeAppStore({ subscribeSources: stream.subscribe });
   try {
     await store.actions.boot();
@@ -852,6 +853,48 @@ async function withSourceStore(run, { initialUnknown = false } = {}) {
     if (history === undefined) delete globalThis.history; else globalThis.history = history;
   }
 }
+
+for (const recovery of ["entry", "delta"]) Deno.test(`shown metadata: stored fields remain visible and fresh ${recovery} replaces them`, async () => {
+  let fresh = false;
+  await withSourceStore(async ({ store, api, activity, emit }) => {
+    store.actions.ui.setWorkspace("details");
+    store.actions.current.set("h", "b.png");
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 1, oldOnly: "stored" }, "stored fields display despite stale extraction");
+    fresh = true;
+    if (recovery === "delta") {
+      api.meta = async () => ({ v: 2, changed: true, pending: 0, items: { "b.png": { seed: 3 } } });
+      await store.actions.ui.refresh();
+    } else {
+      activity.h.resyncRevision++;
+      await emit();
+    }
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: recovery === "delta" ? 3 : 2 }, "recovery replaces the stored graph");
+  }, { entryMeta: async (_source, name) => ({ name, hash: null, extracted: fresh,
+    meta: fresh ? { seed: 2 } : { seed: 1, oldOnly: "stored" }, generationTimeMs: null }) });
+});
+
+Deno.test("metadata deltas: unchanged graphs do not reread the registry", async () => {
+  await withSourceStore(async ({ store, api }) => {
+    store.actions.current.set("h", "b.png");
+    let reads = 0, version = 1, graph = { seed: 1, nested: { a: [1, null], b: true } };
+    api.nodes = async () => { reads++; return {}; };
+    api.meta = async () => ({ v: ++version, changed: true, pending: 0, items: { "b.png": graph } });
+    await store.actions.ui.refresh();
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(reads, 1, "first graph refreshes registry");
+    graph = { nested: { b: true, a: [1, null] }, seed: 1 };
+    await store.actions.ui.refresh();
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(reads, 1, "equal JSON with reordered object keys is unchanged");
+    graph = { nested: { b: true, a: [2, null] }, seed: 1 };
+    await store.actions.ui.refresh();
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(reads, 2, "a changed nested value refreshes registry");
+    assertEquals(store.state.images.find(image => image.filename === "b.png").meta, graph);
+  });
+});
 
 Deno.test("source flags: confirmed independent serialized writer and stale collection fences", async () => {
   await withSourceStore(async ({ store, api, sources }) => {
