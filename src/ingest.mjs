@@ -70,6 +70,10 @@ export function sameResourceVersion(actual, expected) {
     (actual.stamp ?? null) === (expected.stamp ?? null);
 }
 
+export function resourceReadAccepted(actual, expected, received) {
+  return sameResourceVersion(actual, expected) || sameResourceVersion(actual, received);
+}
+
 export class Ingest {
   #store;
   #hosts;
@@ -222,13 +226,19 @@ export class Ingest {
     const dims = imageDims(bytes);
     if (kind !== "output") {
       // No await between ownership checks and the synchronous named-row write.
-      if (!current() || !sameResourceVersion(this.#recorded(collection, name, kind), expected)) throw cancelled();
+      if (!current() || !resourceReadAccepted(this.#recorded(collection, name, kind), expected, { hash, stamp })) throw cancelled();
       this.#assertCurrent(token);
       this.#store.resourceCachePut(collection, name, kind, hash, stamp, bytes.length, dims);
       return hash;
     }
     if (!current()) throw cancelled();
-    if (!await this.#store.ingestFile(collection, name, hash, bytes.length, { stamp, dims, expected })) throw cancelled();
+    if (!await this.#store.ingestFile(collection, name, hash, bytes.length, { stamp, dims, expected })) {
+      // Another read may already have published these exact bytes. Accept that
+      // success without rewriting its row or reviving an intervening deletion.
+      this.#assertCurrent(token);
+      const recorded = this.#store.outputVersion(collection, name);
+      if (!current() || recorded.state === "gone" || !sameResourceVersion(recorded, { hash, stamp })) throw cancelled();
+    }
     if (extract) await this.#extractIfStale(collection, name, hash, bytes, token, stamp, flight);
     return hash;
   }
