@@ -863,7 +863,7 @@ for (const recovery of ["entry", "delta"]) Deno.test(`shown metadata: stored fie
     assertEquals(store.state.currentEntry().entry.meta, { seed: 1, oldOnly: "stored" }, "stored fields display despite stale extraction");
     fresh = true;
     if (recovery === "delta") {
-      api.meta = async () => ({ v: 2, changed: true, pending: 0, items: { "b.png": { seed: 3 } } });
+      api.meta = async () => ({ v: 2, changed: true, pending: 0, items: { "b.png": { seed: 3 } }, extracted: { "b.png": true } });
       await store.actions.ui.refresh();
     } else {
       activity.h.resyncRevision++;
@@ -875,12 +875,82 @@ for (const recovery of ["entry", "delta"]) Deno.test(`shown metadata: stored fie
     meta: fresh ? { seed: 2 } : { seed: 1, oldOnly: "stored" }, generationTimeMs: null }) });
 });
 
+Deno.test("shown metadata: held stale record cannot undo a fresh delta but still supplies generation time", async () => {
+  const held = deferredSourceRead();
+  let requested = false;
+  await withSourceStore(async ({ store, api }) => {
+    store.actions.ui.setWorkspace("details");
+    store.actions.current.set("h", "b.png");
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assert(requested, "the old direct record is already in flight");
+    api.meta = async () => ({ v: 2, changed: true, pending: 0,
+      items: { "b.png": { seed: 2, newOnly: "delta" } }, extracted: { "b.png": true } });
+    await store.actions.ui.refresh();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2, newOnly: "delta" });
+    held.resolve({ name: "b.png", hash: null, extracted: false,
+      meta: { seed: 1, oldOnly: "held" }, generationTimeMs: 140138 });
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(store.state.currentEntry().entry.generationTimeMs, 140138, "independent valid timing is still adopted");
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2, newOnly: "delta" }, "late stale graph cannot roll fields back");
+  }, { entryMeta: async (_source, name) => {
+    if (name === "b.png") { requested = true; return held.promise; }
+    return { name, extracted: true, meta: null, generationTimeMs: null };
+  } });
+});
+
+for (const reply of [
+  { extracted: false, meta: { seed: 1, oldOnly: "stale" } },
+  { extracted: false, meta: null },
+  { extracted: true, meta: null },
+  { extracted: true },
+]) Deno.test(`shown metadata refresh: ${JSON.stringify(reply)} preserves populated fields`, async () => {
+  let refreshing = false, reads = 0;
+  await withSourceStore(async ({ store, api }) => {
+    store.actions.ui.setWorkspace("details");
+    store.actions.current.set("h", "b.png");
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2, retained: "field" });
+    refreshing = true;
+    const before = reads;
+    api.meta = async () => ({ v: 2, changed: true, reset: true, pending: 0, items: {}, dims: {} });
+    await store.actions.ui.refresh();
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    assert(reads > before, "delta reset forces the direct refresh path");
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2, retained: "field" });
+    assertEquals(store.state.currentEntry().entry.hasMeta, true);
+  }, { entryMeta: async (_source, name) => {
+    reads++;
+    return { name, hash: null, generationTimeMs: null,
+      ...(refreshing ? reply : { extracted: true, meta: { seed: 2, retained: "field" } }) };
+  } });
+});
+
+Deno.test("metadata publications: stale fills empty, fresh replaces it, stale and empty never overwrite", async () => {
+  await withSourceStore(async ({ store, api }) => {
+    store.actions.current.set("h", "b.png");
+    let version = 1, graph = { seed: 1, oldOnly: true }, extracted = false;
+    api.meta = async () => ({ v: ++version, changed: true, pending: 0,
+      items: { "b.png": graph }, extracted: { "b.png": extracted } });
+    await store.actions.ui.refresh();
+    assertEquals(store.state.currentEntry().entry.meta, graph, "stale delta fills empty metadata");
+    graph = { seed: 2 }; extracted = true;
+    await store.actions.ui.refresh();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2 }, "fresh delta replaces stale fields");
+    graph = { seed: 0 }; extracted = false;
+    await store.actions.ui.refresh();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2 }, "stale delta cannot overwrite");
+    graph = null; extracted = true;
+    await store.actions.ui.refresh();
+    assertEquals(store.state.currentEntry().entry.meta, { seed: 2 }, "empty delta cannot erase");
+  });
+});
+
 Deno.test("metadata deltas: unchanged graphs do not reread the registry", async () => {
   await withSourceStore(async ({ store, api }) => {
     store.actions.current.set("h", "b.png");
     let reads = 0, version = 1, graph = { seed: 1, nested: { a: [1, null], b: true } };
     api.nodes = async () => { reads++; return {}; };
-    api.meta = async () => ({ v: ++version, changed: true, pending: 0, items: { "b.png": graph } });
+    api.meta = async () => ({ v: ++version, changed: true, pending: 0, items: { "b.png": graph }, extracted: { "b.png": true } });
     await store.actions.ui.refresh();
     for (let i = 0; i < 100; i++) await Promise.resolve();
     assertEquals(reads, 1, "first graph refreshes registry");

@@ -608,7 +608,12 @@ export function makeRouter(ctx) {
   const versionedMetadata = (url, id, result) => {
     if (url.searchParams.get("outputVersions") !== "1") return result;
     const names = new Set([...Object.keys(result.items ?? {}), ...Object.keys(result.dims ?? {})]);
-    return { ...result, outputVersions: Object.fromEntries([...names].map(name => [name, ctx.store.outputVersion(id, name).revision])) };
+    return { ...result,
+      outputVersions: Object.fromEntries([...names].map(name => [name, ctx.store.outputVersion(id, name).revision])),
+      // Graph maps also contain stored output from older extractors. Publish
+      // the same freshness fact as direct records, rather than implying fresh.
+      extracted: Object.fromEntries(Object.keys(result.items ?? {}).map(name => [name, ctx.ingest.metadataFresh(id, name)])),
+    };
   };
 
   // Versioned poll: `since` replaces the client's version compare — the

@@ -76,7 +76,14 @@ engine can serve stale cached bytes or fail to ingest a replacement; this guard
 does not make old clients or unrelated effects safe during rollback.
 Input/temp, explicit hide/gone and name-based arrivals keep their prior meaning.
 The SPA consumes inventory as the owner of remaps; its metadata channels opt
-into `outputVersions=1` and reject facts about any other revision. After a
+into `outputVersions=1` and reject facts about any other revision. These
+delta/snapshot and want replies also carry `extracted: {name: boolean}` for
+each supplied graph, using the same extractor freshness decision as direct
+entry records. Stored graphs in these maps can be stale. Both client writers
+allow stale or unknown-freshness graphs to fill empty metadata only; an
+explicitly fresh graph may replace existing fields. Empty replies, including
+reset-triggered direct refreshes, never erase populated metadata. Generation
+timing is adopted independently within the existing identity fences. After a
 presented replacement the native display reads exact cache bytes by hash rather
 than reusing the mutable output URL.
 

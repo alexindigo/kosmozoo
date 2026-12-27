@@ -8,6 +8,7 @@ import { Settings } from "../src/settings.mjs";
 import { Store } from "../src/store.mjs";
 import { Prefetch } from "../src/prefetch.mjs";
 import { Ingest } from "../src/ingest.mjs";
+import { EXTRACTOR_VERSION } from "../src/extractor.mjs";
 import { Cache } from "../src/cache.mjs";
 import { mkStateRig, makeTestInventory } from "./helpers/rig.mjs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
@@ -22,6 +23,33 @@ async function ctx(dir) {
   const router = makeRouter({ hosts, inventory: makeTestInventory(hosts), store: rig.store, settings: rig.settings, plugins: null, cache: rig.cache, ingest, prefetch: scraper });
   return { settings: rig.settings, store: rig.store, router, scraper };
 }
+
+Deno.test("versioned metadata: delta and want graphs carry actual extractor freshness", async () => {
+  const rig = await mkStateRig("metadata-freshness");
+  const hosts = { local: "fake:8188" };
+  const router = makeRouter({ hosts, inventory: makeTestInventory(hosts), store: rig.store,
+    settings: rig.settings, cache: rig.cache, ingest: rig.ingest, plugins: null,
+    prefetch: { pending: () => 0, dimsPending: () => 0, feed() {} } });
+  try {
+    await rig.store.ingestFile("local", "old.png", "aa".repeat(32), 10);
+    await rig.store.ingestFile("local", "new.png", "bb".repeat(32), 10);
+    const since = rig.store.metaVersion;
+    await rig.store.metaPut("local", "old.png", { seed: 1 }, { ext: EXTRACTOR_VERSION - 1 });
+    await rig.store.metaPut("local", "new.png", { seed: 2 }, { ext: EXTRACTOR_VERSION });
+    for (const request of [
+      new Request("http://x/api/collections/local/meta?outputVersions=1"),
+      new Request(`http://x/api/collections/local/meta?outputVersions=1&since=${since}`),
+      new Request("http://x/api/collections/local/want?outputVersions=1", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: ["old.png", "new.png"] }),
+      }),
+    ]) {
+      const reply = await (await router.handle(request)).json();
+      assertEquals(reply.items, { "old.png": { seed: 1 }, "new.png": { seed: 2 } });
+      assertEquals(reply.extracted, { "old.png": false, "new.png": true });
+    }
+  } finally { await rig.close(); }
+});
 
 Deno.test("entry meta: generation timing is additive, path-specific and source/content fenced", async () => {
   const rig = await mkStateRig("generation-record");

@@ -47,7 +47,7 @@ import { entryKind } from "./media-geometry.js";
 import { makeMediaPlayers } from "./media-players.js";
 import { mediaKind } from "/shared/backings/mime.mjs";
 import { makeAcquisition } from "./acquisition.js";
-import { makeMetadata, sameMetadata } from "./metadata.js";
+import { makeMetadata, sameMetadata, shouldAdoptMetadata } from "./metadata.js";
 import { snapTidy, SNAP_QUIET_MS } from "./scroll-snap.js";
 import { makeJudgments } from "./judgments.js";
 import { cardState } from "./card-state.js";
@@ -932,15 +932,14 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
       }
       return out;
     },
-    apply(name, meta, dims, owner, snapshot, outputRevision) {
+    apply(name, meta, dims, owner, snapshot, outputRevision, extracted) {
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
       if (snapshot.get(name) !== `${image.outputRevision}:${image.hash ?? ""}` ||
           outputRevision != null && outputRevision !== image.outputRevision) return false;
       let graphChanged = false;
-      // The first graph may be from an older extractor; later records replace it.
-      if (meta) {
+      if (shouldAdoptMetadata(image.meta, meta, extracted)) {
         graphChanged = !sameMetadata(image.meta, meta);
         setSt("images", idx, { ...(graphChanged && { meta }), hasMeta: true, extracted: true });
       }
@@ -951,17 +950,17 @@ export function makeAppStore({ subscribeSources = typeof window !== "undefined" 
     },
     // A shown entry's own record, fenced by the content identity it was read
     // for: a listing that knows different content refuses it.
-    adopt(name, record, owner, identity, recordRevision, refresh) {
+    adopt(name, record, owner, identity, recordRevision) {
       const idx = imageIdxById().get(`${owner.id}:${name}`);
       if (idx === undefined) return false;
       const image = st.images[idx];
       if (record.outputRevision != null && record.outputRevision !== image.outputRevision) return false;
       if ((image.hash ?? "") !== identity || image.hash && record.hash && record.hash !== image.hash) return false;
       const patch = {};
-      if (record.meta || refresh || !image.meta) {
-        if (record.meta || refresh) patch.meta = record.meta ?? null;
-        patch.hasMeta = !!record.meta;
-      }
+      if (shouldAdoptMetadata(image.meta, record.meta, record.extracted)) {
+        if (!sameMetadata(image.meta, record.meta)) patch.meta = record.meta;
+        patch.hasMeta = true;
+      } else if (!image.meta) patch.hasMeta = false;
       if ((record.meta || record.extracted) && !image.extracted) patch.extracted = true;
       if (Object.hasOwn(record, "generationTimeMs")) Object.assign(patch, { generationTimeMs: record.generationTimeMs, generationTimeRevision: recordRevision });
       if (record.width && record.height && !(image.width && image.height)) Object.assign(patch, { width: record.width, height: record.height });

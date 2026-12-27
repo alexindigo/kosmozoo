@@ -13,6 +13,12 @@ export function sameMetadata(left, right) {
     keys.every(key => Object.hasOwn(right, key) && sameMetadata(left[key], right[key]));
 }
 
+// Stored fields remain useful while re-extraction is unavailable. Only an
+// explicitly fresh graph may replace fields already delivered by either lane.
+export function shouldAdoptMetadata(current, incoming, extracted) {
+  return !!incoming && (!current || extracted === true);
+}
+
 export function makeMetadata({ acquisition, owns, want, meta, nodes, status, entry,
   setPending, setNodes, setStatus, setVersion = () => {}, apply, adopt, batch, capture = () => null,
   priorityFor = item => item.priority, now = () => performance.now(),
@@ -153,7 +159,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
       observePending(reply.pending, owner);
       // The acknowledgement's known state publishes through the same batches,
       // without moving the delta cursor.
-      return publish(reply.items, reply.dims, owner, snapshot, reply.outputVersions);
+      return publish(reply.items, reply.dims, owner, snapshot, reply.outputVersions, reply.extracted);
     }, () => {
       if (!current(owner)) return;
       retryTimer = setTimeout(() => { retryTimer = null; queueFlush(); }, Math.min(1000 * 2 ** failures++, 30000));
@@ -182,7 +188,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
   async function accept(reply, owner, snapshot = capture()) {
     if (!current(owner)) return;
     if (!reply.changed) { await refreshNodes(owner); return; }
-    if (await publish(reply.items, reply.dims, owner, snapshot, reply.outputVersions) === false) return;
+    if (await publish(reply.items, reply.dims, owner, snapshot, reply.outputVersions, reply.extracted) === false) return;
     version = reply.v;
     setVersion(version);
     if (reply.reset) show(displayed, { refresh: true });
@@ -190,7 +196,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
 
   // Bounded, yielding publication of {name: meta} / {name: dims}; false when
   // retired before completion.
-  async function publish(itemsByName = {}, dimsByName = {}, owner, snapshot, outputVersions) {
+  async function publish(itemsByName = {}, dimsByName = {}, owner, snapshot, outputVersions, extracted) {
     const unique = [...new Set([...Object.keys(itemsByName ?? {}), ...Object.keys(dimsByName ?? {})])];
     if (!unique.length || !current(owner)) return current(owner);
     // Foreground identities publish first, in the foreground lane.
@@ -207,7 +213,7 @@ export function makeMetadata({ acquisition, owns, want, meta, nodes, status, ent
             let count = 0;
             do {
               const name = names[position++];
-              if (apply(name, itemsByName?.[name], dimsByName?.[name], owner, snapshot, outputVersions?.[name])) nodesDirty.set(name, ++nodeRevision);
+              if (apply(name, itemsByName?.[name], dimsByName?.[name], owner, snapshot, outputVersions?.[name], extracted?.[name])) nodesDirty.set(name, ++nodeRevision);
               const item = demand.get(name);
               if (item && (item.interest === "full" ? itemsByName?.[name] !== undefined : !!dimsByName?.[name])) item.delivered = true;
               count++;
