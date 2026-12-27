@@ -48,7 +48,7 @@ const files = ['plain.png', 'day/nested.png', 'copysave#tagged.png'];
     await invoke('source.reload');
     await ready();
     await page.send('Browser.grantPermissions', { origin: ENGINE, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
-    await page.send('Page.bringToFront');
+    await page.focus();
     assert.equal(await page.evaluate(`(async()=>${KZ}.state.filePrefs.sourcePrefix)()`), true, 'default is on');
 
     for (const enabled of [true, false]) {

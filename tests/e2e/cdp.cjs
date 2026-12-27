@@ -385,6 +385,17 @@ class CDP {
     await this.evaluate(`(async()=>(await import('/store/instance.js')).appStore.actions.hosts.select(${JSON.stringify(name)}))()`);
   }
 
+  // Fronting acknowledgement is not a focus guarantee: another native tab can
+  // take focus and leave this document unfocused. Observe it, or fail boundedly.
+  async focus(timeoutMs = 10000) {
+    await this.send("Page.bringToFront");
+    try {
+      await this.poll("document.hasFocus()", timeoutMs, 50, { firstLoad: "counts" });
+    } catch (cause) {
+      throw new Error("Document focus was not established after Page.bringToFront", { cause });
+    }
+  }
+
   // Bounded polling — a condition that can't become true fails with a
   // timeout instead of freezing the page with an infinite rAF loop.
   async poll(expression, timeoutMs = 10000, intervalMs = 50, { firstLoad = "waits" } = {}) {
