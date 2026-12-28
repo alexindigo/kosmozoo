@@ -54,7 +54,7 @@ async function run(page){
         ...s.state.feedDiagnostics(),lastWrites:globalThis.feedWriteTrace??[]};
     })()`);
     detail.error=String(error);
-    fs.writeFileSync(path.join(root,'reveal-timeout.json'),JSON.stringify(detail,null,2));
+    if(root)fs.writeFileSync(path.join(root,'reveal-timeout.json'),JSON.stringify(detail,null,2));
     console.error('REVEAL_TIMEOUT',JSON.stringify(detail));
   };
   const reveal=async(name,{loaded=true}={})=>{
@@ -91,7 +91,7 @@ async function run(page){
       await page.poll(`!!document.querySelector('.card[data-name="${result.name}"]')`,20000);
       results.push(result);
     }
-    fs.writeFileSync(path.join(root,'compensation-orders.json'),JSON.stringify(results,null,2));
+    if(root)fs.writeFileSync(path.join(root,'compensation-orders.json'),JSON.stringify(results,null,2));
     await anchor();
   };
   const shot=async name=>{const image=await page.send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(shots,name+'.png'),Buffer.from(image.data,'base64'));};

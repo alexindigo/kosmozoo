@@ -76,7 +76,7 @@ function browser(url) {
   const entries = [new URL(url, "http://test")];
   let position = 0;
   const location = {};
-  const sync = () => Object.assign(location, { pathname: entries[position].pathname, search: entries[position].search, hash: entries[position].hash });
+  const sync = () => Object.assign(location, { href: entries[position].href, pathname: entries[position].pathname, search: entries[position].search, hash: entries[position].hash });
   sync();
   const history = { state: null,
     replaceState(state, _, value) { this.state = state; entries[position] = new URL(value, entries[position]); sync(); },
@@ -374,15 +374,18 @@ function transitionFeed(store, land) {
 Deno.test("programmatic motion: match and consume individual offsets in either event order", () => {
   for (const reverse of [false, true]) {
     const motion = makeProgrammaticMotion();
+    assertEquals(motion.hasLanding(), false);
     const writes = [[25, "landing"], [75, "compensation"]];
     for (const [top, kind] of writes) motion.expect(top, kind);
     for (const [top, kind] of reverse ? writes.toReversed() : writes) {
       assertEquals(motion.classify(top + 1), kind, "native rounding does not change ownership");
       assertEquals(motion.classify(top), "user", "a matched offset cannot consume a later event");
     }
+    assertEquals(motion.hasLanding(), true, "consuming offsets does not retire landing protection");
     motion.expect(100, "restore");
     assertEquals(motion.classify(101.5), "user");
     assertEquals(motion.retire(), true, "a landing owns protection through its settle");
+    assertEquals(motion.hasLanding(), false);
     assertEquals(motion.classify(100), "user", "retirement discards all unobserved writes");
     assertEquals(motion.retire(), false);
   }
@@ -738,18 +741,43 @@ for (const travel of [false, true]) Deno.test(`layout clamp: preserves current u
   });
 });
 
+for (const landing of [false, true]) Deno.test(`layout clamp: retires compensation suppression but retains a pending landing (landing=${landing})`, async () => {
+  await withScrollClock(({ store, col, settle }) => {
+    store.actions.current.set("h", "b/target.png");
+    store.actions.feed.compensate(100);
+    store.actions.feed.scrolled(col.scrollTop);
+    assertEquals(store.state.feedDiagnostics().suppressSettleCurrent, true);
+    if (landing) store.actions.feed.restoreToIndex(4);
+
+    // The clamp replaces the compensation's undelivered settle callback.
+    col.scrollHeight = 1200;
+    col.scrollTop = 1000;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    assertEquals(store.state.current()?.image, "b/target.png", "the clamp cannot select");
+    const suppressed = store.state.feedDiagnostics().suppressSettleCurrent;
+
+    col.scrollTop = 900;
+    store.actions.feed.scrolled(col.scrollTop);
+    settle();
+    assertEquals(store.state.current()?.image, "a/visible.png", "the next real user stop must select");
+    assertEquals(suppressed, landing, "only a pending landing retains suppression through the clamp");
+  });
+});
+
 Deno.test("layout clamp: route-adopted null and address survive settlement", async () => {
   await withScrollClock(async ({ store, col, settle, navigation }) => {
     navigation.history.pushState(null, "", "/#h");
     await store.actions.route.changed();
     assertEquals(store.state.current(), null);
     const address = navigation.location.href;
+    assertEquals(address, "http://test/#h", "the mock exposes the route's actual address");
     col.scrollHeight = 1200;
     col.scrollTop = 1000;
     store.actions.feed.scrolled(col.scrollTop);
     settle();
+    assertEquals(navigation.location.href, address, "clamp settlement preserves the route address");
     assertEquals(store.state.current(), null);
-    assertEquals(navigation.location.href, address);
   });
 });
 

@@ -277,7 +277,7 @@ async function json(base, route, method = 'GET', data) {
         await openVisible(file(2)); await page.clickAt(row + ' .down'); await judgment(file(2), 'vote', 'down');
         await page.poll(accepted(file(3)));
         results.push({ preserve, expired, initial, order, replacement: file(3) });
-        fs.writeFileSync(path.join(evidence, 'coalesced-wheel.json'), q(results));
+        if (evidence) fs.writeFileSync(path.join(evidence, 'coalesced-wheel.json'), q(results));
         await close();
       }
     } finally {
